@@ -2,7 +2,9 @@ pub mod actions;
 pub mod agent;
 pub mod lattice;
 pub mod llm;
+pub mod sandbox;
 pub mod session;
+pub mod worktree;
 mod platform;
 
 use tracing_subscriber::{fmt, EnvFilter};
