@@ -20,7 +20,29 @@
           extensions = [ "rust-src" "rust-analyzer" "clippy" ];
         };
 
-        tauriDeps = with pkgs; [
+        tauriNativeDeps = with pkgs; [
+          pkg-config
+          gobject-introspection
+          wrapGAppsHook4
+        ];
+
+        tauriBuildInputs = with pkgs; [
+          at-spi2-atk
+          atkmm
+          cairo
+          gdk-pixbuf
+          glib
+          glib-networking
+          gtk3
+          harfbuzz
+          librsvg
+          libsoup_3
+          pango
+          webkitgtk_4_1
+          openssl
+        ];
+
+        tauriDevDeps = with pkgs; [
           pkg-config
           gobject-introspection
 
@@ -37,40 +59,97 @@
           webkitgtk_4_1
           openssl
         ];
+
+        # Fixed-output derivation: fetch bun dependencies into global cache
+        bunCache = pkgs.stdenvNoCC.mkDerivation {
+          name = "ronna-bun-cache";
+          src = pkgs.lib.fileset.toSource {
+            root = ./.;
+            fileset = pkgs.lib.fileset.unions [
+              ./package.json
+              ./bun.lock
+            ];
+          };
+          nativeBuildInputs = [ pkgs.bun pkgs.cacert ];
+          impureEnvVars = pkgs.lib.fetchers.proxyImpureEnvVars;
+          dontConfigure = true;
+          dontFixup = true;
+          buildPhase = ''
+            export HOME=$TMPDIR
+            bun install --frozen-lockfile --cache-dir=$TMPDIR/bun-cache
+          '';
+          installPhase = ''
+            cp -r $TMPDIR/bun-cache $out
+          '';
+          outputHashMode = "recursive";
+          outputHashAlgo = "sha256";
+          outputHash = "sha256-6QccB4MD+8pqtKB9OmG/tYPa0j+1Os6JZu5y9Nesb+8=";
+        };
+
+        # Build the Vue/Tailwind frontend to static assets
+        frontend = pkgs.stdenvNoCC.mkDerivation {
+          name = "ronna-frontend";
+          src = pkgs.lib.fileset.toSource {
+            root = ./.;
+            fileset = pkgs.lib.fileset.unions [
+              ./package.json
+              ./bun.lock
+              ./index.html
+              ./tsconfig.json
+              ./tsconfig.node.json
+              ./vite.config.ts
+              ./src
+            ];
+          };
+          nativeBuildInputs = [ pkgs.bun pkgs.nodejs ];
+          dontFixup = true;
+          configurePhase = ''
+            export HOME=$TMPDIR
+            cp -r ${bunCache} $TMPDIR/bun-cache
+            chmod -R u+w $TMPDIR/bun-cache
+            bun install --frozen-lockfile --cache-dir=$TMPDIR/bun-cache
+            patchShebangs node_modules
+          '';
+          buildPhase = ''
+            bun run vue-tsc --noEmit
+            bun run vite build
+          '';
+          installPhase = ''
+            cp -r dist $out
+          '';
+        };
       in
       {
         packages.default = pkgs.rustPlatform.buildRustPackage {
           pname = "ronna-lightspeed";
           version = "0.1.0";
-          src = ./src-tauri;
+          src = pkgs.lib.fileset.toSource {
+            root = ./src-tauri;
+            fileset = pkgs.lib.fileset.unions [
+              ./src-tauri/Cargo.toml
+              ./src-tauri/Cargo.lock
+              ./src-tauri/build.rs
+              ./src-tauri/tauri.conf.json
+              ./src-tauri/src
+              ./src-tauri/tests
+              ./src-tauri/icons
+              ./src-tauri/gen
+            ];
+          };
 
           cargoLock.lockFile = ./src-tauri/Cargo.lock;
 
           preBuild = ''
-            mkdir -p ../dist
+            cp -r ${frontend} ../dist
           '';
 
-          nativeBuildInputs = with pkgs; [
-            pkg-config
-            gobject-introspection
-            wrapGAppsHook4
-          ];
+          nativeBuildInputs = tauriNativeDeps;
+          buildInputs = tauriBuildInputs;
+        };
 
-          buildInputs = with pkgs; [
-            at-spi2-atk
-            atkmm
-            cairo
-            gdk-pixbuf
-            glib
-            glib-networking
-            gtk3
-            harfbuzz
-            librsvg
-            libsoup_3
-            pango
-            webkitgtk_4_1
-            openssl
-          ];
+        apps.default = {
+          type = "app";
+          program = "${self.packages.${system}.default}/bin/ronna-lightspeed";
         };
 
         devShells.default = pkgs.mkShell {
@@ -81,10 +160,10 @@
 
             git
             bubblewrap
-          ] ++ tauriDeps;
+          ] ++ tauriDevDeps;
 
           shellHook = ''
-            export LD_LIBRARY_PATH="${pkgs.lib.makeLibraryPath tauriDeps}:$LD_LIBRARY_PATH"
+            export LD_LIBRARY_PATH="${pkgs.lib.makeLibraryPath tauriDevDeps}:$LD_LIBRARY_PATH"
 
             # Match wrapGAppsHook4 environment so webkit2gtk renders correctly on Wayland
             export GIO_EXTRA_MODULES="${pkgs.glib-networking}/lib/gio/modules:${pkgs.dconf.lib}/lib/gio/modules''${GIO_EXTRA_MODULES:+:$GIO_EXTRA_MODULES}"
