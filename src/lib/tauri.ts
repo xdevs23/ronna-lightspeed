@@ -1,0 +1,70 @@
+import { invoke } from '@tauri-apps/api/core'
+import { listen, type UnlistenFn } from '@tauri-apps/api/event'
+import type {
+  SessionConfig,
+  SessionInfo,
+  AgentMessage,
+  AgentAction,
+  StreamChunk,
+  EscalationRequest,
+  EscalationResponse,
+  KeysConfig,
+  RoleDefinition,
+  SkillDefinition,
+  SessionState,
+} from './types'
+
+// --- Session commands ---
+
+export const createSession = (config: SessionConfig) =>
+  invoke<string>('create_session', { config })
+
+export const destroySession = (sessionId: string) =>
+  invoke<void>('destroy_session', { sessionId })
+
+export const listSessions = () =>
+  invoke<SessionInfo[]>('list_sessions')
+
+// --- Project commands ---
+
+export const initProject = (path: string) =>
+  invoke<void>('init_project', { path })
+
+export const loadRoles = (projectPath: string) =>
+  invoke<RoleDefinition[]>('load_roles', { projectPath })
+
+export const loadSkills = (projectPath: string) =>
+  invoke<SkillDefinition[]>('load_skills', { projectPath })
+
+// --- Settings commands ---
+
+export const loadKeys = () =>
+  invoke<KeysConfig>('load_keys')
+
+export const saveKeys = (keys: KeysConfig) =>
+  invoke<void>('save_keys', { keys })
+
+// --- Escalation commands ---
+
+export const respondToEscalation = (response: EscalationResponse) =>
+  invoke<void>('respond_to_escalation', { response })
+
+// --- Event listeners ---
+
+export const onAgentMessage = (cb: (msg: AgentMessage) => void): Promise<UnlistenFn> =>
+  listen<AgentMessage>('agent-message', (e) => cb(e.payload))
+
+export const onAgentAction = (cb: (action: AgentAction) => void): Promise<UnlistenFn> =>
+  listen<AgentAction>('agent-action', (e) => cb(e.payload))
+
+export const onStreamChunk = (cb: (chunk: StreamChunk) => void): Promise<UnlistenFn> =>
+  listen<StreamChunk>('stream-chunk', (e) => cb(e.payload))
+
+export const onEscalationRequest = (cb: (req: EscalationRequest) => void): Promise<UnlistenFn> =>
+  listen<EscalationRequest>('escalation-request', (e) => cb(e.payload))
+
+export const onSessionState = (cb: (data: { session_id: string; state: SessionState }) => void): Promise<UnlistenFn> =>
+  listen('session-state', (e) => cb(e.payload as { session_id: string; state: SessionState }))
+
+export const onAgentStatus = (cb: (data: { session_id: string; agent_id: string; state: string }) => void): Promise<UnlistenFn> =>
+  listen('agent-status', (e) => cb(e.payload as { session_id: string; agent_id: string; state: string }))

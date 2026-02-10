@@ -1,0 +1,60 @@
+import { defineStore } from 'pinia'
+import { ref, computed } from 'vue'
+import type { SessionInfo, SessionConfig } from '@/lib/types'
+import * as tauri from '@/lib/tauri'
+
+export const useSessionsStore = defineStore('sessions', () => {
+  const sessions = ref<Map<string, SessionInfo>>(new Map())
+  const activeSessionId = ref<string | null>(null)
+
+  const sessionList = computed(() =>
+    Array.from(sessions.value.values()).sort((a, b) => a.project_path.localeCompare(b.project_path))
+  )
+
+  const activeSession = computed(() =>
+    activeSessionId.value ? sessions.value.get(activeSessionId.value) ?? null : null
+  )
+
+  async function loadSessions() {
+    const list = await tauri.listSessions()
+    sessions.value = new Map(list.map((s) => [s.id, s]))
+  }
+
+  async function create(config: SessionConfig) {
+    const id = await tauri.createSession(config)
+    await loadSessions()
+    activeSessionId.value = id
+    return id
+  }
+
+  async function destroy(sessionId: string) {
+    await tauri.destroySession(sessionId)
+    sessions.value.delete(sessionId)
+    if (activeSessionId.value === sessionId) {
+      activeSessionId.value = sessionList.value[0]?.id ?? null
+    }
+  }
+
+  function setActive(sessionId: string) {
+    activeSessionId.value = sessionId
+  }
+
+  function handleStateChange(data: { session_id: string; state: string }) {
+    const session = sessions.value.get(data.session_id)
+    if (session) {
+      session.state = data.state as SessionInfo['state']
+    }
+  }
+
+  return {
+    sessions,
+    sessionList,
+    activeSessionId,
+    activeSession,
+    loadSessions,
+    create,
+    destroy,
+    setActive,
+    handleStateChange,
+  }
+})

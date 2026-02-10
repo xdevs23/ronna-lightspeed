@@ -1,5 +1,7 @@
 @import "tailwindcss";
 
+@custom-variant dark (&:where(.dark, .dark *));
+
 @theme {
   --color-ronna-50: #f0f4ff;
   --color-ronna-100: #dbe4ff;
@@ -12,28 +14,6 @@
   --color-ronna-800: #3b5bdb;
   --color-ronna-900: #364fc7;
 
-  --color-surface-0: #09090b;
-  --color-surface-1: #111113;
-  --color-surface-2: #19191d;
-  --color-surface-3: #222228;
-  --color-surface-4: #2e2e36;
-
-  --color-text-primary: #fafafa;
-  --color-text-secondary: #a1a1aa;
-  --color-text-muted: #52525b;
-
-  --color-border-default: #27272a;
-  --color-border-subtle: #1c1c1f;
-
-  --font-sans: "Inter", ui-sans-serif, system-ui, sans-serif;
-  --font-mono: "JetBrains Mono", ui-monospace, monospace;
-}
-
-body {
-  background-color: var(--color-surface-0);
-  color: var(--color-text-primary);
-  font-family: var(--font-sans);
-  margin: 0;
-  min-height: 100vh;
-  -webkit-font-smoothing: antialiased;
+  --font-sans: "Outfit", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, monospace;
 }
