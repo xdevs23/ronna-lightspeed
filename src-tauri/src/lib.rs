@@ -1,3 +1,8 @@
+pub mod actions;
+pub mod agent;
+pub mod lattice;
+pub mod llm;
+pub mod session;
 mod platform;
 
 use tracing_subscriber::{fmt, EnvFilter};
