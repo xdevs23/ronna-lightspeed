@@ -1,9 +1,12 @@
 pub mod actions;
 pub mod agent;
+pub mod context;
 pub mod lattice;
 pub mod llm;
+pub mod project;
 pub mod sandbox;
 pub mod session;
+pub mod skills;
 pub mod worktree;
 mod platform;
 
