@@ -41,8 +41,8 @@ export const useProjectsStore = defineStore('projects', () => {
     expandedIds.value = new Set([...expandedIds.value, project.id])
   }
 
-  async function remove(id: string) {
-    await tauri.removeProject(id)
+  async function untrack(id: string) {
+    await tauri.untrackProject(id)
     projects.value = projects.value.filter((p) => p.id !== id)
     const next = new Set(expandedIds.value)
     next.delete(id)
@@ -53,5 +53,5 @@ export const useProjectsStore = defineStore('projects', () => {
     return projects.value.find((p) => p.path === path)
   }
 
-  return { projects, sorted, isExpanded, toggleExpanded, load, add, remove, byPath }
+  return { projects, sorted, isExpanded, toggleExpanded, load, add, untrack, byPath }
 })

@@ -55,8 +55,8 @@ fn add_project(project: TrackedProject, store: tauri::State<'_, ProjectStore>) {
 }
 
 #[tauri::command]
-fn remove_project(project_id: String, store: tauri::State<'_, ProjectStore>) {
-    store.remove(&project_id);
+fn untrack_project(project_id: String, store: tauri::State<'_, ProjectStore>) {
+    store.untrack(&project_id);
 }
 
 // --- Session commands ---
@@ -155,7 +155,7 @@ pub fn run() {
             delete_provider,
             list_projects,
             add_project,
-            remove_project,
+            untrack_project,
             create_session,
             list_sessions,
             destroy_session,

@@ -102,9 +102,9 @@ function openNewSession(projectPath: string) {
               <span class="text-sm font-medium text-text-secondary truncate">{{ project.name }}</span>
             </ActionButton>
             <ActionButton
-              @click.stop="projects.remove(project.id)"
+              @click.stop="projects.untrack(project.id)"
               class="shrink-0 flex items-center justify-center w-6 h-6 rounded-lg opacity-0 group-hover:opacity-100 text-text-muted hover:text-red-500 transition-all duration-150 mr-1"
-              title="Remove project"
+              title="Untrack project"
             >
               <Trash2 class="w-3 h-3" />
             </ActionButton>

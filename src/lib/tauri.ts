@@ -39,8 +39,8 @@ export const listProjects = () =>
 export const addProject = (project: TrackedProject) =>
   invoke<void>('add_project', { project })
 
-export const removeProject = (projectId: string) =>
-  invoke<void>('remove_project', { projectId })
+export const untrackProject = (projectId: string) =>
+  invoke<void>('untrack_project', { projectId })
 
 export const initProject = (path: string) =>
   invoke<void>('init_project', { path })

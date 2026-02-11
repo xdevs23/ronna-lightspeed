@@ -51,7 +51,7 @@ impl ProjectStore {
         self.persist(&projects);
     }
 
-    pub fn remove(&self, id: &str) {
+    pub fn untrack(&self, id: &str) {
         let mut projects = self.projects.lock().unwrap();
         projects.retain(|p| p.id != id);
         self.persist(&projects);
@@ -106,7 +106,7 @@ mod tests {
     }
 
     #[test]
-    fn remove_by_id() {
+    fn untrack_by_id() {
         let dir = tempfile::tempdir().unwrap();
         let store = ProjectStore::load(dir.path());
 
@@ -122,7 +122,7 @@ mod tests {
             path: PathBuf::from("/b"),
         });
 
-        store.remove("2");
+        store.untrack("2");
 
         let list = store.list();
         assert_eq!(list.len(), 1);
