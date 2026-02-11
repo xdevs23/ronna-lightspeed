@@ -74,4 +74,12 @@ impl Session {
     pub fn agent_ids(&self) -> Vec<&AgentId> {
         self.agents.iter().map(|h| &h.id).collect()
     }
+
+    pub fn agent_count(&self) -> usize {
+        self.agents.len()
+    }
+
+    pub fn agent_roles(&self) -> Vec<(&AgentId, &str)> {
+        self.agents.iter().map(|h| (&h.id, h.role.as_str())).collect()
+    }
 }

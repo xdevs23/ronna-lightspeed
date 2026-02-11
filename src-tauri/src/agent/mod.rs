@@ -12,6 +12,7 @@ use types::AgentId;
 
 pub struct AgentHandle {
     pub id: AgentId,
+    pub role: String,
     pub cancel: CancellationToken,
 }
 
@@ -37,6 +38,7 @@ pub fn spawn(
 
     AgentHandle {
         id,
+        role,
         cancel: agent_cancel,
     }
 }

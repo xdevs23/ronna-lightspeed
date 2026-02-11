@@ -3,8 +3,10 @@ use std::sync::Arc;
 use tokio::sync::RwLock;
 use tracing::info;
 
+use crate::agent::types::AgentId;
+
 use super::Session;
-use super::types::{SessionConfig, SessionId, SessionState};
+use super::types::{SessionConfig, SessionId, SessionInfo};
 
 pub struct SessionManager {
     sessions: Arc<RwLock<HashMap<SessionId, Session>>>,
@@ -40,16 +42,29 @@ impl SessionManager {
         }
     }
 
-    pub async fn list(&self) -> Vec<(SessionId, SessionState)> {
+    pub async fn list(&self) -> Vec<SessionInfo> {
         self.sessions
             .read()
             .await
-            .iter()
-            .map(|(id, s)| (id.clone(), s.state))
+            .values()
+            .map(|s| SessionInfo {
+                id: s.id.to_string(),
+                state: s.state,
+                project_path: s.config.project_path.to_string_lossy().to_string(),
+                branch: s.config.branch.clone(),
+                agent_count: s.agent_count(),
+            })
             .collect()
     }
 
-    pub async fn session_count(&self) -> usize {
-        self.sessions.read().await.len()
+    pub async fn agent_info(&self, id: &SessionId) -> Vec<(AgentId, String)> {
+        match self.sessions.read().await.get(id) {
+            Some(session) => session
+                .agent_roles()
+                .into_iter()
+                .map(|(id, role)| (id.clone(), role.to_string()))
+                .collect(),
+            None => Vec::new(),
+        }
     }
 }

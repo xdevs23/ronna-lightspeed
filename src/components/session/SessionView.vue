@@ -1,12 +1,17 @@
 <script setup lang="ts">
+import { ref } from 'vue'
 import { useSessionsStore } from '@/stores/sessions'
 import { useAgentsStore } from '@/stores/agents'
 import { computed } from 'vue'
+import { Plus } from 'lucide-vue-next'
 import AgentPanel from './AgentPanel.vue'
 import MessageThread from './MessageThread.vue'
+import NewSessionModal from './NewSessionModal.vue'
 
 const sessions = useSessionsStore()
 const agents = useAgentsStore()
+
+const showNewSession = ref(false)
 
 const sessionAgents = computed(() => {
   if (!sessions.activeSessionId) return []
@@ -34,6 +39,13 @@ const sessionActivity = computed(() => {
           Multi-agent coding orchestration.<br />
           Create a session to get started.
         </p>
+        <button
+          @click="showNewSession = true"
+          class="mt-6 inline-flex items-center gap-2 px-5 py-2.5 rounded-xl text-sm font-medium bg-ronna-600 text-white hover:bg-ronna-700 transition-colors duration-150"
+        >
+          <Plus class="w-4 h-4" />
+          New Session
+        </button>
       </div>
     </div>
 
@@ -57,4 +69,6 @@ const sessionActivity = computed(() => {
       </div>
     </template>
   </div>
+
+  <NewSessionModal v-if="showNewSession" @close="showNewSession = false" />
 </template>

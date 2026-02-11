@@ -25,6 +25,11 @@ export const destroySession = (sessionId: string) =>
 export const listSessions = () =>
   invoke<SessionInfo[]>('list_sessions')
 
+// --- Git commands ---
+
+export const listBranches = (projectPath: string) =>
+  invoke<string[]>('list_branches', { projectPath })
+
 // --- Project commands ---
 
 export const initProject = (path: string) =>

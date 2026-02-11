@@ -25,6 +25,8 @@ onMounted(async () => {
   unlisteners.push(await tauri.onStreamChunk((chunk) => agents.handleStreamChunk(chunk)))
   unlisteners.push(await tauri.onSessionState((data) => sessions.handleStateChange(data)))
   unlisteners.push(await tauri.onAgentStatus((data) => agents.handleAgentStatus(data)))
+
+  await sessions.loadSessions()
 })
 
 onUnmounted(() => {

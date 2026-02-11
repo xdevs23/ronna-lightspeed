@@ -41,3 +41,12 @@ pub struct SessionConfig {
     pub branch: String,
     pub roles: Vec<RoleDefinition>,
 }
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SessionInfo {
+    pub id: String,
+    pub state: SessionState,
+    pub project_path: String,
+    pub branch: String,
+    pub agent_count: usize,
+}

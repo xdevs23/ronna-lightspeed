@@ -1,11 +1,15 @@
 <script setup lang="ts">
+import { ref } from 'vue'
 import { useSessionsStore } from '@/stores/sessions'
 import { useRouter, useRoute } from 'vue-router'
-import { Settings } from 'lucide-vue-next'
+import { Settings, Plus } from 'lucide-vue-next'
+import NewSessionModal from '@/components/session/NewSessionModal.vue'
 
 const sessions = useSessionsStore()
 const router = useRouter()
 const route = useRoute()
+
+const showNewSession = ref(false)
 
 function selectSession(id: string) {
   sessions.setActive(id)
@@ -27,7 +31,15 @@ function toggleSettings() {
 
     <!-- Sessions -->
     <nav class="flex-1 overflow-y-auto px-3 pt-4">
-      <p class="px-2 mb-2 text-[11px] font-medium text-text-muted uppercase tracking-wider">Sessions</p>
+      <div class="flex items-center justify-between px-2 mb-2">
+        <p class="text-[11px] font-medium text-text-muted uppercase tracking-wider">Sessions</p>
+        <button
+          @click="showNewSession = true"
+          class="flex items-center justify-center w-5 h-5 rounded-md text-text-muted hover:text-text-secondary hover:bg-surface-hover transition-all duration-150"
+        >
+          <Plus class="w-3.5 h-3.5" />
+        </button>
+      </div>
 
       <div v-if="sessions.sessionList.length === 0" class="px-2 py-8 text-center">
         <p class="text-[13px] text-text-muted">No active sessions</p>
@@ -65,4 +77,6 @@ function toggleSettings() {
       </button>
     </div>
   </aside>
+
+  <NewSessionModal v-if="showNewSession" @close="showNewSession = false" />
 </template>

@@ -12,19 +12,19 @@ mod platform;
 
 use llm::providers::{ModelProvider, ProviderStore};
 use platform::Platform;
-use tauri::Manager;
+use session::manager::SessionManager;
+use session::types::{SessionConfig, SessionInfo};
+use tauri::{Emitter, Manager};
 use tracing_subscriber::{fmt, EnvFilter};
 
-/// Query the Wayland compositor for `zxdg_decoration_manager_v1` support.
-///
-/// If the compositor advertises this protocol, it supports server-side
-/// decorations (SSD) and will manage window chrome itself — our CSD
-/// controls are redundant. If the protocol is absent (GNOME/Mutter)
-/// or we're not on Wayland at all, we need our own window controls.
+// --- Desktop hints ---
+
 #[tauri::command]
 fn show_window_controls() -> bool {
     !platform::wayland::compositor_supports_ssd()
 }
+
+// --- Provider commands ---
 
 #[tauri::command]
 fn list_providers(store: tauri::State<'_, ProviderStore>) -> Vec<ModelProvider> {
@@ -41,6 +41,70 @@ fn delete_provider(provider_id: String, store: tauri::State<'_, ProviderStore>) 
     store.delete(&provider_id);
 }
 
+// --- Session commands ---
+
+#[tauri::command]
+async fn create_session(
+    app: tauri::AppHandle,
+    config: SessionConfig,
+    manager: tauri::State<'_, SessionManager>,
+) -> Result<String, String> {
+    git2::Repository::open(&config.project_path)
+        .map_err(|e| format!("Not a git repository: {e}"))?;
+
+    let id = manager.create(config).await;
+
+    for (agent_id, _role) in manager.agent_info(&id).await {
+        let _ = app.emit(
+            "agent-status",
+            serde_json::json!({
+                "session_id": id.to_string(),
+                "agent_id": agent_id.to_string(),
+                "state": "idle"
+            }),
+        );
+    }
+
+    Ok(id.to_string())
+}
+
+#[tauri::command]
+async fn list_sessions(
+    manager: tauri::State<'_, SessionManager>,
+) -> Result<Vec<SessionInfo>, String> {
+    Ok(manager.list().await)
+}
+
+#[tauri::command]
+async fn destroy_session(
+    session_id: String,
+    manager: tauri::State<'_, SessionManager>,
+) -> Result<(), String> {
+    let uuid = uuid::Uuid::parse_str(&session_id).map_err(|e| e.to_string())?;
+    let id = session::types::SessionId(uuid);
+    manager.destroy(&id).await;
+    Ok(())
+}
+
+// --- Git commands ---
+
+#[tauri::command]
+fn list_branches(project_path: String) -> Result<Vec<String>, String> {
+    let repo = git2::Repository::open(&project_path).map_err(|e| e.to_string())?;
+    let mut branches = Vec::new();
+    for branch in repo
+        .branches(Some(git2::BranchType::Local))
+        .map_err(|e| e.to_string())?
+    {
+        let (branch, _) = branch.map_err(|e| e.to_string())?;
+        if let Some(name) = branch.name().map_err(|e| e.to_string())? {
+            branches.push(name.to_string());
+        }
+    }
+    branches.sort();
+    Ok(branches)
+}
+
 pub fn run() {
     fmt()
         .with_env_filter(EnvFilter::from_default_env())
@@ -55,11 +119,13 @@ pub fn run() {
     }
 
     builder
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             platform::ensure_directories(app)?;
 
             let config_dir = platform::current().config_dir();
             app.manage(ProviderStore::load(&config_dir));
+            app.manage(SessionManager::new());
 
             Ok(())
         })
@@ -68,6 +134,10 @@ pub fn run() {
             list_providers,
             save_provider,
             delete_provider,
+            create_session,
+            list_sessions,
+            destroy_session,
+            list_branches,
         ])
         .run(tauri::generate_context!())
         .expect("failed to run Ronna Lightspeed");

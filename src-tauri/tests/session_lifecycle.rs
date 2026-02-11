@@ -37,15 +37,14 @@ async fn create_session_spawns_agents() {
     let config = test_config();
 
     let id = manager.create(config).await;
-    assert_eq!(manager.session_count().await, 1);
-
     let sessions = manager.list().await;
     assert_eq!(sessions.len(), 1);
-    assert_eq!(sessions[0].0, id);
-    assert_eq!(sessions[0].1, SessionState::Running);
+    assert_eq!(sessions[0].id, id.to_string());
+    assert_eq!(sessions[0].state, SessionState::Running);
+    assert_eq!(sessions[0].agent_count, 3);
 
     manager.destroy(&id).await;
-    assert_eq!(manager.session_count().await, 0);
+    assert_eq!(manager.list().await.len(), 0);
 }
 
 #[tokio::test]
@@ -54,16 +53,13 @@ async fn agents_receive_messages_via_lattice() {
     let config = test_config();
     let id = manager.create(config).await;
 
-    // Give agents a moment to register
     tokio::time::sleep(Duration::from_millis(50)).await;
 
-    // Access the session's lattice to send a message
     let sessions = manager.list().await;
-    assert_eq!(sessions[0].1, SessionState::Running);
+    assert_eq!(sessions[0].state, SessionState::Running);
 
-    // Clean shutdown
     manager.destroy(&id).await;
-    assert_eq!(manager.session_count().await, 0);
+    assert_eq!(manager.list().await.len(), 0);
 }
 
 #[tokio::test]
@@ -73,14 +69,14 @@ async fn multiple_sessions_independent() {
     let id1 = manager.create(test_config()).await;
     let id2 = manager.create(test_config()).await;
 
-    assert_eq!(manager.session_count().await, 2);
+    assert_eq!(manager.list().await.len(), 2);
     assert_ne!(id1, id2);
 
     manager.destroy(&id1).await;
-    assert_eq!(manager.session_count().await, 1);
+    assert_eq!(manager.list().await.len(), 1);
 
     manager.destroy(&id2).await;
-    assert_eq!(manager.session_count().await, 0);
+    assert_eq!(manager.list().await.len(), 0);
 }
 
 #[tokio::test]
@@ -96,7 +92,6 @@ async fn lattice_message_routing() {
     let mut rx_a = lattice.register(agent_a.clone()).await;
     let mut rx_b = lattice.register(agent_b.clone()).await;
 
-    // Direct message from A to B
     lattice
         .send(
             agent_a.clone(),
@@ -114,7 +109,6 @@ async fn lattice_message_routing() {
         _ => panic!("expected Chat message"),
     }
 
-    // Broadcast from B should reach A but not B
     lattice
         .broadcast(
             agent_b.clone(),
@@ -131,7 +125,6 @@ async fn lattice_message_routing() {
         _ => panic!("expected Chat message"),
     }
 
-    // B should NOT have received its own broadcast
     assert!(rx_b.try_recv().is_err());
 
     lattice.unregister(&agent_a).await;
