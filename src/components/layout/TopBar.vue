@@ -58,7 +58,6 @@ const isAuto = computed(() => settings.theme === 'system')
         <Sun v-if="themeIcon === 'sun'" class="w-4 h-4" :stroke-width="1.5" />
         <Moon v-else class="w-4 h-4" :stroke-width="1.5" />
       </button>
-      <div class="w-px h-4 bg-border-subtle" />
       <WindowControls />
     </div>
   </header>

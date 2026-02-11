@@ -2,7 +2,9 @@
 import { ref, onMounted, onUnmounted } from 'vue'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { Minus, Square, X, Maximize2 } from 'lucide-vue-next'
+import { showWindowControls } from '@/lib/tauri'
 
+const visible = ref(false)
 const maximized = ref(false)
 const appWindow = getCurrentWindow()
 
@@ -10,15 +12,18 @@ async function syncMaximized() {
   maximized.value = await appWindow.isMaximized()
 }
 
-onMounted(() => {
-  syncMaximized()
+onMounted(async () => {
+  visible.value = await showWindowControls()
+  if (!visible.value) return
+
+  await syncMaximized()
   const unlisten = appWindow.onResized(() => syncMaximized())
   onUnmounted(async () => (await unlisten)())
 })
 </script>
 
 <template>
-  <div class="flex items-center gap-1.5">
+  <div v-if="visible" class="flex items-center gap-1.5 pl-2 ml-2 border-l border-border-subtle">
     <button
       @click="appWindow.minimize()"
       class="flex items-center justify-center w-7 h-7 rounded-lg text-text-muted hover:text-text-secondary hover:bg-bg/50 transition-colors duration-150"

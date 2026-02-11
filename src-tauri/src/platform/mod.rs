@@ -1,4 +1,5 @@
 mod linux;
+pub mod wayland;
 
 use std::path::PathBuf;
 

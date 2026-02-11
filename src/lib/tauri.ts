@@ -36,6 +36,11 @@ export const loadRoles = (projectPath: string) =>
 export const loadSkills = (projectPath: string) =>
   invoke<SkillDefinition[]>('load_skills', { projectPath })
 
+// --- Desktop hints ---
+
+export const showWindowControls = () =>
+  invoke<boolean>('show_window_controls')
+
 // --- Provider commands ---
 
 export const listProviders = () =>

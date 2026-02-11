@@ -15,6 +15,17 @@ use platform::Platform;
 use tauri::Manager;
 use tracing_subscriber::{fmt, EnvFilter};
 
+/// Query the Wayland compositor for `zxdg_decoration_manager_v1` support.
+///
+/// If the compositor advertises this protocol, it supports server-side
+/// decorations (SSD) and will manage window chrome itself — our CSD
+/// controls are redundant. If the protocol is absent (GNOME/Mutter)
+/// or we're not on Wayland at all, we need our own window controls.
+#[tauri::command]
+fn show_window_controls() -> bool {
+    !platform::wayland::compositor_supports_ssd()
+}
+
 #[tauri::command]
 fn list_providers(store: tauri::State<'_, ProviderStore>) -> Vec<ModelProvider> {
     store.list()
@@ -53,6 +64,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            show_window_controls,
             list_providers,
             save_provider,
             delete_provider,
