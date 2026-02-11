@@ -1,8 +1,32 @@
 @import "tailwindcss";
 
+@font-face {
+  font-family: "Adwaita Sans";
+  src: url("./assets/fonts/adwaitasans_regular.ttf") format("truetype");
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Adwaita Sans";
+  src: url("./assets/fonts/adwaitasans_italic.ttf") format("truetype");
+  font-style: italic;
+  font-display: swap;
+}
+
 @custom-variant dark (&:where(.dark, .dark *));
 
 @theme {
+  --color-bg: var(--bg);
+  --color-surface: var(--surface);
+  --color-surface-hover: var(--surface-hover);
+  --color-surface-raised: var(--surface-raised);
+  --color-border: var(--border);
+  --color-border-subtle: var(--border-subtle);
+  --color-text-primary: var(--text-primary);
+  --color-text-secondary: var(--text-secondary);
+  --color-text-muted: var(--text-muted);
+
   --color-ronna-50: #f0f4ff;
   --color-ronna-100: #dbe4ff;
   --color-ronna-200: #bac8ff;
@@ -14,6 +38,30 @@
   --color-ronna-800: #3b5bdb;
   --color-ronna-900: #364fc7;
 
-  --font-sans: "Outfit", ui-sans-serif, system-ui, sans-serif;
-  --font-mono: "IBM Plex Mono", ui-monospace, monospace;
+  --font-sans: "Adwaita Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "Iosevka", ui-monospace, monospace;
+}
+
+:root {
+  --bg: #f4f4f5;
+  --surface: #ffffff;
+  --surface-hover: #f0f0f0;
+  --surface-raised: #ffffff;
+  --border: #e4e4e7;
+  --border-subtle: #f4f4f5;
+  --text-primary: #18181b;
+  --text-secondary: #71717a;
+  --text-muted: #a1a1aa;
+}
+
+.dark {
+  --bg: #0a0a0b;
+  --surface: #161616;
+  --surface-hover: #1c1c1e;
+  --surface-raised: #1e1e20;
+  --border: rgba(255, 255, 255, 0.06);
+  --border-subtle: rgba(255, 255, 255, 0.04);
+  --text-primary: rgba(255, 255, 255, 0.90);
+  --text-secondary: rgba(255, 255, 255, 0.50);
+  --text-muted: rgba(255, 255, 255, 0.30);
 }

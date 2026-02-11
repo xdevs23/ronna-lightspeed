@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted } from 'vue'
+import { onMounted, onUnmounted, computed } from 'vue'
+import { useRoute } from 'vue-router'
 import Sidebar from '@/components/layout/Sidebar.vue'
 import TopBar from '@/components/layout/TopBar.vue'
 import StatusBar from '@/components/layout/StatusBar.vue'
@@ -9,9 +10,12 @@ import { useSettingsStore } from '@/stores/settings'
 import * as tauri from '@/lib/tauri'
 import type { UnlistenFn } from '@tauri-apps/api/event'
 
+const route = useRoute()
 const sessions = useSessionsStore()
 const agents = useAgentsStore()
 const _settings = useSettingsStore()
+
+const isSettings = computed(() => route.path === '/settings')
 
 const unlisteners: UnlistenFn[] = []
 
@@ -29,12 +33,17 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="grid grid-cols-[14rem_1fr] grid-rows-[3rem_1fr_1.5rem] h-screen w-screen overflow-hidden bg-zinc-50 dark:bg-zinc-950">
-    <TopBar class="col-span-2" />
-    <Sidebar />
-    <main class="overflow-hidden border-l border-zinc-200 dark:border-zinc-800">
-      <RouterView />
-    </main>
-    <StatusBar class="col-span-2" />
+  <div v-if="isSettings" class="h-screen w-screen overflow-hidden bg-bg">
+    <RouterView />
+  </div>
+  <div v-else class="h-screen w-screen flex overflow-hidden bg-bg">
+    <Sidebar class="w-60 shrink-0" />
+    <div class="flex-1 flex flex-col m-2 ml-0 rounded-2xl bg-surface shadow-lg ring-1 ring-border overflow-hidden">
+      <TopBar />
+      <main class="flex-1 overflow-hidden">
+        <RouterView />
+      </main>
+      <StatusBar />
+    </div>
   </div>
 </template>

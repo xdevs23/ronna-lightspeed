@@ -95,12 +95,12 @@ export interface EscalationResponse {
   approved: boolean
 }
 
-export interface KeysConfig {
-  openai?: ProviderConfig
-  anthropic?: ProviderConfig
-}
+export type ProviderType = 'openai' | 'anthropic' | 'openrouter'
 
-export interface ProviderConfig {
+export interface ModelProvider {
+  id: string
+  name: string
+  type: ProviderType
   api_key: string
   base_url?: string
 }

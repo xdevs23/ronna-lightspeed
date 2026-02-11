@@ -8,7 +8,7 @@ import type {
   StreamChunk,
   EscalationRequest,
   EscalationResponse,
-  KeysConfig,
+  ModelProvider,
   RoleDefinition,
   SkillDefinition,
   SessionState,
@@ -36,13 +36,16 @@ export const loadRoles = (projectPath: string) =>
 export const loadSkills = (projectPath: string) =>
   invoke<SkillDefinition[]>('load_skills', { projectPath })
 
-// --- Settings commands ---
+// --- Provider commands ---
 
-export const loadKeys = () =>
-  invoke<KeysConfig>('load_keys')
+export const listProviders = () =>
+  invoke<ModelProvider[]>('list_providers')
 
-export const saveKeys = (keys: KeysConfig) =>
-  invoke<void>('save_keys', { keys })
+export const saveProvider = (provider: ModelProvider) =>
+  invoke<void>('save_provider', { provider })
+
+export const deleteProvider = (providerId: string) =>
+  invoke<void>('delete_provider', { providerId })
 
 // --- Escalation commands ---
 

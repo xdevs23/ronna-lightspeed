@@ -24,38 +24,38 @@ function kindLabel(kind: EscalationRequest['kind']): string {
 </script>
 
 <template>
-  <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/40 dark:bg-black/60 backdrop-blur-sm">
-    <div class="bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-xl shadow-2xl w-96 overflow-hidden">
-      <div class="px-5 pt-5 pb-3">
-        <div class="flex items-center gap-2 mb-3">
-          <div class="h-2 w-2 rounded-full bg-amber-400 animate-pulse" />
-          <h3 class="text-sm font-semibold text-zinc-800 dark:text-zinc-200">Escalation Request</h3>
+  <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/30 backdrop-blur-sm">
+    <div class="bg-surface-raised rounded-3xl shadow-2xl ring-1 ring-border w-[26rem] overflow-hidden">
+      <div class="px-6 pt-6 pb-4">
+        <div class="flex items-center gap-2.5 mb-4">
+          <div class="h-2.5 w-2.5 rounded-full bg-amber-400 animate-pulse" />
+          <h3 class="text-base font-semibold text-text-primary">Escalation Request</h3>
         </div>
-        <div class="space-y-2">
-          <div class="flex items-center gap-2">
-            <span class="text-[10px] font-semibold uppercase tracking-wider text-zinc-400 dark:text-zinc-600 w-14">Agent</span>
-            <span class="text-xs font-mono text-zinc-700 dark:text-zinc-300">{{ request.agent_id }}</span>
+        <div class="space-y-3">
+          <div class="flex items-center gap-3">
+            <span class="text-[11px] font-medium uppercase tracking-wider text-text-muted w-14">Agent</span>
+            <span class="text-sm font-mono text-text-secondary">{{ request.agent_id }}</span>
           </div>
-          <div class="flex items-center gap-2">
-            <span class="text-[10px] font-semibold uppercase tracking-wider text-zinc-400 dark:text-zinc-600 w-14">Access</span>
-            <span class="text-xs font-mono text-amber-600 dark:text-amber-400">{{ kindLabel(request.kind) }}</span>
+          <div class="flex items-center gap-3">
+            <span class="text-[11px] font-medium uppercase tracking-wider text-text-muted w-14">Access</span>
+            <span class="text-sm font-mono text-amber-600">{{ kindLabel(request.kind) }}</span>
           </div>
-          <div class="flex gap-2">
-            <span class="text-[10px] font-semibold uppercase tracking-wider text-zinc-400 dark:text-zinc-600 w-14 pt-0.5">Reason</span>
-            <p class="text-xs text-zinc-600 dark:text-zinc-400 leading-relaxed">{{ request.reason }}</p>
+          <div class="flex gap-3">
+            <span class="text-[11px] font-medium uppercase tracking-wider text-text-muted w-14 pt-0.5">Reason</span>
+            <p class="text-sm text-text-secondary leading-relaxed">{{ request.reason }}</p>
           </div>
         </div>
       </div>
-      <div class="flex border-t border-zinc-200 dark:border-zinc-800">
+      <div class="flex gap-3 px-6 pb-6 pt-2">
         <button
           @click="respond(false)"
-          class="flex-1 py-3 text-xs font-medium text-zinc-500 dark:text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800/50 transition-colors"
+          class="flex-1 py-2.5 rounded-2xl text-sm font-medium text-text-secondary bg-bg hover:bg-surface-hover transition-colors duration-150"
         >
           Deny
         </button>
         <button
           @click="respond(true)"
-          class="flex-1 py-3 text-xs font-medium text-ronna-600 dark:text-ronna-400 border-l border-zinc-200 dark:border-zinc-800 hover:bg-ronna-50 dark:hover:bg-ronna-500/10 transition-colors"
+          class="flex-1 py-2.5 rounded-2xl text-sm font-medium text-white bg-ronna-600 hover:bg-ronna-700 transition-colors duration-150"
         >
           Allow
         </button>

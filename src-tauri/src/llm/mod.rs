@@ -1,6 +1,7 @@
 pub mod anthropic;
 pub mod config;
 pub mod openai;
+pub mod providers;
 pub mod types;
 
 use types::{CompletionRequest, CompletionResponse, EventStream, LlmError};

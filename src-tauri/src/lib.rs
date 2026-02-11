@@ -10,7 +10,25 @@ pub mod skills;
 pub mod worktree;
 mod platform;
 
+use llm::providers::{ModelProvider, ProviderStore};
+use platform::Platform;
+use tauri::Manager;
 use tracing_subscriber::{fmt, EnvFilter};
+
+#[tauri::command]
+fn list_providers(store: tauri::State<'_, ProviderStore>) -> Vec<ModelProvider> {
+    store.list()
+}
+
+#[tauri::command]
+fn save_provider(provider: ModelProvider, store: tauri::State<'_, ProviderStore>) {
+    store.save(provider);
+}
+
+#[tauri::command]
+fn delete_provider(provider_id: String, store: tauri::State<'_, ProviderStore>) {
+    store.delete(&provider_id);
+}
 
 pub fn run() {
     fmt()
@@ -28,8 +46,17 @@ pub fn run() {
     builder
         .setup(|app| {
             platform::ensure_directories(app)?;
+
+            let config_dir = platform::current().config_dir();
+            app.manage(ProviderStore::load(&config_dir));
+
             Ok(())
         })
+        .invoke_handler(tauri::generate_handler![
+            list_providers,
+            save_provider,
+            delete_provider,
+        ])
         .run(tauri::generate_context!())
         .expect("failed to run Ronna Lightspeed");
 }
