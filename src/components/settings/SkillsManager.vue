@@ -4,6 +4,7 @@ import { useSessionsStore } from '@/stores/sessions'
 import type { SkillDefinition } from '@/lib/types'
 import * as tauri from '@/lib/tauri'
 import { ChevronDown } from 'lucide-vue-next'
+import ActionButton from '@/components/shared/ActionButton.vue'
 
 const sessions = useSessionsStore()
 const skills = ref<SkillDefinition[]>([])
@@ -56,7 +57,7 @@ onMounted(async () => {
       :key="skill.name"
       class="rounded-xl border border-border bg-bg/50 overflow-hidden"
     >
-      <button
+      <ActionButton
         @click="toggle(skill.name)"
         class="w-full flex items-center justify-between px-3 py-2.5 text-left hover:bg-surface-hover transition-colors duration-150"
       >
@@ -68,7 +69,7 @@ onMounted(async () => {
           class="w-3.5 h-3.5 text-text-muted transition-transform duration-150"
           :class="expanded === skill.name ? 'rotate-180' : ''"
         />
-      </button>
+      </ActionButton>
 
       <div v-if="expanded === skill.name" class="px-3 pb-3 space-y-2 border-t border-border">
         <p class="pt-2 text-xs text-text-secondary">{{ skill.description }}</p>

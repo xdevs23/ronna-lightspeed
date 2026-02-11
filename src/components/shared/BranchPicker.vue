@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref } from 'vue'
 import { GitBranch, ChevronDown } from 'lucide-vue-next'
+import ActionButton from '@/components/shared/ActionButton.vue'
 
 const props = defineProps<{
   modelValue: string
@@ -21,20 +22,20 @@ function select(branch: string) {
 
 <template>
   <div class="relative">
-    <button
+    <ActionButton
       @click="open = !open"
       class="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-border bg-bg text-xs font-mono font-medium text-text-secondary hover:border-border transition-colors duration-150"
     >
       <GitBranch class="w-3 h-3 text-text-muted" />
       {{ props.modelValue || 'Select branch' }}
       <ChevronDown class="w-3 h-3 text-text-muted ml-1" />
-    </button>
+    </ActionButton>
 
     <div
       v-if="open"
       class="absolute top-full left-0 mt-1 w-48 max-h-48 overflow-y-auto rounded-xl border border-border bg-surface-raised shadow-lg z-10"
     >
-      <button
+      <ActionButton
         v-for="branch in props.branches"
         :key="branch"
         @click="select(branch)"
@@ -46,7 +47,7 @@ function select(branch: string) {
         ]"
       >
         {{ branch }}
-      </button>
+      </ActionButton>
       <div v-if="props.branches.length === 0" class="px-3 py-3 text-xs text-text-muted text-center">
         No branches found
       </div>

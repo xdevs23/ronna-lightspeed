@@ -3,6 +3,7 @@ import { ref, onMounted, onUnmounted } from 'vue'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { Minus, Square, X, Maximize2 } from 'lucide-vue-next'
 import { showWindowControls } from '@/lib/tauri'
+import ActionButton from '@/components/shared/ActionButton.vue'
 
 const visible = ref(false)
 const maximized = ref(false)
@@ -24,24 +25,24 @@ onMounted(async () => {
 
 <template>
   <div v-if="visible" class="flex items-center gap-1.5 pl-2 ml-2 border-l border-border-subtle">
-    <button
+    <ActionButton
       @click="appWindow.minimize()"
       class="flex items-center justify-center w-7 h-7 rounded-lg text-text-muted hover:text-text-secondary hover:bg-bg/50 transition-colors duration-150"
     >
       <Minus class="w-3.5 h-3.5" />
-    </button>
-    <button
+    </ActionButton>
+    <ActionButton
       @click="appWindow.toggleMaximize()"
       class="flex items-center justify-center w-7 h-7 rounded-lg text-text-muted hover:text-text-secondary hover:bg-bg/50 transition-colors duration-150"
     >
       <Maximize2 v-if="!maximized" class="w-3 h-3" />
       <Square v-else class="w-3 h-3" />
-    </button>
-    <button
+    </ActionButton>
+    <ActionButton
       @click="appWindow.close()"
       class="flex items-center justify-center w-7 h-7 rounded-lg text-text-muted hover:text-red-500 hover:bg-red-500/10 transition-colors duration-150"
     >
       <X class="w-3.5 h-3.5" />
-    </button>
+    </ActionButton>
   </div>
 </template>

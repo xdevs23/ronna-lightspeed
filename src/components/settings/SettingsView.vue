@@ -6,6 +6,7 @@ import WindowControls from '@/components/layout/WindowControls.vue'
 import ProvidersConfig from './ProvidersConfig.vue'
 import RolesEditor from './RolesEditor.vue'
 import SkillsManager from './SkillsManager.vue'
+import ActionButton from '@/components/shared/ActionButton.vue'
 
 const router = useRouter()
 
@@ -27,18 +28,18 @@ const tabs = [
     <!-- Header -->
     <header class="w-full max-w-2xl flex items-center justify-between px-6 pt-2 pb-6">
       <h1 class="text-2xl font-semibold text-text-primary tracking-tight">Settings</h1>
-      <button
+      <ActionButton
         @click="router.push('/session')"
         class="flex items-center justify-center w-8 h-8 rounded-[10px] text-text-muted hover:text-text-secondary bg-bg hover:bg-surface-hover transition-all duration-150"
       >
         <X class="w-4 h-4" />
-      </button>
+      </ActionButton>
     </header>
 
     <!-- Segmented tab control -->
     <div class="w-full max-w-2xl px-6 pb-8">
       <div class="inline-flex p-1 rounded-xl bg-bg">
-        <button
+        <ActionButton
           v-for="tab in tabs"
           :key="tab.id"
           @click="activeTab = tab.id"
@@ -50,7 +51,7 @@ const tabs = [
           ]"
         >
           {{ tab.label }}
-        </button>
+        </ActionButton>
       </div>
     </div>
 

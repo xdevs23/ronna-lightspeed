@@ -5,6 +5,7 @@ import { useSettingsStore } from '@/stores/settings'
 import { computed } from 'vue'
 import { Zap, Sun, Moon } from 'lucide-vue-next'
 import WindowControls from './WindowControls.vue'
+import ActionButton from '@/components/shared/ActionButton.vue'
 
 const sessions = useSessionsStore()
 const agents = useAgentsStore()
@@ -49,7 +50,7 @@ const isAuto = computed(() => settings.theme === 'system')
     </div>
 
     <div class="flex items-center gap-2">
-      <button
+      <ActionButton
         @click="settings.cycleTheme()"
         class="flex items-center justify-center w-8 h-8 rounded-lg text-text-muted hover:text-text-secondary hover:bg-bg/50 transition-colors duration-150"
         :class="!isAuto && 'ring-1 ring-border'"
@@ -57,7 +58,7 @@ const isAuto = computed(() => settings.theme === 'system')
       >
         <Sun v-if="themeIcon === 'sun'" class="w-4 h-4" />
         <Moon v-else class="w-4 h-4" />
-      </button>
+      </ActionButton>
       <WindowControls />
     </div>
   </header>

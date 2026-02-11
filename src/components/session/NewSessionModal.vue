@@ -5,6 +5,7 @@ import { useSessionsStore } from '@/stores/sessions'
 import { useRouter } from 'vue-router'
 import { listBranches } from '@/lib/tauri'
 import { X, FolderOpen, GitBranch, ChevronDown, Check, Loader2 } from 'lucide-vue-next'
+import ActionButton from '@/components/shared/ActionButton.vue'
 
 const emit = defineEmits<{ close: [] }>()
 
@@ -114,12 +115,12 @@ async function create() {
             <!-- Header -->
             <div class="flex items-center justify-between">
               <h2 class="text-lg font-semibold text-text-primary">New Session</h2>
-              <button
+              <ActionButton
                 @click="emit('close')"
                 class="flex items-center justify-center w-7 h-7 rounded-[10px] text-text-muted hover:text-text-secondary bg-bg hover:bg-surface-hover transition-all duration-150"
               >
                 <X class="w-3.5 h-3.5" />
-              </button>
+              </ActionButton>
             </div>
 
             <!-- Form -->
@@ -127,7 +128,7 @@ async function create() {
               <!-- Project selector -->
               <div>
                 <label class="block text-[11px] font-medium text-text-muted uppercase tracking-wider mb-1.5">Project</label>
-                <button
+                <ActionButton
                   @click="pickFolder"
                   class="w-full flex items-center gap-3 px-4 py-3.5 rounded-xl bg-bg hover:bg-surface-hover transition-all duration-150 text-left"
                 >
@@ -137,13 +138,13 @@ async function create() {
                     <span class="block text-xs text-text-muted font-mono truncate mt-0.5">{{ projectPath }}</span>
                   </div>
                   <span v-else class="flex-1 text-sm text-text-muted">Select a project folder</span>
-                </button>
+                </ActionButton>
               </div>
 
               <!-- Branch selector -->
               <div class="relative">
                 <label class="block text-[11px] font-medium text-text-muted uppercase tracking-wider mb-1.5">Branch</label>
-                <button
+                <ActionButton
                   @click="branches.length > 0 && (branchOpen = !branchOpen)"
                   :disabled="branches.length === 0"
                   class="w-full flex items-center justify-between px-4 py-3 rounded-xl bg-bg transition-all duration-150"
@@ -161,7 +162,7 @@ async function create() {
                     class="w-4 h-4 shrink-0 text-text-muted transition-transform duration-150"
                     :class="branchOpen ? 'rotate-180' : ''"
                   />
-                </button>
+                </ActionButton>
 
                 <Transition
                   enter-active-class="duration-150 ease-out"
@@ -175,7 +176,7 @@ async function create() {
                     v-if="branchOpen"
                     class="absolute z-10 left-0 right-0 mt-1.5 rounded-xl bg-surface-raised shadow-xl ring-1 ring-border overflow-hidden max-h-48 overflow-y-auto"
                   >
-                    <button
+                    <ActionButton
                       v-for="b in branches"
                       :key="b"
                       @click="selectBranch(b)"
@@ -184,7 +185,7 @@ async function create() {
                     >
                       <span class="text-sm font-mono text-text-primary truncate">{{ b }}</span>
                       <Check v-if="branch === b" class="w-4 h-4 shrink-0 text-ronna-500" />
-                    </button>
+                    </ActionButton>
                   </div>
                 </Transition>
               </div>
@@ -195,19 +196,19 @@ async function create() {
 
             <!-- Actions -->
             <div class="flex items-center justify-end gap-2 pt-1">
-              <button
+              <ActionButton
                 @click="emit('close')"
                 class="px-4 py-2 rounded-xl text-sm font-medium text-text-muted hover:text-text-secondary transition-colors duration-150"
               >
                 Cancel
-              </button>
-              <button
+              </ActionButton>
+              <ActionButton
                 @click="create"
                 :disabled="!canCreate || loading"
                 class="px-5 py-2 rounded-xl text-sm font-medium bg-ronna-600 text-white hover:bg-ronna-700 disabled:opacity-30 transition-all duration-150"
               >
                 {{ loading ? 'Creating...' : 'Create' }}
-              </button>
+              </ActionButton>
             </div>
           </div>
         </Transition>

@@ -3,6 +3,7 @@ import { ref, computed, onMounted } from 'vue'
 import type { ModelProvider, ProviderType } from '@/lib/types'
 import { listProviders, saveProvider, deleteProvider } from '@/lib/tauri'
 import { X, Plus, Trash2, Server, ChevronDown, Check } from 'lucide-vue-next'
+import ActionButton from '@/components/shared/ActionButton.vue'
 
 const providers = ref<ModelProvider[]>([])
 const editing = ref<ModelProvider | null>(null)
@@ -110,12 +111,12 @@ function mask(key: string): string {
           </div>
           <span class="text-xs font-mono text-text-muted mt-0.5 block">{{ mask(provider.api_key) }}</span>
         </div>
-        <button
+        <ActionButton
           @click.stop="removeProvider(provider.id)"
           class="shrink-0 flex items-center justify-center w-7 h-7 rounded-lg opacity-0 group-hover:opacity-100 text-text-muted hover:text-red-500 transition-all duration-150"
         >
           <Trash2 class="w-4 h-4" />
-        </button>
+        </ActionButton>
       </div>
     </div>
 
@@ -126,24 +127,24 @@ function mask(key: string): string {
       </div>
       <p class="text-sm font-medium text-text-secondary mb-1">No providers configured</p>
       <p class="text-xs text-text-muted mb-6">Add an API provider to start using models</p>
-      <button
+      <ActionButton
         @click="addProvider"
         class="flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-medium bg-ronna-600 text-white hover:bg-ronna-700 transition-colors duration-150"
       >
         <Plus class="w-4 h-4" />
         Add provider
-      </button>
+      </ActionButton>
     </div>
 
     <!-- Add button (when providers exist) -->
-    <button
+    <ActionButton
       v-if="providers.length > 0 && !editing"
       @click="addProvider"
       class="flex items-center gap-2 px-4 py-2.5 rounded-xl text-sm font-medium text-text-muted hover:text-text-secondary hover:bg-bg transition-all duration-150"
     >
       <Plus class="w-4 h-4" />
       Add provider
-    </button>
+    </ActionButton>
 
     <!-- Modal -->
     <Teleport to="body">
@@ -172,12 +173,12 @@ function mask(key: string): string {
                 <h2 class="text-lg font-semibold text-text-primary">
                   {{ isNew ? 'New Provider' : 'Edit Provider' }}
                 </h2>
-                <button
+                <ActionButton
                   @click="cancelEdit"
                   class="flex items-center justify-center w-7 h-7 rounded-[10px] text-text-muted hover:text-text-secondary bg-bg hover:bg-surface-hover transition-all duration-150"
                 >
                   <X class="w-3.5 h-3.5" />
-                </button>
+                </ActionButton>
               </div>
 
               <!-- Form -->
@@ -185,7 +186,7 @@ function mask(key: string): string {
                 <!-- Vendor selector -->
                 <div class="relative">
                   <label class="block text-[11px] font-medium text-text-muted uppercase tracking-wider mb-1.5">Vendor</label>
-                  <button
+                  <ActionButton
                     @click="vendorOpen = !vendorOpen"
                     class="w-full flex items-center justify-between px-4 py-3 rounded-xl bg-bg hover:bg-surface-hover transition-all duration-150"
                   >
@@ -197,7 +198,7 @@ function mask(key: string): string {
                       class="w-4 h-4 shrink-0 text-text-muted transition-transform duration-150"
                       :class="vendorOpen ? 'rotate-180' : ''"
                     />
-                  </button>
+                  </ActionButton>
 
                   <Transition
                     enter-active-class="duration-150 ease-out"
@@ -208,7 +209,7 @@ function mask(key: string): string {
                     leave-to-class="opacity-0 -translate-y-1"
                   >
                     <div v-if="vendorOpen" class="absolute z-10 left-0 right-0 mt-1.5 rounded-xl bg-surface-raised shadow-xl ring-1 ring-border overflow-hidden">
-                      <button
+                      <ActionButton
                         v-for="pt in providerTypes"
                         :key="pt.id"
                         @click="selectVendor(pt.id)"
@@ -227,7 +228,7 @@ function mask(key: string): string {
                           v-if="editing!.type === pt.id"
                           class="w-4 h-4 shrink-0 text-ronna-500"
                         />
-                      </button>
+                      </ActionButton>
                     </div>
                   </Transition>
                 </div>
@@ -268,19 +269,19 @@ function mask(key: string): string {
 
               <!-- Actions -->
               <div class="flex items-center justify-end gap-2 pt-1">
-                <button
+                <ActionButton
                   @click="cancelEdit"
                   class="px-4 py-2 rounded-xl text-sm font-medium text-text-muted hover:text-text-secondary transition-colors duration-150"
                 >
                   Cancel
-                </button>
-                <button
+                </ActionButton>
+                <ActionButton
                   @click="saveEdit"
                   :disabled="!canSave"
                   class="px-5 py-2 rounded-xl text-sm font-medium bg-ronna-600 text-white hover:bg-ronna-700 disabled:opacity-30 transition-all duration-150"
                 >
                   {{ isNew ? 'Add' : 'Save' }}
-                </button>
+                </ActionButton>
               </div>
             </div>
           </Transition>

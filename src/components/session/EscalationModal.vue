@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import type { EscalationRequest } from '@/lib/types'
 import * as tauri from '@/lib/tauri'
+import ActionButton from '@/components/shared/ActionButton.vue'
 
 const props = defineProps<{
   request: EscalationRequest
@@ -47,18 +48,18 @@ function kindLabel(kind: EscalationRequest['kind']): string {
         </div>
       </div>
       <div class="flex gap-3 px-6 pb-6 pt-2">
-        <button
+        <ActionButton
           @click="respond(false)"
           class="flex-1 py-2.5 rounded-2xl text-sm font-medium text-text-secondary bg-bg hover:bg-surface-hover transition-colors duration-150"
         >
           Deny
-        </button>
-        <button
+        </ActionButton>
+        <ActionButton
           @click="respond(true)"
           class="flex-1 py-2.5 rounded-2xl text-sm font-medium text-white bg-ronna-600 hover:bg-ronna-700 transition-colors duration-150"
         >
           Allow
-        </button>
+        </ActionButton>
       </div>
     </div>
   </div>
