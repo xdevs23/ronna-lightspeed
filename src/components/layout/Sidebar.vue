@@ -26,11 +26,11 @@ function toggleSettings() {
     </div>
 
     <!-- Sessions -->
-    <nav class="flex-1 overflow-y-auto px-3">
-      <p class="px-3 mb-3 text-[11px] font-medium text-text-muted uppercase tracking-wider">Sessions</p>
+    <nav class="flex-1 overflow-y-auto px-3 pt-4">
+      <p class="px-2 mb-2 text-[11px] font-medium text-text-muted uppercase tracking-wider">Sessions</p>
 
-      <div v-if="sessions.sessionList.length === 0" class="px-3 py-10 text-center">
-        <p class="text-sm text-text-muted">No active sessions</p>
+      <div v-if="sessions.sessionList.length === 0" class="px-2 py-8 text-center">
+        <p class="text-[13px] text-text-muted">No active sessions</p>
       </div>
 
       <button
@@ -50,7 +50,7 @@ function toggleSettings() {
     </nav>
 
     <!-- Settings toggle -->
-    <div class="px-3 py-3">
+    <div class="px-3 py-3 border-t border-border-subtle">
       <button
         @click="toggleSettings()"
         class="w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-sm transition-colors duration-150"
