@@ -42,5 +42,12 @@ export const useSettingsStore = defineStore('settings', () => {
 
   applyTheme()
 
-  return { theme, resolvedTheme, setTheme, cycleTheme, applyTheme }
+  const sidebarCollapsed = ref(localStorage.getItem('ronna-sidebar-collapsed') === 'true')
+
+  function toggleSidebar() {
+    sidebarCollapsed.value = !sidebarCollapsed.value
+    localStorage.setItem('ronna-sidebar-collapsed', String(sidebarCollapsed.value))
+  }
+
+  return { theme, resolvedTheme, setTheme, cycleTheme, applyTheme, sidebarCollapsed, toggleSidebar }
 })
