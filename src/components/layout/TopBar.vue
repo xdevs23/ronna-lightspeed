@@ -3,7 +3,7 @@ import { useSessionsStore } from '@/stores/sessions'
 import { useAgentsStore } from '@/stores/agents'
 import { useSettingsStore } from '@/stores/settings'
 import { computed } from 'vue'
-import { Zap, Sun, Moon, Monitor } from 'lucide-vue-next'
+import { Zap, Sun, Moon } from 'lucide-vue-next'
 import WindowControls from './WindowControls.vue'
 
 const sessions = useSessionsStore()
@@ -16,10 +16,10 @@ const activeAgents = computed(() => {
 })
 
 const themeIcon = computed(() => {
-  if (settings.theme === 'dark') return 'moon'
-  if (settings.theme === 'light') return 'sun'
-  return 'system'
+  return settings.resolvedTheme() === 'dark' ? 'moon' : 'sun'
 })
+
+const isAuto = computed(() => settings.theme === 'system')
 </script>
 
 <template>
@@ -52,11 +52,11 @@ const themeIcon = computed(() => {
       <button
         @click="settings.cycleTheme()"
         class="flex items-center justify-center w-8 h-8 rounded-lg text-text-muted hover:text-text-secondary hover:bg-bg/50 transition-colors duration-150"
-        :title="`Theme: ${settings.theme}`"
+        :class="!isAuto && 'ring-1 ring-border'"
+        :title="isAuto ? 'Theme: auto' : `Theme: forced ${settings.theme}`"
       >
         <Sun v-if="themeIcon === 'sun'" class="w-4 h-4" :stroke-width="1.5" />
-        <Moon v-else-if="themeIcon === 'moon'" class="w-4 h-4" :stroke-width="1.5" />
-        <Monitor v-else class="w-4 h-4" :stroke-width="1.5" />
+        <Moon v-else class="w-4 h-4" :stroke-width="1.5" />
       </button>
       <div class="w-px h-4 bg-border-subtle" />
       <WindowControls />

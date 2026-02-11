@@ -26,9 +26,12 @@ export const useSettingsStore = defineStore('settings', () => {
   }
 
   function cycleTheme() {
-    const order: Theme[] = ['system', 'dark', 'light']
-    const idx = order.indexOf(theme.value)
-    setTheme(order[(idx + 1) % order.length]!)
+    if (theme.value !== 'system') {
+      setTheme('system')
+    } else {
+      const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches
+      setTheme(prefersDark ? 'light' : 'dark')
+    }
   }
 
   if (typeof window !== 'undefined') {
