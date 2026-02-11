@@ -46,6 +46,10 @@ export const useSessionsStore = defineStore('sessions', () => {
     }
   }
 
+  function forProject(projectPath: string) {
+    return sessionList.value.filter((s) => s.project_path === projectPath)
+  }
+
   return {
     sessions,
     sessionList,
@@ -56,5 +60,6 @@ export const useSessionsStore = defineStore('sessions', () => {
     destroy,
     setActive,
     handleStateChange,
+    forProject,
   }
 })

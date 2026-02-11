@@ -1,18 +1,12 @@
 <script setup lang="ts">
-import { ref } from 'vue'
 import { useSessionsStore } from '@/stores/sessions'
 import { useAgentsStore } from '@/stores/agents'
 import { computed } from 'vue'
-import { Plus } from 'lucide-vue-next'
 import AgentPanel from './AgentPanel.vue'
 import MessageThread from './MessageThread.vue'
-import NewSessionModal from './NewSessionModal.vue'
-import ActionButton from '@/components/shared/ActionButton.vue'
 
 const sessions = useSessionsStore()
 const agents = useAgentsStore()
-
-const showNewSession = ref(false)
 
 const sessionAgents = computed(() => {
   if (!sessions.activeSessionId) return []
@@ -38,15 +32,8 @@ const sessionActivity = computed(() => {
         <h2 class="text-xl font-semibold text-text-primary tracking-tight">Ronna Lightspeed</h2>
         <p class="mt-3 text-sm text-text-muted leading-relaxed">
           Multi-agent coding orchestration.<br />
-          Create a session to get started.
+          Track a project to get started.
         </p>
-        <ActionButton
-          @click="showNewSession = true"
-          class="mt-6 inline-flex items-center gap-2 px-5 py-2.5 rounded-xl text-sm font-medium bg-ronna-600 text-white hover:bg-ronna-700 transition-colors duration-150"
-        >
-          <Plus class="w-4 h-4" />
-          New Session
-        </ActionButton>
       </div>
     </div>
 
@@ -70,6 +57,4 @@ const sessionActivity = computed(() => {
       </div>
     </template>
   </div>
-
-  <NewSessionModal v-if="showNewSession" @close="showNewSession = false" />
 </template>

@@ -9,6 +9,7 @@ import type {
   EscalationRequest,
   EscalationResponse,
   ModelProvider,
+  TrackedProject,
   RoleDefinition,
   SkillDefinition,
   SessionState,
@@ -31,6 +32,15 @@ export const listBranches = (projectPath: string) =>
   invoke<string[]>('list_branches', { projectPath })
 
 // --- Project commands ---
+
+export const listProjects = () =>
+  invoke<TrackedProject[]>('list_projects')
+
+export const addProject = (project: TrackedProject) =>
+  invoke<void>('add_project', { project })
+
+export const removeProject = (projectId: string) =>
+  invoke<void>('remove_project', { projectId })
 
 export const initProject = (path: string) =>
   invoke<void>('init_project', { path })

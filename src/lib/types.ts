@@ -112,4 +112,10 @@ export interface SkillDefinition {
   script?: string
 }
 
+export interface TrackedProject {
+  id: string
+  name: string
+  path: string
+}
+
 export type Theme = 'light' | 'dark' | 'system'

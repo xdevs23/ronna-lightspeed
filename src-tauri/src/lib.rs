@@ -12,6 +12,7 @@ mod platform;
 
 use llm::providers::{ModelProvider, ProviderStore};
 use platform::Platform;
+use project::tracked::{ProjectStore, TrackedProject};
 use session::manager::SessionManager;
 use session::types::{SessionConfig, SessionInfo};
 use tauri::{Emitter, Manager};
@@ -39,6 +40,23 @@ fn save_provider(provider: ModelProvider, store: tauri::State<'_, ProviderStore>
 #[tauri::command]
 fn delete_provider(provider_id: String, store: tauri::State<'_, ProviderStore>) {
     store.delete(&provider_id);
+}
+
+// --- Project commands ---
+
+#[tauri::command]
+fn list_projects(store: tauri::State<'_, ProjectStore>) -> Vec<TrackedProject> {
+    store.list()
+}
+
+#[tauri::command]
+fn add_project(project: TrackedProject, store: tauri::State<'_, ProjectStore>) {
+    store.add(project);
+}
+
+#[tauri::command]
+fn remove_project(project_id: String, store: tauri::State<'_, ProjectStore>) {
+    store.remove(&project_id);
 }
 
 // --- Session commands ---
@@ -125,6 +143,7 @@ pub fn run() {
 
             let config_dir = platform::current().config_dir();
             app.manage(ProviderStore::load(&config_dir));
+            app.manage(ProjectStore::load(&config_dir));
             app.manage(SessionManager::new());
 
             Ok(())
@@ -134,6 +153,9 @@ pub fn run() {
             list_providers,
             save_provider,
             delete_provider,
+            list_projects,
+            add_project,
+            remove_project,
             create_session,
             list_sessions,
             destroy_session,
