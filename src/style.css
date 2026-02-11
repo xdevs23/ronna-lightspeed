@@ -55,10 +55,10 @@
 }
 
 .dark {
-  --bg: #0a0a0b;
-  --surface: #161616;
-  --surface-hover: #1c1c1e;
-  --surface-raised: #1e1e20;
+  --bg: #111113;
+  --surface: #000000;
+  --surface-hover: #1a1a1c;
+  --surface-raised: #0c0c0e;
   --border: rgba(255, 255, 255, 0.06);
   --border-subtle: rgba(255, 255, 255, 0.04);
   --text-primary: rgba(255, 255, 255, 0.90);
