@@ -56,7 +56,7 @@ function formatTime(timestamp: string): string {
             <ArrowRight class="w-3 h-3 text-border" />
             <span class="text-xs text-text-muted">{{ (entry.data as AgentMessage).to }}</span>
           </div>
-          <p class="text-sm text-text-secondary leading-relaxed whitespace-pre-wrap break-words">{{ (entry.data as AgentMessage).content }}</p>
+          <p class="text-sm text-text-secondary leading-relaxed whitespace-pre-wrap break-words select-text">{{ (entry.data as AgentMessage).content }}</p>
         </div>
 
         <div v-else-if="isAction(entry)" class="min-w-0">

@@ -33,10 +33,10 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div v-if="isSettings" class="h-screen w-screen overflow-hidden bg-bg">
+  <div v-if="isSettings" class="h-screen w-screen overflow-hidden bg-bg select-none">
     <RouterView />
   </div>
-  <div v-else class="h-screen w-screen flex overflow-hidden bg-bg">
+  <div v-else class="h-screen w-screen flex overflow-hidden bg-bg select-none">
     <Sidebar class="w-60 shrink-0" />
     <div class="flex-1 flex flex-col m-2 ml-0 rounded-2xl bg-surface shadow-lg ring-1 ring-border overflow-hidden">
       <TopBar />

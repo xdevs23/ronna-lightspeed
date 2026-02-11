@@ -36,7 +36,7 @@ const stateLabels: Record<string, string> = {
         {{ stateLabels[agent.state] ?? agent.state }}
       </span>
     </div>
-    <div v-if="streamText" class="mt-2 ml-[18px] text-[11px] text-text-secondary font-mono leading-relaxed line-clamp-2 break-all">
+    <div v-if="streamText" class="mt-2 ml-[18px] text-[11px] text-text-secondary font-mono leading-relaxed line-clamp-2 break-all select-text">
       {{ streamText.slice(-80) }}
     </div>
   </div>

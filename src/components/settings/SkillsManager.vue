@@ -78,7 +78,7 @@ onMounted(async () => {
         </div>
         <div class="mt-1">
           <p class="text-[10px] font-semibold uppercase tracking-widest text-text-muted mb-1">Instructions</p>
-          <pre class="text-[11px] font-mono text-text-secondary whitespace-pre-wrap leading-relaxed bg-bg rounded-lg px-2.5 py-2 max-h-48 overflow-y-auto">{{ skill.instructions }}</pre>
+          <pre class="text-[11px] font-mono text-text-secondary whitespace-pre-wrap leading-relaxed bg-bg rounded-lg px-2.5 py-2 max-h-48 overflow-y-auto select-text">{{ skill.instructions }}</pre>
         </div>
       </div>
     </div>
