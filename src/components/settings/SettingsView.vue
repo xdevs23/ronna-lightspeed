@@ -2,6 +2,7 @@
 import { ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { X } from 'lucide-vue-next'
+import WindowControls from '@/components/layout/WindowControls.vue'
 import ProvidersConfig from './ProvidersConfig.vue'
 import RolesEditor from './RolesEditor.vue'
 import SkillsManager from './SkillsManager.vue'
@@ -18,8 +19,13 @@ const tabs = [
 
 <template>
   <div class="h-full flex flex-col items-center bg-surface">
+    <!-- Drag region + window controls -->
+    <div data-tauri-drag-region class="w-full flex items-center justify-end h-10 shrink-0 px-3">
+      <WindowControls />
+    </div>
+
     <!-- Header -->
-    <header class="w-full max-w-2xl flex items-center justify-between px-6 pt-10 pb-6">
+    <header class="w-full max-w-2xl flex items-center justify-between px-6 pt-2 pb-6">
       <h1 class="text-2xl font-semibold text-text-primary tracking-tight">Settings</h1>
       <button
         @click="router.push('/session')"

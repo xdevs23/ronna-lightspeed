@@ -19,10 +19,10 @@ function toggleSettings() {
 
 <template>
   <aside class="flex flex-col overflow-hidden">
-    <!-- Branding -->
-    <div class="flex items-center gap-2.5 px-5 h-13 shrink-0">
-      <div class="h-2 w-2 rounded-full bg-ronna-500 animate-pulse" />
-      <span class="text-sm font-semibold tracking-wide uppercase text-text-muted">Ronna</span>
+    <!-- Branding (drag region) -->
+    <div data-tauri-drag-region class="flex items-center gap-2.5 px-5 h-13 shrink-0">
+      <div class="h-2 w-2 rounded-full bg-ronna-500 animate-pulse pointer-events-none" />
+      <span class="text-sm font-semibold tracking-wide uppercase text-text-muted pointer-events-none">Ronna</span>
     </div>
 
     <!-- Sessions -->

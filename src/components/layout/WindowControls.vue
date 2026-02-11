@@ -1,0 +1,42 @@
+<script setup lang="ts">
+import { ref, onMounted, onUnmounted } from 'vue'
+import { getCurrentWindow } from '@tauri-apps/api/window'
+import { Minus, Square, X, Maximize2 } from 'lucide-vue-next'
+
+const maximized = ref(false)
+const appWindow = getCurrentWindow()
+
+async function syncMaximized() {
+  maximized.value = await appWindow.isMaximized()
+}
+
+onMounted(() => {
+  syncMaximized()
+  const unlisten = appWindow.onResized(() => syncMaximized())
+  onUnmounted(async () => (await unlisten)())
+})
+</script>
+
+<template>
+  <div class="flex items-center gap-1.5">
+    <button
+      @click="appWindow.minimize()"
+      class="flex items-center justify-center w-7 h-7 rounded-lg text-text-muted hover:text-text-secondary hover:bg-bg/50 transition-colors duration-150"
+    >
+      <Minus class="w-3.5 h-3.5" :stroke-width="1.5" />
+    </button>
+    <button
+      @click="appWindow.toggleMaximize()"
+      class="flex items-center justify-center w-7 h-7 rounded-lg text-text-muted hover:text-text-secondary hover:bg-bg/50 transition-colors duration-150"
+    >
+      <Maximize2 v-if="!maximized" class="w-3 h-3" :stroke-width="1.5" />
+      <Square v-else class="w-3 h-3" :stroke-width="1.5" />
+    </button>
+    <button
+      @click="appWindow.close()"
+      class="flex items-center justify-center w-7 h-7 rounded-lg text-text-muted hover:text-red-500 hover:bg-red-500/10 transition-colors duration-150"
+    >
+      <X class="w-3.5 h-3.5" :stroke-width="1.5" />
+    </button>
+  </div>
+</template>

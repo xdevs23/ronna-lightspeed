@@ -4,6 +4,7 @@ import { useAgentsStore } from '@/stores/agents'
 import { useSettingsStore } from '@/stores/settings'
 import { computed } from 'vue'
 import { Zap, Sun, Moon, Monitor } from 'lucide-vue-next'
+import WindowControls from './WindowControls.vue'
 
 const sessions = useSessionsStore()
 const agents = useAgentsStore()
@@ -22,7 +23,7 @@ const themeIcon = computed(() => {
 </script>
 
 <template>
-  <header class="flex items-center justify-between h-13 px-5 border-b border-border-subtle shrink-0">
+  <header data-tauri-drag-region class="flex items-center justify-between h-13 px-5 border-b border-border-subtle shrink-0">
     <div class="flex items-center gap-3">
       <template v-if="sessions.activeSession">
         <div class="flex items-center gap-2 px-3 py-1.5 rounded-lg bg-bg/50">
@@ -44,10 +45,10 @@ const themeIcon = computed(() => {
           />
         </div>
       </template>
-      <span v-else class="text-sm text-text-muted">No active session</span>
+      <span v-else class="text-sm text-text-muted pointer-events-none">No active session</span>
     </div>
 
-    <div class="flex items-center gap-1">
+    <div class="flex items-center gap-2">
       <button
         @click="settings.cycleTheme()"
         class="flex items-center justify-center w-8 h-8 rounded-lg text-text-muted hover:text-text-secondary hover:bg-bg/50 transition-colors duration-150"
@@ -57,6 +58,8 @@ const themeIcon = computed(() => {
         <Moon v-else-if="themeIcon === 'moon'" class="w-4 h-4" :stroke-width="1.5" />
         <Monitor v-else class="w-4 h-4" :stroke-width="1.5" />
       </button>
+      <div class="w-px h-4 bg-border-subtle" />
+      <WindowControls />
     </div>
   </header>
 </template>
