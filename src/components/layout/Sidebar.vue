@@ -18,7 +18,7 @@ function toggleSettings() {
 </script>
 
 <template>
-  <aside class="flex flex-col overflow-hidden">
+  <aside class="flex flex-col overflow-hidden pt-2">
     <!-- Branding (drag region) -->
     <div data-tauri-drag-region class="flex items-center gap-2.5 px-5 h-13 shrink-0">
       <div class="h-2 w-2 rounded-full bg-ronna-500 animate-pulse pointer-events-none" />
