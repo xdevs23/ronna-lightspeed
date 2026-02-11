@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref } from 'vue'
 import { useRouter } from 'vue-router'
+import { X } from 'lucide-vue-next'
 import ProvidersConfig from './ProvidersConfig.vue'
 import RolesEditor from './RolesEditor.vue'
 import SkillsManager from './SkillsManager.vue'
@@ -24,9 +25,7 @@ const tabs = [
         @click="router.push('/session')"
         class="flex items-center justify-center w-8 h-8 rounded-[10px] text-text-muted hover:text-text-secondary bg-bg hover:bg-surface-hover transition-all duration-150"
       >
-        <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
-          <path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12" />
-        </svg>
+        <X class="w-4 h-4" />
       </button>
     </header>
 

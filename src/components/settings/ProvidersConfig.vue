@@ -2,6 +2,7 @@
 import { ref, computed, onMounted } from 'vue'
 import type { ModelProvider, ProviderType } from '@/lib/types'
 import { listProviders, saveProvider, deleteProvider } from '@/lib/tauri'
+import { X, Plus, Trash2, Server, ChevronDown, Check } from 'lucide-vue-next'
 
 const providers = ref<ModelProvider[]>([])
 const editing = ref<ModelProvider | null>(null)
@@ -113,9 +114,7 @@ function mask(key: string): string {
           @click.stop="removeProvider(provider.id)"
           class="shrink-0 flex items-center justify-center w-7 h-7 rounded-lg opacity-0 group-hover:opacity-100 text-text-muted hover:text-red-500 transition-all duration-150"
         >
-          <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.5">
-            <path stroke-linecap="round" stroke-linejoin="round" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
-          </svg>
+          <Trash2 class="w-4 h-4" :stroke-width="1.5" />
         </button>
       </div>
     </div>
@@ -123,9 +122,7 @@ function mask(key: string): string {
     <!-- Empty state -->
     <div v-if="providers.length === 0 && !editing" class="flex flex-col items-center py-16">
       <div class="w-12 h-12 rounded-2xl bg-bg flex items-center justify-center mb-4">
-        <svg class="w-6 h-6 text-text-muted" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.5">
-          <path stroke-linecap="round" stroke-linejoin="round" d="M5.25 14.25h13.5m-13.5 0a3 3 0 01-3-3m3 3a3 3 0 100 6h13.5a3 3 0 100-6m-16.5-3a3 3 0 013-3h13.5a3 3 0 013 3m-19.5 0a4.5 4.5 0 01.9-2.7L5.737 5.1a3.375 3.375 0 012.7-1.35h7.126c1.062 0 2.062.5 2.7 1.35l2.587 3.45a4.5 4.5 0 01.9 2.7m0 0a3 3 0 01-3 3m0 3h.008v.008h-.008v-.008zm0-6h.008v.008h-.008v-.008zm-3 6h.008v.008h-.008v-.008zm0-6h.008v.008h-.008v-.008z" />
-        </svg>
+        <Server class="w-6 h-6 text-text-muted" :stroke-width="1.5" />
       </div>
       <p class="text-sm font-medium text-text-secondary mb-1">No providers configured</p>
       <p class="text-xs text-text-muted mb-6">Add an API provider to start using models</p>
@@ -133,9 +130,7 @@ function mask(key: string): string {
         @click="addProvider"
         class="flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-medium bg-ronna-600 text-white hover:bg-ronna-700 transition-colors duration-150"
       >
-        <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
-          <path stroke-linecap="round" stroke-linejoin="round" d="M12 4.5v15m7.5-7.5h-15" />
-        </svg>
+        <Plus class="w-4 h-4" />
         Add provider
       </button>
     </div>
@@ -146,9 +141,7 @@ function mask(key: string): string {
       @click="addProvider"
       class="flex items-center gap-2 px-4 py-2.5 rounded-xl text-sm font-medium text-text-muted hover:text-text-secondary hover:bg-bg transition-all duration-150"
     >
-      <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.5">
-        <path stroke-linecap="round" stroke-linejoin="round" d="M12 4.5v15m7.5-7.5h-15" />
-      </svg>
+      <Plus class="w-4 h-4" :stroke-width="1.5" />
       Add provider
     </button>
 
@@ -183,9 +176,7 @@ function mask(key: string): string {
                   @click="cancelEdit"
                   class="flex items-center justify-center w-7 h-7 rounded-[10px] text-text-muted hover:text-text-secondary bg-bg hover:bg-surface-hover transition-all duration-150"
                 >
-                  <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
-                    <path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12" />
-                  </svg>
+                  <X class="w-3.5 h-3.5" />
                 </button>
               </div>
 
@@ -202,13 +193,10 @@ function mask(key: string): string {
                       <span class="block text-sm font-medium text-text-primary">{{ providerTypeLabels[editing!.type] }}</span>
                       <span class="block text-xs text-text-muted mt-0.5">{{ providerTypes.find(p => p.id === editing!.type)?.description }}</span>
                     </div>
-                    <svg
+                    <ChevronDown
                       class="w-4 h-4 shrink-0 text-text-muted transition-transform duration-150"
                       :class="vendorOpen ? 'rotate-180' : ''"
-                      fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"
-                    >
-                      <path stroke-linecap="round" stroke-linejoin="round" d="M19 9l-7 7-7-7" />
-                    </svg>
+                    />
                   </button>
 
                   <Transition
@@ -235,13 +223,10 @@ function mask(key: string): string {
                           <span class="block text-sm font-medium text-text-primary">{{ pt.label }}</span>
                           <span class="block text-xs text-text-muted mt-0.5">{{ pt.description }}</span>
                         </div>
-                        <svg
+                        <Check
                           v-if="editing!.type === pt.id"
                           class="w-4 h-4 shrink-0 text-ronna-500"
-                          fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"
-                        >
-                          <path stroke-linecap="round" stroke-linejoin="round" d="M4.5 12.75l6 6 9-13.5" />
-                        </svg>
+                        />
                       </button>
                     </div>
                   </Transition>

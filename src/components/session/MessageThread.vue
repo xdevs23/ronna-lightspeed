@@ -2,6 +2,7 @@
 import { ref, nextTick, watch } from 'vue'
 import type { ActivityEntry } from '@/stores/agents'
 import type { AgentMessage, AgentAction } from '@/lib/types'
+import { ArrowRight } from 'lucide-vue-next'
 
 const props = defineProps<{
   activity: ActivityEntry[]
@@ -52,9 +53,7 @@ function formatTime(timestamp: string): string {
         <div v-if="isMessage(entry)" class="min-w-0">
           <div class="flex items-center gap-2 mb-1">
             <span class="text-xs font-semibold text-ronna-600">{{ (entry.data as AgentMessage).from }}</span>
-            <svg class="w-3 h-3 text-border" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
-              <path stroke-linecap="round" stroke-linejoin="round" d="M14 5l7 7m0 0l-7 7m7-7H3" />
-            </svg>
+            <ArrowRight class="w-3 h-3 text-border" />
             <span class="text-xs text-text-muted">{{ (entry.data as AgentMessage).to }}</span>
           </div>
           <p class="text-sm text-text-secondary leading-relaxed whitespace-pre-wrap break-words">{{ (entry.data as AgentMessage).content }}</p>
