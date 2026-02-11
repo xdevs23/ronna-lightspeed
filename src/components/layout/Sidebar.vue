@@ -60,7 +60,7 @@ function toggleSettings() {
             : 'text-text-secondary hover:bg-surface-hover'
         ]"
       >
-        <Settings class="w-4 h-4" :stroke-width="1.5" />
+        <Settings class="w-4 h-4" />
         Settings
       </button>
     </div>

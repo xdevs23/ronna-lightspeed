@@ -114,7 +114,7 @@ function mask(key: string): string {
           @click.stop="removeProvider(provider.id)"
           class="shrink-0 flex items-center justify-center w-7 h-7 rounded-lg opacity-0 group-hover:opacity-100 text-text-muted hover:text-red-500 transition-all duration-150"
         >
-          <Trash2 class="w-4 h-4" :stroke-width="1.5" />
+          <Trash2 class="w-4 h-4" />
         </button>
       </div>
     </div>
@@ -122,7 +122,7 @@ function mask(key: string): string {
     <!-- Empty state -->
     <div v-if="providers.length === 0 && !editing" class="flex flex-col items-center py-16">
       <div class="w-12 h-12 rounded-2xl bg-bg flex items-center justify-center mb-4">
-        <Server class="w-6 h-6 text-text-muted" :stroke-width="1.5" />
+        <Server class="w-6 h-6 text-text-muted" />
       </div>
       <p class="text-sm font-medium text-text-secondary mb-1">No providers configured</p>
       <p class="text-xs text-text-muted mb-6">Add an API provider to start using models</p>
@@ -141,7 +141,7 @@ function mask(key: string): string {
       @click="addProvider"
       class="flex items-center gap-2 px-4 py-2.5 rounded-xl text-sm font-medium text-text-muted hover:text-text-secondary hover:bg-bg transition-all duration-150"
     >
-      <Plus class="w-4 h-4" :stroke-width="1.5" />
+      <Plus class="w-4 h-4" />
       Add provider
     </button>
 

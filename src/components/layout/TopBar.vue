@@ -55,8 +55,8 @@ const isAuto = computed(() => settings.theme === 'system')
         :class="!isAuto && 'ring-1 ring-border'"
         :title="isAuto ? 'Theme: auto' : `Theme: forced ${settings.theme}`"
       >
-        <Sun v-if="themeIcon === 'sun'" class="w-4 h-4" :stroke-width="1.5" />
-        <Moon v-else class="w-4 h-4" :stroke-width="1.5" />
+        <Sun v-if="themeIcon === 'sun'" class="w-4 h-4" />
+        <Moon v-else class="w-4 h-4" />
       </button>
       <WindowControls />
     </div>
