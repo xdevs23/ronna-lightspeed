@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { ref, onMounted } from 'vue'
 import { open } from '@tauri-apps/plugin-dialog'
 import { useProjectsStore } from '@/stores/projects'
 import { useSessionsStore } from '@/stores/sessions'
@@ -19,6 +19,8 @@ const router = useRouter()
 const route = useRoute()
 
 const newSessionProjectPath = ref<string | null>(null)
+
+onMounted(() => projects.ensureLoaded())
 
 function selectSession(id: string) {
   sessions.setActive(id)

@@ -25,8 +25,15 @@ export const useProjectsStore = defineStore('projects', () => {
     expandedIds.value = next
   }
 
+  let loaded = false
+
   async function load() {
     projects.value = await tauri.listProjects()
+    loaded = true
+  }
+
+  async function ensureLoaded() {
+    if (!loaded) await load()
   }
 
   async function add(path: string) {
@@ -53,5 +60,5 @@ export const useProjectsStore = defineStore('projects', () => {
     return projects.value.find((p) => p.path === path)
   }
 
-  return { projects, sorted, isExpanded, toggleExpanded, load, add, untrack, byPath }
+  return { projects, sorted, isExpanded, toggleExpanded, load, ensureLoaded, add, untrack, byPath }
 })
