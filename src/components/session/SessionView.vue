@@ -25,11 +25,8 @@ const sessionActivity = computed(() => {
     <div v-if="!sessions.activeSession" class="flex-1 flex items-center justify-center">
       <div class="text-center max-w-sm">
         <div class="flex justify-center mb-8">
-          <div class="relative">
-            <div class="h-20 w-20 rounded-3xl bg-bg flex items-center justify-center">
-              <div class="h-3.5 w-3.5 rounded-full bg-ronna-500 animate-pulse" />
-            </div>
-            <div class="absolute -top-1 -right-1 h-3.5 w-3.5 rounded-full bg-ronna-400/20 animate-ping" />
+          <div class="h-20 w-20 rounded-3xl bg-bg flex items-center justify-center">
+            <div class="h-3.5 w-3.5 rounded-full bg-ronna-500 animate-pulse" />
           </div>
         </div>
         <h2 class="text-xl font-semibold text-text-primary tracking-tight">Ronna Lightspeed</h2>
