@@ -2,6 +2,8 @@ use rusqlite::Connection;
 
 const MIGRATIONS: &[&str] = &[
     // v1: initial schema
+    // Sessions intentionally have no state column — agents and lattice are
+    // ephemeral runtime state. All sessions rehydrate as Draft on restart.
     "CREATE TABLE projects (
         id   TEXT PRIMARY KEY,
         name TEXT NOT NULL,
@@ -19,7 +21,6 @@ const MIGRATIONS: &[&str] = &[
     CREATE TABLE sessions (
         id           TEXT PRIMARY KEY,
         project_path TEXT NOT NULL,
-        state        TEXT NOT NULL DEFAULT 'draft',
         branch       TEXT,
         created_at   TEXT NOT NULL DEFAULT (datetime('now'))
     );",

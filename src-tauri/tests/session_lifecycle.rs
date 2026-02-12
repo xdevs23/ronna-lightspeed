@@ -42,7 +42,7 @@ impl Harness {
         let config = SessionConfig {
             project_path: self.project_path.clone(),
         };
-        self.manager.create(config, &self.store).await
+        self.manager.create(config, &self.store).await.unwrap()
     }
 
     async fn start(&self, id: &SessionId, profile_id: &str) {
@@ -68,7 +68,7 @@ async fn draft_session_has_no_agents() {
     assert_eq!(session.agent_count, 0);
     assert!(session.branch.is_none());
 
-    h.manager.destroy(&id, &h.store).await;
+    h.manager.destroy(&id, &h.store).await.unwrap();
     assert!(h.manager.list().await.is_empty());
 }
 
@@ -77,7 +77,7 @@ async fn draft_persists_to_store() {
     let h = Harness::new();
     let id = h.draft().await;
 
-    let rows = h.store.list_sessions();
+    let rows = h.store.list_sessions().unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].id, id.to_string());
 }
@@ -89,7 +89,7 @@ async fn solo_spawns_one_agent() {
     h.start(&id, profile::SOLO).await;
 
     assert_eq!(h.first_session().await.agent_count, 1);
-    h.manager.destroy(&id, &h.store).await;
+    h.manager.destroy(&id, &h.store).await.unwrap();
 }
 
 #[tokio::test]
@@ -102,7 +102,7 @@ async fn pair_spawns_two_agents() {
     assert_eq!(session.state, SessionState::Running);
     assert_eq!(session.branch.as_deref(), Some("main"));
     assert_eq!(session.agent_count, 2);
-    h.manager.destroy(&id, &h.store).await;
+    h.manager.destroy(&id, &h.store).await.unwrap();
 }
 
 #[tokio::test]
@@ -112,7 +112,7 @@ async fn squad_spawns_three_agents() {
     h.start(&id, profile::SQUAD).await;
 
     assert_eq!(h.first_session().await.agent_count, 3);
-    h.manager.destroy(&id, &h.store).await;
+    h.manager.destroy(&id, &h.store).await.unwrap();
 }
 
 #[tokio::test]
@@ -122,7 +122,7 @@ async fn project_profile_loads_from_ronna_dir() {
     h.start(&id, profile::PROJECT).await;
 
     assert_eq!(h.first_session().await.agent_count, 3); // default init: 1 lead + 2 devs
-    h.manager.destroy(&id, &h.store).await;
+    h.manager.destroy(&id, &h.store).await.unwrap();
 }
 
 #[tokio::test]
@@ -138,7 +138,7 @@ async fn start_auto_inits_ronna_and_gitignore() {
     let gitignore = std::fs::read_to_string(h.project_path.join(".gitignore")).unwrap();
     assert!(gitignore.contains(".ronna/"));
 
-    h.manager.destroy(&id, &h.store).await;
+    h.manager.destroy(&id, &h.store).await.unwrap();
 }
 
 #[tokio::test]
@@ -153,7 +153,7 @@ async fn unknown_profile_errors() {
         .unwrap_err();
 
     assert!(err.contains("unknown profile"));
-    h.manager.destroy(&id, &h.store).await;
+    h.manager.destroy(&id, &h.store).await.unwrap();
 }
 
 #[tokio::test]
@@ -169,7 +169,8 @@ async fn sessions_are_independent() {
             },
             &h1.store,
         )
-        .await;
+        .await
+        .unwrap();
     let id2 = h1
         .manager
         .create(
@@ -178,15 +179,16 @@ async fn sessions_are_independent() {
             },
             &h1.store,
         )
-        .await;
+        .await
+        .unwrap();
 
     assert_eq!(h1.manager.list().await.len(), 2);
     assert_ne!(id1, id2);
 
-    h1.manager.destroy(&id1, &h1.store).await;
+    h1.manager.destroy(&id1, &h1.store).await.unwrap();
     assert_eq!(h1.manager.list().await.len(), 1);
 
-    h1.manager.destroy(&id2, &h1.store).await;
+    h1.manager.destroy(&id2, &h1.store).await.unwrap();
     assert!(h1.manager.list().await.is_empty());
 }
 
@@ -195,9 +197,9 @@ async fn destroy_removes_from_store() {
     let h = Harness::new();
     let id = h.draft().await;
 
-    assert_eq!(h.store.list_sessions().len(), 1);
-    h.manager.destroy(&id, &h.store).await;
-    assert!(h.store.list_sessions().is_empty());
+    assert_eq!(h.store.list_sessions().unwrap().len(), 1);
+    h.manager.destroy(&id, &h.store).await.unwrap();
+    assert!(h.store.list_sessions().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -213,7 +215,8 @@ async fn rehydrate_from_store() {
             },
             &store,
         )
-        .await;
+        .await
+        .unwrap();
 
     // simulate restart: new manager loads from same store
     let manager2 = SessionManager::load(&store);
@@ -225,6 +228,16 @@ async fn rehydrate_from_store() {
 }
 
 #[tokio::test]
+async fn start_persists_branch_to_store() {
+    let h = Harness::new();
+    let id = h.draft().await;
+    h.start(&id, profile::PAIR).await;
+
+    let rows = h.store.list_sessions().unwrap();
+    assert_eq!(rows[0].branch.as_deref(), Some("main"));
+}
+
+#[tokio::test]
 async fn lattice_delivers_messages_between_agents() {
     let h = Harness::new();
     let id = h.draft().await;
@@ -233,7 +246,7 @@ async fn lattice_delivers_messages_between_agents() {
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(h.first_session().await.state, SessionState::Running);
 
-    h.manager.destroy(&id, &h.store).await;
+    h.manager.destroy(&id, &h.store).await.unwrap();
 }
 
 #[tokio::test]

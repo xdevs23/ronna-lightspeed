@@ -32,35 +32,35 @@ fn show_window_controls() -> bool {
 // --- Provider commands ---
 
 #[tauri::command]
-fn list_providers(store: tauri::State<'_, Store>) -> Vec<ModelProvider> {
-    store.list_providers()
+fn list_providers(store: tauri::State<'_, Store>) -> Result<Vec<ModelProvider>, String> {
+    store.list_providers().map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn save_provider(provider: ModelProvider, store: tauri::State<'_, Store>) {
-    store.save_provider(&provider);
+fn save_provider(provider: ModelProvider, store: tauri::State<'_, Store>) -> Result<(), String> {
+    store.save_provider(&provider).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn delete_provider(provider_id: String, store: tauri::State<'_, Store>) {
-    store.delete_provider(&provider_id);
+fn delete_provider(provider_id: String, store: tauri::State<'_, Store>) -> Result<(), String> {
+    store.delete_provider(&provider_id).map_err(|e| e.to_string())
 }
 
 // --- Project commands ---
 
 #[tauri::command]
-fn list_projects(store: tauri::State<'_, Store>) -> Vec<TrackedProject> {
-    store.list_projects()
+fn list_projects(store: tauri::State<'_, Store>) -> Result<Vec<TrackedProject>, String> {
+    store.list_projects().map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn add_project(project: TrackedProject, store: tauri::State<'_, Store>) {
-    store.add_project(&project);
+fn add_project(project: TrackedProject, store: tauri::State<'_, Store>) -> Result<(), String> {
+    store.add_project(&project).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn untrack_project(project_id: String, store: tauri::State<'_, Store>) {
-    store.untrack_project(&project_id);
+fn untrack_project(project_id: String, store: tauri::State<'_, Store>) -> Result<(), String> {
+    store.untrack_project(&project_id).map_err(|e| e.to_string())
 }
 
 // --- Session commands ---
@@ -74,8 +74,8 @@ async fn create_session(
     let config = session::types::SessionConfig {
         project_path: project_path.into(),
     };
-    let id = manager.create(config, &store).await;
-    Ok(id.to_string())
+    let id = manager.create(config, &store).await?;
+    Ok(id.0.to_string())
 }
 
 #[tauri::command]
@@ -95,7 +95,9 @@ async fn start_session(
     let uuid = uuid::Uuid::parse_str(&session_id).map_err(|e| e.to_string())?;
     let id = session::types::SessionId(uuid);
 
-    manager.start_session(&id, &profile_id, branch, &store).await?;
+    manager
+        .start_session(&id, &profile_id, branch, &store)
+        .await?;
 
     for (agent_id, _role) in manager.agent_info(&id).await {
         let _ = app.emit(
@@ -126,7 +128,7 @@ async fn destroy_session(
 ) -> Result<(), String> {
     let uuid = uuid::Uuid::parse_str(&session_id).map_err(|e| e.to_string())?;
     let id = session::types::SessionId(uuid);
-    manager.destroy(&id, &store).await;
+    manager.destroy(&id, &store).await?;
     Ok(())
 }
 
@@ -170,8 +172,8 @@ pub fn run() {
             let config_dir = platform::current().config_dir();
             let db_path = platform::current().data_dir().join("ronna.db");
 
-            let store = Store::open(&db_path, &config_dir)
-                .expect("failed to open database");
+            let store =
+                Store::open(&db_path, &config_dir).expect("failed to open database");
 
             let manager = SessionManager::load(&store);
 

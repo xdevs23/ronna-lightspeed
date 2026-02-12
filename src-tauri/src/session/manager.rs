@@ -1,14 +1,14 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::RwLock;
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::agent::types::AgentId;
 use crate::store::Store;
 
 use super::Session;
 use super::profile;
-use super::types::{SessionConfig, SessionId, SessionInfo, SessionState};
+use super::types::{SessionConfig, SessionId, SessionInfo};
 
 pub struct SessionManager {
     sessions: Arc<RwLock<HashMap<SessionId, Session>>>,
@@ -22,12 +22,23 @@ impl SessionManager {
     }
 
     pub fn load(store: &Store) -> Self {
-        let rows = store.list_sessions();
+        let rows = match store.list_sessions() {
+            Ok(rows) => rows,
+            Err(e) => {
+                warn!(error = %e, "failed to load sessions from database");
+                return Self::new();
+            }
+        };
+
         let mut sessions = HashMap::new();
 
         for row in rows {
-            let Ok(uuid) = uuid::Uuid::parse_str(&row.id) else {
-                continue;
+            let uuid = match uuid::Uuid::parse_str(&row.id) {
+                Ok(u) => u,
+                Err(e) => {
+                    warn!(id = %row.id, error = %e, "skipping session with invalid UUID");
+                    continue;
+                }
             };
             let id = SessionId(uuid);
             let config = SessionConfig {
@@ -46,15 +57,17 @@ impl SessionManager {
         }
     }
 
-    pub async fn create(&self, config: SessionConfig, store: &Store) -> SessionId {
+    pub async fn create(&self, config: SessionConfig, store: &Store) -> Result<SessionId, String> {
         let session = Session::new(config);
         let id = session.id.clone();
 
-        store.insert_session(&id, &session.config);
+        store
+            .insert_session(&id, &session.config)
+            .map_err(|e| e.to_string())?;
         self.sessions.write().await.insert(id.clone(), session);
 
         info!(session = %id, "draft session created");
-        id
+        Ok(id)
     }
 
     pub async fn start_session(
@@ -83,17 +96,20 @@ impl SessionManager {
             .ok_or_else(|| format!("session {id} not found"))?;
 
         session.activate(branch.clone(), roles).await;
-        store.update_session(id, SessionState::Running, branch.as_deref());
+        store
+            .update_session_branch(id, branch.as_deref())
+            .map_err(|e| e.to_string())?;
 
         Ok(())
     }
 
-    pub async fn destroy(&self, id: &SessionId, store: &Store) {
+    pub async fn destroy(&self, id: &SessionId, store: &Store) -> Result<(), String> {
         if let Some(mut session) = self.sessions.write().await.remove(id) {
             session.shutdown().await;
             info!(session = %id, "session destroyed");
         }
-        store.delete_session(id);
+        store.delete_session(id).map_err(|e| e.to_string())?;
+        Ok(())
     }
 
     pub async fn list(&self) -> Vec<SessionInfo> {
