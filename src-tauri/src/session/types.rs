@@ -46,3 +46,11 @@ pub struct SessionInfo {
     pub branch: Option<String>,
     pub agent_count: usize,
 }
+
+#[derive(Debug, Clone)]
+pub struct SessionRow {
+    pub id: String,
+    pub project_path: String,
+    pub branch: Option<String>,
+    pub created_at: String,
+}

@@ -26,8 +26,12 @@ pub struct Session {
 
 impl Session {
     pub fn new(config: SessionConfig) -> Self {
+        Self::new_with_id(SessionId::new(), config)
+    }
+
+    pub fn new_with_id(id: SessionId, config: SessionConfig) -> Self {
         Self {
-            id: SessionId::new(),
+            id,
             config,
             branch: None,
             state: SessionState::Draft,

@@ -7,14 +7,16 @@ pub mod project;
 pub mod sandbox;
 pub mod session;
 pub mod skills;
+pub mod store;
 pub mod worktree;
 mod platform;
 
-use llm::providers::{ModelProvider, ProviderStore};
+use llm::providers::ModelProvider;
 use platform::Platform;
-use project::tracked::{ProjectStore, TrackedProject};
+use project::tracked::TrackedProject;
 use session::manager::SessionManager;
 use session::types::SessionInfo;
+use store::Store;
 use tauri::{Emitter, Manager};
 use tracing_subscriber::{fmt, EnvFilter};
 
@@ -30,35 +32,35 @@ fn show_window_controls() -> bool {
 // --- Provider commands ---
 
 #[tauri::command]
-fn list_providers(store: tauri::State<'_, ProviderStore>) -> Vec<ModelProvider> {
-    store.list()
+fn list_providers(store: tauri::State<'_, Store>) -> Vec<ModelProvider> {
+    store.list_providers()
 }
 
 #[tauri::command]
-fn save_provider(provider: ModelProvider, store: tauri::State<'_, ProviderStore>) {
-    store.save(provider);
+fn save_provider(provider: ModelProvider, store: tauri::State<'_, Store>) {
+    store.save_provider(&provider);
 }
 
 #[tauri::command]
-fn delete_provider(provider_id: String, store: tauri::State<'_, ProviderStore>) {
-    store.delete(&provider_id);
+fn delete_provider(provider_id: String, store: tauri::State<'_, Store>) {
+    store.delete_provider(&provider_id);
 }
 
 // --- Project commands ---
 
 #[tauri::command]
-fn list_projects(store: tauri::State<'_, ProjectStore>) -> Vec<TrackedProject> {
-    store.list()
+fn list_projects(store: tauri::State<'_, Store>) -> Vec<TrackedProject> {
+    store.list_projects()
 }
 
 #[tauri::command]
-fn add_project(project: TrackedProject, store: tauri::State<'_, ProjectStore>) {
-    store.add(project);
+fn add_project(project: TrackedProject, store: tauri::State<'_, Store>) {
+    store.add_project(&project);
 }
 
 #[tauri::command]
-fn untrack_project(project_id: String, store: tauri::State<'_, ProjectStore>) {
-    store.untrack(&project_id);
+fn untrack_project(project_id: String, store: tauri::State<'_, Store>) {
+    store.untrack_project(&project_id);
 }
 
 // --- Session commands ---
@@ -66,12 +68,13 @@ fn untrack_project(project_id: String, store: tauri::State<'_, ProjectStore>) {
 #[tauri::command]
 async fn create_session(
     project_path: String,
+    store: tauri::State<'_, Store>,
     manager: tauri::State<'_, SessionManager>,
 ) -> Result<String, String> {
     let config = session::types::SessionConfig {
         project_path: project_path.into(),
     };
-    let id = manager.create(config).await;
+    let id = manager.create(config, &store).await;
     Ok(id.to_string())
 }
 
@@ -86,12 +89,13 @@ async fn start_session(
     session_id: String,
     profile_id: String,
     branch: Option<String>,
+    store: tauri::State<'_, Store>,
     manager: tauri::State<'_, SessionManager>,
 ) -> Result<(), String> {
     let uuid = uuid::Uuid::parse_str(&session_id).map_err(|e| e.to_string())?;
     let id = session::types::SessionId(uuid);
 
-    manager.start_session(&id, &profile_id, branch).await?;
+    manager.start_session(&id, &profile_id, branch, &store).await?;
 
     for (agent_id, _role) in manager.agent_info(&id).await {
         let _ = app.emit(
@@ -117,11 +121,12 @@ async fn list_sessions(
 #[tauri::command]
 async fn destroy_session(
     session_id: String,
+    store: tauri::State<'_, Store>,
     manager: tauri::State<'_, SessionManager>,
 ) -> Result<(), String> {
     let uuid = uuid::Uuid::parse_str(&session_id).map_err(|e| e.to_string())?;
     let id = session::types::SessionId(uuid);
-    manager.destroy(&id).await;
+    manager.destroy(&id, &store).await;
     Ok(())
 }
 
@@ -163,9 +168,15 @@ pub fn run() {
             platform::ensure_directories(app)?;
 
             let config_dir = platform::current().config_dir();
-            app.manage(ProviderStore::load(&config_dir));
-            app.manage(ProjectStore::load(&config_dir));
-            app.manage(SessionManager::new());
+            let db_path = platform::current().data_dir().join("ronna.db");
+
+            let store = Store::open(&db_path, &config_dir)
+                .expect("failed to open database");
+
+            let manager = SessionManager::load(&store);
+
+            app.manage(store);
+            app.manage(manager);
 
             Ok(())
         })

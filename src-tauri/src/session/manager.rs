@@ -4,19 +4,14 @@ use tokio::sync::RwLock;
 use tracing::info;
 
 use crate::agent::types::AgentId;
+use crate::store::Store;
 
 use super::Session;
 use super::profile;
-use super::types::{SessionConfig, SessionId, SessionInfo};
+use super::types::{SessionConfig, SessionId, SessionInfo, SessionState};
 
 pub struct SessionManager {
     sessions: Arc<RwLock<HashMap<SessionId, Session>>>,
-}
-
-impl Default for SessionManager {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 impl SessionManager {
@@ -26,11 +21,38 @@ impl SessionManager {
         }
     }
 
-    pub async fn create(&self, config: SessionConfig) -> SessionId {
+    pub fn load(store: &Store) -> Self {
+        let rows = store.list_sessions();
+        let mut sessions = HashMap::new();
+
+        for row in rows {
+            let Ok(uuid) = uuid::Uuid::parse_str(&row.id) else {
+                continue;
+            };
+            let id = SessionId(uuid);
+            let config = SessionConfig {
+                project_path: row.project_path.into(),
+            };
+
+            let mut session = Session::new_with_id(id.clone(), config);
+            session.branch = row.branch;
+            sessions.insert(id, session);
+        }
+
+        info!(count = sessions.len(), "rehydrated sessions from database");
+
+        Self {
+            sessions: Arc::new(RwLock::new(sessions)),
+        }
+    }
+
+    pub async fn create(&self, config: SessionConfig, store: &Store) -> SessionId {
         let session = Session::new(config);
         let id = session.id.clone();
 
+        store.insert_session(&id, &session.config);
         self.sessions.write().await.insert(id.clone(), session);
+
         info!(session = %id, "draft session created");
         id
     }
@@ -40,6 +62,7 @@ impl SessionManager {
         id: &SessionId,
         profile_id: &str,
         branch: Option<String>,
+        store: &Store,
     ) -> Result<(), String> {
         let project_path = {
             let sessions = self.sessions.read().await;
@@ -59,15 +82,18 @@ impl SessionManager {
             .get_mut(id)
             .ok_or_else(|| format!("session {id} not found"))?;
 
-        session.activate(branch, roles).await;
+        session.activate(branch.clone(), roles).await;
+        store.update_session(id, SessionState::Running, branch.as_deref());
+
         Ok(())
     }
 
-    pub async fn destroy(&self, id: &SessionId) {
+    pub async fn destroy(&self, id: &SessionId, store: &Store) {
         if let Some(mut session) = self.sessions.write().await.remove(id) {
             session.shutdown().await;
             info!(session = %id, "session destroyed");
         }
+        store.delete_session(id);
     }
 
     pub async fn list(&self) -> Vec<SessionInfo> {
@@ -94,5 +120,11 @@ impl SessionManager {
                 .collect(),
             None => Vec::new(),
         }
+    }
+}
+
+impl Default for SessionManager {
+    fn default() -> Self {
+        Self::new()
     }
 }
