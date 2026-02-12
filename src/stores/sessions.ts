@@ -17,9 +17,16 @@ export const useSessionsStore = defineStore('sessions', () => {
     activeSessionId.value ? sessions.value.get(activeSessionId.value) ?? null : null
   )
 
+  let loaded = false
+
   async function loadSessions() {
     const list = await tauri.listSessions()
     sessions.value = new Map(list.map((s) => [s.id, s]))
+    loaded = true
+  }
+
+  async function ensureLoaded() {
+    if (!loaded) await loadSessions()
   }
 
   async function create(projectPath: string) {
@@ -63,6 +70,7 @@ export const useSessionsStore = defineStore('sessions', () => {
     activeSessionId,
     activeSession,
     loadSessions,
+    ensureLoaded,
     create,
     start,
     destroy,

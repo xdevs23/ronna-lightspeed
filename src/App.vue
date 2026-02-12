@@ -22,13 +22,18 @@ const isSettings = computed(() => route.path === '/settings')
 const unlisteners: UnlistenFn[] = []
 
 onMounted(async () => {
-  unlisteners.push(await tauri.onAgentMessage((msg) => agents.addMessage(msg)))
-  unlisteners.push(await tauri.onAgentAction((action) => agents.addAction(action)))
-  unlisteners.push(await tauri.onStreamChunk((chunk) => agents.handleStreamChunk(chunk)))
-  unlisteners.push(await tauri.onSessionState((data) => sessions.handleStateChange(data)))
-  unlisteners.push(await tauri.onAgentStatus((data) => agents.handleAgentStatus(data)))
-
-  await Promise.all([projectsStore.load(), sessions.loadSessions()])
+  const [listeners] = await Promise.all([
+    Promise.all([
+      tauri.onAgentMessage((msg) => agents.addMessage(msg)),
+      tauri.onAgentAction((action) => agents.addAction(action)),
+      tauri.onStreamChunk((chunk) => agents.handleStreamChunk(chunk)),
+      tauri.onSessionState((data) => sessions.handleStateChange(data)),
+      tauri.onAgentStatus((data) => agents.handleAgentStatus(data)),
+    ]),
+    projectsStore.load(),
+    sessions.loadSessions(),
+  ])
+  unlisteners.push(...listeners)
 })
 
 onUnmounted(() => {

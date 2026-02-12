@@ -172,6 +172,8 @@ pub fn run() {
             let config_dir = platform::current().config_dir();
             let db_path = platform::current().data_dir().join("ronna.db");
 
+            tracing::info!(db = %db_path.display(), "opening database");
+
             let store =
                 Store::open(&db_path, &config_dir).expect("failed to open database");
 

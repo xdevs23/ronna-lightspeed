@@ -554,4 +554,39 @@ mod tests {
 
         assert_eq!(s.list_projects().unwrap().len(), 8);
     }
+
+    #[test]
+    fn file_based_persistence_across_connections() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("persist.db");
+        let session_id;
+
+        // first "app launch": create a session
+        {
+            let s = Store::open(&db_path, dir.path()).unwrap();
+            session_id = SessionId::new();
+            s.insert_session(
+                &session_id,
+                &SessionConfig {
+                    project_path: PathBuf::from("/my/project"),
+                },
+            )
+            .unwrap();
+            s.update_session_branch(&session_id, Some("feature-x"))
+                .unwrap();
+
+            assert_eq!(s.list_sessions().unwrap().len(), 1);
+        }
+        // Store dropped — connection closed
+
+        // second "app launch": open same DB, verify data survived
+        {
+            let s = Store::open(&db_path, dir.path()).unwrap();
+            let sessions = s.list_sessions().unwrap();
+            assert_eq!(sessions.len(), 1);
+            assert_eq!(sessions[0].id, session_id.to_string());
+            assert_eq!(sessions[0].project_path, "/my/project");
+            assert_eq!(sessions[0].branch.as_deref(), Some("feature-x"));
+        }
+    }
 }

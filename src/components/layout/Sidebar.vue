@@ -17,7 +17,10 @@ const settings = useSettingsStore()
 const router = useRouter()
 const route = useRoute()
 
-onMounted(() => projects.ensureLoaded())
+onMounted(() => {
+  projects.ensureLoaded()
+  sessions.ensureLoaded()
+})
 
 function selectSession(id: string) {
   sessions.setActive(id)
