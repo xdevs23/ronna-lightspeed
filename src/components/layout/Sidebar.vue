@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted } from 'vue'
+import { ref, onMounted } from 'vue'
 import { open } from '@tauri-apps/plugin-dialog'
 import { useProjectsStore } from '@/stores/projects'
 import { useSessionsStore } from '@/stores/sessions'
@@ -7,15 +7,20 @@ import { useSettingsStore } from '@/stores/settings'
 import { useRouter, useRoute } from 'vue-router'
 import {
   Settings, Plus, PanelLeftClose, PanelLeftOpen,
-  FolderOpen, ChevronRight, Trash2, GitBranch, Circle,
+  FolderOpen, ChevronRight, X, GitBranch, Circle, Trash2,
 } from 'lucide-vue-next'
 import ActionButton from '@/components/shared/ActionButton.vue'
+import ConfirmDialog from '@/components/shared/ConfirmDialog.vue'
+import type { TrackedProject, SessionInfo } from '@/lib/types'
 
 const projects = useProjectsStore()
 const sessions = useSessionsStore()
 const settings = useSettingsStore()
 const router = useRouter()
 const route = useRoute()
+
+const pendingUntrack = ref<TrackedProject | null>(null)
+const pendingDelete = ref<SessionInfo | null>(null)
 
 onMounted(() => {
   projects.ensureLoaded()
@@ -41,6 +46,18 @@ async function addProject() {
 async function newSession(projectPath: string) {
   await sessions.create(projectPath)
   router.push('/session')
+}
+
+async function executeUntrack() {
+  if (!pendingUntrack.value) return
+  await projects.untrack(pendingUntrack.value.id)
+  pendingUntrack.value = null
+}
+
+async function executeDelete() {
+  if (!pendingDelete.value) return
+  await sessions.destroy(pendingDelete.value.id)
+  pendingDelete.value = null
 }
 </script>
 
@@ -105,11 +122,11 @@ async function newSession(projectPath: string) {
               <span class="text-sm font-medium text-text-secondary truncate">{{ project.name }}</span>
             </ActionButton>
             <ActionButton
-              @click.stop="projects.untrack(project.id)"
-              class="shrink-0 flex items-center justify-center w-6 h-6 rounded-lg opacity-0 group-hover:opacity-100 text-text-muted hover:text-red-500 transition-all duration-150 mr-1"
+              @click.stop="pendingUntrack = project"
+              class="shrink-0 flex items-center justify-center w-6 h-6 rounded-lg opacity-0 group-hover:opacity-100 text-text-muted hover:text-text-secondary transition-all duration-150 mr-1"
               title="Untrack project"
             >
-              <Trash2 class="w-3 h-3" />
+              <X class="w-3 h-3" />
             </ActionButton>
           </div>
 
@@ -118,22 +135,33 @@ async function newSession(projectPath: string) {
             v-if="projects.isExpanded(project.id)"
             class="ml-5 pl-3 border-l border-border-subtle"
           >
-            <ActionButton
+            <div
               v-for="session in sessions.forProject(project.path)"
               :key="session.id"
-              @click="selectSession(session.id)"
-              class="w-full flex items-center gap-2 px-2 py-1.5 rounded-lg text-left transition-colors duration-150"
-              :class="[
-                session.id === sessions.activeSessionId
-                  ? 'bg-surface-hover text-text-primary'
-                  : 'text-text-secondary hover:bg-surface-hover'
-              ]"
+              class="group/session flex items-center"
             >
-              <GitBranch v-if="session.branch" class="w-3 h-3 shrink-0 text-text-muted" />
-              <Circle v-else class="w-3 h-3 shrink-0 text-text-muted" />
-              <span class="text-[13px] truncate" :class="!session.branch && 'italic text-text-muted'">{{ session.branch ?? 'Unnamed session' }}</span>
-              <span v-if="session.agent_count" class="ml-auto text-[11px] text-text-muted tabular-nums">{{ session.agent_count }}</span>
-            </ActionButton>
+              <ActionButton
+                @click="selectSession(session.id)"
+                class="flex-1 flex items-center gap-2 px-2 py-1.5 rounded-lg text-left transition-colors duration-150 min-w-0"
+                :class="[
+                  session.id === sessions.activeSessionId
+                    ? 'bg-surface-hover text-text-primary'
+                    : 'text-text-secondary hover:bg-surface-hover'
+                ]"
+              >
+                <GitBranch v-if="session.branch" class="w-3 h-3 shrink-0 text-text-muted" />
+                <Circle v-else class="w-3 h-3 shrink-0 text-text-muted" />
+                <span class="text-[13px] truncate" :class="!session.branch && 'italic text-text-muted'">{{ session.branch ?? 'Unnamed session' }}</span>
+                <span v-if="session.agent_count" class="ml-auto text-[11px] text-text-muted tabular-nums">{{ session.agent_count }}</span>
+              </ActionButton>
+              <ActionButton
+                @click.stop="pendingDelete = session"
+                class="shrink-0 flex items-center justify-center w-5 h-5 rounded-md opacity-0 group-hover/session:opacity-100 text-text-muted hover:text-red-500 transition-all duration-150 mr-1"
+                title="Delete session"
+              >
+                <Trash2 class="w-2.5 h-2.5" />
+              </ActionButton>
+            </div>
 
             <!-- New session button inside project -->
             <ActionButton
@@ -195,4 +223,24 @@ async function newSession(projectPath: string) {
       </ActionButton>
     </div>
   </aside>
+
+  <ConfirmDialog
+    :open="!!pendingUntrack"
+    title="Untrack project"
+    :message="`Stop tracking ${pendingUntrack?.name}? Its sessions will also be removed. The project directory itself is not affected.`"
+    confirm-label="Untrack"
+    variant="danger"
+    @confirm="executeUntrack"
+    @cancel="pendingUntrack = null"
+  />
+
+  <ConfirmDialog
+    :open="!!pendingDelete"
+    title="Delete session"
+    :message="`Delete the session${pendingDelete?.branch ? ` on branch ${pendingDelete.branch}` : ''}? This cannot be undone.`"
+    confirm-label="Delete"
+    variant="danger"
+    @confirm="executeDelete"
+    @cancel="pendingDelete = null"
+  />
 </template>
