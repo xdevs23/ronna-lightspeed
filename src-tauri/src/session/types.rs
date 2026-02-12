@@ -3,8 +3,6 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::agent::role::RoleDefinition;
-
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SessionId(pub Uuid);
 
@@ -29,7 +27,7 @@ impl std::fmt::Display for SessionId {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionState {
-    Starting,
+    Draft,
     Running,
     ShuttingDown,
     Stopped,
@@ -38,8 +36,6 @@ pub enum SessionState {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionConfig {
     pub project_path: PathBuf,
-    pub branch: String,
-    pub roles: Vec<RoleDefinition>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -47,6 +43,6 @@ pub struct SessionInfo {
     pub id: String,
     pub state: SessionState,
     pub project_path: String,
-    pub branch: String,
+    pub branch: Option<String>,
     pub agent_count: usize,
 }

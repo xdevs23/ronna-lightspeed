@@ -14,7 +14,7 @@ use llm::providers::{ModelProvider, ProviderStore};
 use platform::Platform;
 use project::tracked::{ProjectStore, TrackedProject};
 use session::manager::SessionManager;
-use session::types::{SessionConfig, SessionInfo};
+use session::types::SessionInfo;
 use tauri::{Emitter, Manager};
 use tracing_subscriber::{fmt, EnvFilter};
 
@@ -63,14 +63,33 @@ fn untrack_project(project_id: String, store: tauri::State<'_, ProjectStore>) {
 
 #[tauri::command]
 async fn create_session(
-    app: tauri::AppHandle,
-    config: SessionConfig,
+    project_path: String,
     manager: tauri::State<'_, SessionManager>,
 ) -> Result<String, String> {
-    git2::Repository::open(&config.project_path)
-        .map_err(|e| format!("Not a git repository: {e}"))?;
-
+    let config = session::types::SessionConfig {
+        project_path: project_path.into(),
+    };
     let id = manager.create(config).await;
+    Ok(id.to_string())
+}
+
+#[tauri::command]
+fn list_profiles(project_path: String) -> Result<Vec<session::profile::SessionProfile>, String> {
+    Ok(session::profile::available_profiles(project_path.as_ref()))
+}
+
+#[tauri::command]
+async fn start_session(
+    app: tauri::AppHandle,
+    session_id: String,
+    profile_id: String,
+    branch: Option<String>,
+    manager: tauri::State<'_, SessionManager>,
+) -> Result<(), String> {
+    let uuid = uuid::Uuid::parse_str(&session_id).map_err(|e| e.to_string())?;
+    let id = session::types::SessionId(uuid);
+
+    manager.start_session(&id, &profile_id, branch).await?;
 
     for (agent_id, _role) in manager.agent_info(&id).await {
         let _ = app.emit(
@@ -83,7 +102,7 @@ async fn create_session(
         );
     }
 
-    Ok(id.to_string())
+    Ok(())
 }
 
 #[tauri::command]
@@ -157,8 +176,10 @@ pub fn run() {
             add_project,
             untrack_project,
             create_session,
+            start_session,
             list_sessions,
             destroy_session,
+            list_profiles,
             list_branches,
         ])
         .run(tauri::generate_context!())

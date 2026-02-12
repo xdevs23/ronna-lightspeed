@@ -75,6 +75,29 @@ system = "You are a senior developer. Write clean, tested code following the pro
     Ok(())
 }
 
+pub fn ensure_initialized(project_root: &Path) -> Result<(), InitError> {
+    if project_root.join(".ronna").exists() {
+        return Ok(());
+    }
+
+    init(project_root)?;
+
+    let gitignore = project_root.join(".gitignore");
+    let entry = ".ronna/";
+
+    if gitignore.exists() {
+        let content = std::fs::read_to_string(&gitignore)?;
+        if !content.lines().any(|line| line.trim() == entry) {
+            std::fs::write(&gitignore, format!("{content}\n{entry}\n"))?;
+        }
+    } else {
+        std::fs::write(&gitignore, format!("{entry}\n"))?;
+    }
+
+    info!(path = %project_root.display(), "auto-initialized .ronna with .gitignore");
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -99,6 +122,44 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         init(dir.path()).unwrap();
         assert!(matches!(init(dir.path()), Err(InitError::AlreadyExists)));
+    }
+
+    #[test]
+    fn ensure_initialized_creates_and_gitignores() {
+        let dir = tempfile::tempdir().unwrap();
+        ensure_initialized(dir.path()).unwrap();
+
+        assert!(dir.path().join(".ronna/project.toml").exists());
+        let gitignore = std::fs::read_to_string(dir.path().join(".gitignore")).unwrap();
+        assert!(gitignore.contains(".ronna/"));
+    }
+
+    #[test]
+    fn ensure_initialized_is_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        ensure_initialized(dir.path()).unwrap();
+        ensure_initialized(dir.path()).unwrap(); // no error
+    }
+
+    #[test]
+    fn ensure_initialized_appends_to_existing_gitignore() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".gitignore"), "node_modules/\n").unwrap();
+        ensure_initialized(dir.path()).unwrap();
+
+        let gitignore = std::fs::read_to_string(dir.path().join(".gitignore")).unwrap();
+        assert!(gitignore.contains("node_modules/"));
+        assert!(gitignore.contains(".ronna/"));
+    }
+
+    #[test]
+    fn ensure_initialized_skips_if_already_in_gitignore() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".gitignore"), ".ronna/\n").unwrap();
+        ensure_initialized(dir.path()).unwrap();
+
+        let gitignore = std::fs::read_to_string(dir.path().join(".gitignore")).unwrap();
+        assert_eq!(gitignore.matches(".ronna/").count(), 1);
     }
 
     #[test]

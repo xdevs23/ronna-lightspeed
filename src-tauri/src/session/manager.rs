@@ -6,6 +6,7 @@ use tracing::info;
 use crate::agent::types::AgentId;
 
 use super::Session;
+use super::profile;
 use super::types::{SessionConfig, SessionId, SessionInfo};
 
 pub struct SessionManager {
@@ -26,13 +27,40 @@ impl SessionManager {
     }
 
     pub async fn create(&self, config: SessionConfig) -> SessionId {
-        let mut session = Session::new(config);
-        session.start().await;
+        let session = Session::new(config);
         let id = session.id.clone();
 
         self.sessions.write().await.insert(id.clone(), session);
-        info!(session = %id, "session created");
+        info!(session = %id, "draft session created");
         id
+    }
+
+    pub async fn start_session(
+        &self,
+        id: &SessionId,
+        profile_id: &str,
+        branch: Option<String>,
+    ) -> Result<(), String> {
+        let project_path = {
+            let sessions = self.sessions.read().await;
+            let session = sessions
+                .get(id)
+                .ok_or_else(|| format!("session {id} not found"))?;
+            session.config.project_path.clone()
+        };
+
+        crate::project::ensure_initialized(&project_path)
+            .map_err(|e| format!("failed to initialize project: {e}"))?;
+
+        let roles = profile::resolve(profile_id, &project_path)?;
+
+        let mut sessions = self.sessions.write().await;
+        let session = sessions
+            .get_mut(id)
+            .ok_or_else(|| format!("session {id} not found"))?;
+
+        session.activate(branch, roles).await;
+        Ok(())
     }
 
     pub async fn destroy(&self, id: &SessionId) {
@@ -51,7 +79,7 @@ impl SessionManager {
                 id: s.id.to_string(),
                 state: s.state,
                 project_path: s.config.project_path.to_string_lossy().to_string(),
-                branch: s.config.branch.clone(),
+                branch: s.branch.clone(),
                 agent_count: s.agent_count(),
             })
             .collect()

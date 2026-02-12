@@ -1,6 +1,6 @@
 import { defineStore } from 'pinia'
 import { ref, computed } from 'vue'
-import type { SessionInfo, SessionConfig } from '@/lib/types'
+import type { SessionInfo } from '@/lib/types'
 import * as tauri from '@/lib/tauri'
 
 export const useSessionsStore = defineStore('sessions', () => {
@@ -20,11 +20,16 @@ export const useSessionsStore = defineStore('sessions', () => {
     sessions.value = new Map(list.map((s) => [s.id, s]))
   }
 
-  async function create(config: SessionConfig) {
-    const id = await tauri.createSession(config)
+  async function create(projectPath: string) {
+    const id = await tauri.createSession(projectPath)
     await loadSessions()
     activeSessionId.value = id
     return id
+  }
+
+  async function start(sessionId: string, profileId: string, branch?: string) {
+    await tauri.startSession(sessionId, profileId, branch)
+    await loadSessions()
   }
 
   async function destroy(sessionId: string) {
@@ -57,6 +62,7 @@ export const useSessionsStore = defineStore('sessions', () => {
     activeSession,
     loadSessions,
     create,
+    start,
     destroy,
     setActive,
     handleStateChange,

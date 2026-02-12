@@ -27,11 +27,12 @@ const isAuto = computed(() => settings.theme === 'system')
   <header data-tauri-drag-region class="flex items-center justify-between h-13 px-5 border-b border-border-subtle shrink-0">
     <div class="flex items-center gap-3">
       <template v-if="sessions.activeSession">
-        <div class="flex items-center gap-2 px-3 py-1.5 rounded-lg bg-bg/50">
+        <div v-if="sessions.activeSession.branch" class="flex items-center gap-2 px-3 py-1.5 rounded-lg bg-bg/50">
           <Zap class="w-3 h-3 text-text-muted" />
           <span class="text-xs font-mono font-medium text-text-secondary">{{ sessions.activeSession.branch }}</span>
         </div>
-        <div class="flex items-center gap-1.5">
+        <span v-else class="text-xs text-text-muted italic">Unnamed session</span>
+        <div v-if="activeAgents.length" class="flex items-center gap-1.5">
           <div
             v-for="agent in activeAgents"
             :key="agent.id"

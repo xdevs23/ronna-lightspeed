@@ -1,8 +1,8 @@
 import { invoke } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import type {
-  SessionConfig,
   SessionInfo,
+  SessionProfile,
   AgentMessage,
   AgentAction,
   StreamChunk,
@@ -17,8 +17,14 @@ import type {
 
 // --- Session commands ---
 
-export const createSession = (config: SessionConfig) =>
-  invoke<string>('create_session', { config })
+export const createSession = (projectPath: string) =>
+  invoke<string>('create_session', { projectPath })
+
+export const startSession = (sessionId: string, profileId: string, branch?: string) =>
+  invoke<void>('start_session', { sessionId, profileId, branch: branch ?? null })
+
+export const listProfiles = (projectPath: string) =>
+  invoke<SessionProfile[]>('list_profiles', { projectPath })
 
 export const destroySession = (sessionId: string) =>
   invoke<void>('destroy_session', { sessionId })

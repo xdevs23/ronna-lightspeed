@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, onMounted } from 'vue'
+import { onMounted } from 'vue'
 import { open } from '@tauri-apps/plugin-dialog'
 import { useProjectsStore } from '@/stores/projects'
 import { useSessionsStore } from '@/stores/sessions'
@@ -7,18 +7,15 @@ import { useSettingsStore } from '@/stores/settings'
 import { useRouter, useRoute } from 'vue-router'
 import {
   Settings, Plus, PanelLeftClose, PanelLeftOpen,
-  FolderOpen, ChevronRight, Trash2, GitBranch,
+  FolderOpen, ChevronRight, Trash2, GitBranch, Circle,
 } from 'lucide-vue-next'
 import ActionButton from '@/components/shared/ActionButton.vue'
-import NewSessionModal from '@/components/session/NewSessionModal.vue'
 
 const projects = useProjectsStore()
 const sessions = useSessionsStore()
 const settings = useSettingsStore()
 const router = useRouter()
 const route = useRoute()
-
-const newSessionProjectPath = ref<string | null>(null)
 
 onMounted(() => projects.ensureLoaded())
 
@@ -38,8 +35,9 @@ async function addProject() {
   }
 }
 
-function openNewSession(projectPath: string) {
-  newSessionProjectPath.value = projectPath
+async function newSession(projectPath: string) {
+  await sessions.create(projectPath)
+  router.push('/session')
 }
 </script>
 
@@ -55,7 +53,7 @@ function openNewSession(projectPath: string) {
       :class="settings.sidebarCollapsed ? 'justify-center' : 'gap-2.5 px-5'"
     >
       <div class="h-2 w-2 rounded-full bg-ronna-500 animate-pulse pointer-events-none" />
-      <span v-if="!settings.sidebarCollapsed" class="text-sm font-semibold tracking-wide uppercase text-text-muted pointer-events-none">Ronna</span>
+      <span v-if="!settings.sidebarCollapsed" class="text-sm font-semibold tracking-wide text-text-muted pointer-events-none">ronna</span>
     </div>
 
     <!-- Project tree -->
@@ -128,14 +126,15 @@ function openNewSession(projectPath: string) {
                   : 'text-text-secondary hover:bg-surface-hover'
               ]"
             >
-              <GitBranch class="w-3 h-3 shrink-0 text-text-muted" />
-              <span class="text-[13px] truncate">{{ session.branch }}</span>
-              <span class="ml-auto text-[11px] text-text-muted tabular-nums">{{ session.agent_count }}</span>
+              <GitBranch v-if="session.branch" class="w-3 h-3 shrink-0 text-text-muted" />
+              <Circle v-else class="w-3 h-3 shrink-0 text-text-muted" />
+              <span class="text-[13px] truncate" :class="!session.branch && 'italic text-text-muted'">{{ session.branch ?? 'Unnamed session' }}</span>
+              <span v-if="session.agent_count" class="ml-auto text-[11px] text-text-muted tabular-nums">{{ session.agent_count }}</span>
             </ActionButton>
 
             <!-- New session button inside project -->
             <ActionButton
-              @click="openNewSession(project.path)"
+              @click="newSession(project.path)"
               class="w-full flex items-center gap-2 px-2 py-1.5 rounded-lg text-text-muted hover:text-text-secondary hover:bg-surface-hover transition-all duration-150 mt-0.5"
             >
               <Plus class="w-3 h-3" />
@@ -193,10 +192,4 @@ function openNewSession(projectPath: string) {
       </ActionButton>
     </div>
   </aside>
-
-  <NewSessionModal
-    v-if="newSessionProjectPath"
-    :project-path="newSessionProjectPath"
-    @close="newSessionProjectPath = null"
-  />
 </template>

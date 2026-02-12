@@ -1,7 +1,5 @@
 export interface SessionConfig {
   project_path: string
-  branch: string
-  roles: RoleDefinition[]
 }
 
 export interface RoleDefinition {
@@ -17,11 +15,11 @@ export interface SessionInfo {
   id: string
   state: SessionState
   project_path: string
-  branch: string
+  branch: string | null
   agent_count: number
 }
 
-export type SessionState = 'starting' | 'running' | 'shutting_down' | 'stopped'
+export type SessionState = 'draft' | 'running' | 'shutting_down' | 'stopped'
 
 export interface AgentStatus {
   id: string
@@ -116,6 +114,14 @@ export interface TrackedProject {
   id: string
   name: string
   path: string
+}
+
+export interface SessionProfile {
+  id: string
+  name: string
+  description: string
+  source: 'project' | 'builtin'
+  agents: { name: string; count: number }[]
 }
 
 export type Theme = 'light' | 'dark' | 'system'

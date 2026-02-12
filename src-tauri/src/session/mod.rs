@@ -1,4 +1,5 @@
 pub mod manager;
+pub mod profile;
 pub mod types;
 
 use std::sync::Arc;
@@ -7,6 +8,7 @@ use tokio_util::task::TaskTracker;
 use tracing::info;
 
 use crate::agent::{self, AgentHandle};
+use crate::agent::role::RoleDefinition;
 use crate::agent::types::AgentId;
 use crate::lattice::Lattice;
 use types::{SessionConfig, SessionId, SessionState};
@@ -14,6 +16,7 @@ use types::{SessionConfig, SessionId, SessionState};
 pub struct Session {
     pub id: SessionId,
     pub config: SessionConfig,
+    pub branch: Option<String>,
     pub state: SessionState,
     pub lattice: Arc<Lattice>,
     agents: Vec<AgentHandle>,
@@ -26,7 +29,8 @@ impl Session {
         Self {
             id: SessionId::new(),
             config,
-            state: SessionState::Starting,
+            branch: None,
+            state: SessionState::Draft,
             lattice: Arc::new(Lattice::new()),
             agents: Vec::new(),
             tracker: TaskTracker::new(),
@@ -34,10 +38,11 @@ impl Session {
         }
     }
 
-    pub async fn start(&mut self) {
-        info!(session = %self.id, "starting session");
+    pub async fn activate(&mut self, branch: Option<String>, roles: Vec<RoleDefinition>) {
+        info!(session = %self.id, branch = ?branch, "activating session");
+        self.branch = branch;
 
-        for role in &self.config.roles {
+        for role in &roles {
             for i in 0..role.count {
                 let id = AgentId::new(&role.name.to_lowercase().replace(' ', "-"), i + 1);
                 let handle = agent::spawn(
