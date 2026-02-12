@@ -13,6 +13,9 @@ import type {
   RoleDefinition,
   SkillDefinition,
   SessionState,
+  Conversation,
+  ChatMessage,
+  ChatDelta,
 } from './types'
 
 // --- Session commands ---
@@ -73,6 +76,23 @@ export const saveProvider = (provider: ModelProvider) =>
 export const deleteProvider = (providerId: string) =>
   invoke<void>('delete_provider', { providerId })
 
+// --- Chat commands ---
+
+export const createConversation = (providerId: string, model: string) =>
+  invoke<Conversation>('create_conversation', { providerId, model })
+
+export const listConversations = () =>
+  invoke<Conversation[]>('list_conversations')
+
+export const deleteConversation = (conversationId: string) =>
+  invoke<void>('delete_conversation', { conversationId })
+
+export const listMessages = (conversationId: string) =>
+  invoke<ChatMessage[]>('list_messages', { conversationId })
+
+export const sendChatMessage = (conversationId: string, content: string) =>
+  invoke<string>('send_chat_message', { conversationId, content })
+
 // --- Escalation commands ---
 
 export const respondToEscalation = (response: EscalationResponse) =>
@@ -110,3 +130,6 @@ export const onSessionState = (cb: (data: SessionStateEvent) => void): Promise<U
 
 export const onAgentStatus = (cb: (data: AgentStatusEvent) => void): Promise<UnlistenFn> =>
   listen<AgentStatusEvent>('agent-status', (e) => cb(e.payload))
+
+export const onChatDelta = (cb: (data: ChatDelta) => void): Promise<UnlistenFn> =>
+  listen<ChatDelta>('chat-delta', (e) => cb(e.payload))

@@ -125,3 +125,27 @@ export interface SessionProfile {
 }
 
 export type Theme = 'light' | 'dark' | 'system'
+
+export interface Conversation {
+  id: string
+  title: string | null
+  provider_id: string
+  model: string
+  created_at: string
+}
+
+export interface ChatMessage {
+  id: string
+  conversation_id: string
+  role: 'user' | 'assistant' | 'system'
+  content: string
+  created_at: string
+}
+
+export interface ChatDelta {
+  conversation_id: string
+  text?: string
+  done?: boolean
+  error?: string
+  usage?: { input_tokens: number; output_tokens: number }
+}

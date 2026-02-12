@@ -1,5 +1,6 @@
 pub mod actions;
 pub mod agent;
+pub mod chat;
 pub mod context;
 pub mod lattice;
 pub mod llm;
@@ -11,6 +12,9 @@ pub mod store;
 pub mod worktree;
 mod platform;
 
+use futures::StreamExt;
+
+use chat::{ChatMessage, Conversation};
 use llm::providers::ModelProvider;
 use platform::Platform;
 use project::tracked::TrackedProject;
@@ -21,6 +25,7 @@ use tauri::{Emitter, Manager};
 use tracing_subscriber::{fmt, EnvFilter};
 
 const EVENT_AGENT_STATUS: &str = "agent-status";
+const EVENT_CHAT_DELTA: &str = "chat-delta";
 
 // --- Desktop hints ---
 
@@ -132,6 +137,171 @@ async fn destroy_session(
     Ok(())
 }
 
+// --- Chat commands ---
+
+#[tauri::command]
+fn create_conversation(
+    provider_id: String,
+    model: String,
+    store: tauri::State<'_, Store>,
+) -> Result<Conversation, String> {
+    let id = uuid::Uuid::new_v4().to_string();
+    store
+        .create_conversation(&id, &provider_id, &model)
+        .map_err(|e| e.to_string())?;
+
+    store
+        .find_conversation(&id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "conversation not found after creation".into())
+}
+
+#[tauri::command]
+fn list_conversations(store: tauri::State<'_, Store>) -> Result<Vec<Conversation>, String> {
+    store.list_conversations().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn delete_conversation(
+    conversation_id: String,
+    store: tauri::State<'_, Store>,
+) -> Result<(), String> {
+    store
+        .delete_conversation(&conversation_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_messages(
+    conversation_id: String,
+    store: tauri::State<'_, Store>,
+) -> Result<Vec<ChatMessage>, String> {
+    store
+        .list_messages(&conversation_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn send_chat_message(
+    app: tauri::AppHandle,
+    conversation_id: String,
+    content: String,
+    store: tauri::State<'_, Store>,
+) -> Result<String, String> {
+    // Insert user message
+    let user_msg_id = uuid::Uuid::new_v4().to_string();
+    store
+        .insert_message(&user_msg_id, &conversation_id, "user", &content)
+        .map_err(|e| e.to_string())?;
+
+    // Auto-title from first user message
+    let msg_count = store
+        .list_messages(&conversation_id)
+        .map_err(|e| e.to_string())?
+        .len();
+    if msg_count == 1 {
+        let title: String = content.chars().take(60).collect();
+        let _ = store.update_conversation_title(&conversation_id, title.trim());
+    }
+
+    // Load conversation config
+    let conv = store
+        .find_conversation(&conversation_id)
+        .map_err(|e| e.to_string())?
+        .ok_or("conversation not found")?;
+
+    // Resolve LLM provider
+    let provider_config = store
+        .find_provider(&conv.provider_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("provider {} not found", conv.provider_id))?;
+    let provider = llm::AnyProvider::from_config(&provider_config);
+
+    // Build message history
+    let db_messages = store
+        .list_messages(&conversation_id)
+        .map_err(|e| e.to_string())?;
+
+    let llm_messages: Vec<llm::types::Message> = db_messages
+        .iter()
+        .map(|m| llm::types::Message {
+            role: match m.role.as_str() {
+                "system" => llm::types::Role::System,
+                "assistant" => llm::types::Role::Assistant,
+                _ => llm::types::Role::User,
+            },
+            content: llm::types::MessageContent::Text(m.content.clone()),
+        })
+        .collect();
+
+    let request = llm::types::CompletionRequest {
+        model: conv.model,
+        messages: llm_messages,
+        tools: vec![],
+        max_tokens: 4096,
+        temperature: None,
+        stream: true,
+    };
+
+    // Stream response
+    let mut event_stream = provider
+        .stream(request)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let mut full_text = String::new();
+
+    while let Some(event) = event_stream.next().await {
+        match event {
+            Ok(llm::types::StreamEvent::TextDelta { text }) => {
+                full_text.push_str(&text);
+                let _ = app.emit(
+                    EVENT_CHAT_DELTA,
+                    serde_json::json!({
+                        "conversation_id": conversation_id,
+                        "text": text,
+                    }),
+                );
+            }
+            Ok(llm::types::StreamEvent::MessageEnd { usage, .. }) => {
+                let _ = app.emit(
+                    EVENT_CHAT_DELTA,
+                    serde_json::json!({
+                        "conversation_id": conversation_id,
+                        "done": true,
+                        "usage": {
+                            "input_tokens": usage.input_tokens,
+                            "output_tokens": usage.output_tokens,
+                        },
+                    }),
+                );
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "chat stream error");
+                let _ = app.emit(
+                    EVENT_CHAT_DELTA,
+                    serde_json::json!({
+                        "conversation_id": conversation_id,
+                        "error": e.to_string(),
+                    }),
+                );
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    // Store assistant response (even partial on error)
+    let assistant_msg_id = uuid::Uuid::new_v4().to_string();
+    if !full_text.is_empty() {
+        store
+            .insert_message(&assistant_msg_id, &conversation_id, "assistant", &full_text)
+            .map_err(|e| e.to_string())?;
+    }
+
+    Ok(assistant_msg_id)
+}
+
 // --- Git commands ---
 
 #[tauri::command]
@@ -198,6 +368,11 @@ pub fn run() {
             destroy_session,
             list_profiles,
             list_branches,
+            create_conversation,
+            list_conversations,
+            delete_conversation,
+            list_messages,
+            send_chat_message,
         ])
         .run(tauri::generate_context!())
         .expect("failed to run Ronna Lightspeed");

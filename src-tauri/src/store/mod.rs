@@ -3,10 +3,11 @@ mod migrations;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use serde::Deserialize;
 use tracing::{info, warn};
 
+use crate::chat::{ChatMessage, Conversation};
 use crate::llm::providers::{ModelProvider, ProviderType};
 use crate::project::tracked::TrackedProject;
 use crate::session::types::{SessionConfig, SessionId, SessionRow};
@@ -307,6 +308,152 @@ impl Store {
         conn.execute("DELETE FROM sessions WHERE id = ?1", [id.to_string()])?;
         Ok(())
     }
+
+    // --- Providers (lookup) ---
+
+    pub fn find_provider(&self, id: &str) -> Result<Option<ModelProvider>, StoreError> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, name, provider_type, api_key, base_url FROM providers WHERE id = ?1",
+        )?;
+
+        let result = stmt
+            .query_row([id], |row| {
+                let type_str: String = row.get(2)?;
+                Ok(ModelProvider {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    provider_type: parse_provider_type(&type_str),
+                    api_key: row.get(3)?,
+                    base_url: row.get(4)?,
+                })
+            })
+            .optional()?;
+
+        Ok(result)
+    }
+
+    // --- Conversations ---
+
+    pub fn create_conversation(
+        &self,
+        id: &str,
+        provider_id: &str,
+        model: &str,
+    ) -> Result<(), StoreError> {
+        let conn = self.conn()?;
+        conn.execute(
+            "INSERT INTO conversations (id, provider_id, model) VALUES (?1, ?2, ?3)",
+            (id, provider_id, model),
+        )?;
+        Ok(())
+    }
+
+    pub fn find_conversation(&self, id: &str) -> Result<Option<Conversation>, StoreError> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, title, provider_id, model, created_at
+             FROM conversations WHERE id = ?1",
+        )?;
+
+        let result = stmt
+            .query_row([id], |row| {
+                Ok(Conversation {
+                    id: row.get(0)?,
+                    title: row.get(1)?,
+                    provider_id: row.get(2)?,
+                    model: row.get(3)?,
+                    created_at: row.get(4)?,
+                })
+            })
+            .optional()?;
+
+        Ok(result)
+    }
+
+    pub fn list_conversations(&self) -> Result<Vec<Conversation>, StoreError> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, title, provider_id, model, created_at
+             FROM conversations ORDER BY created_at DESC",
+        )?;
+
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(Conversation {
+                    id: row.get(0)?,
+                    title: row.get(1)?,
+                    provider_id: row.get(2)?,
+                    model: row.get(3)?,
+                    created_at: row.get(4)?,
+                })
+            })?
+            .filter_map(|r| {
+                r.map_err(|e| warn!(error = %e, "skipping corrupted conversation row"))
+                    .ok()
+            })
+            .collect();
+
+        Ok(rows)
+    }
+
+    pub fn update_conversation_title(&self, id: &str, title: &str) -> Result<(), StoreError> {
+        let conn = self.conn()?;
+        conn.execute(
+            "UPDATE conversations SET title = ?1 WHERE id = ?2",
+            (title, id),
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_conversation(&self, id: &str) -> Result<(), StoreError> {
+        let conn = self.conn()?;
+        conn.execute("DELETE FROM conversations WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    // --- Messages ---
+
+    pub fn insert_message(
+        &self,
+        id: &str,
+        conversation_id: &str,
+        role: &str,
+        content: &str,
+    ) -> Result<(), StoreError> {
+        let conn = self.conn()?;
+        conn.execute(
+            "INSERT INTO messages (id, conversation_id, role, content) VALUES (?1, ?2, ?3, ?4)",
+            (id, conversation_id, role, content),
+        )?;
+        Ok(())
+    }
+
+    pub fn list_messages(&self, conversation_id: &str) -> Result<Vec<ChatMessage>, StoreError> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, conversation_id, role, content, created_at
+             FROM messages WHERE conversation_id = ?1 ORDER BY created_at",
+        )?;
+
+        let rows = stmt
+            .query_map([conversation_id], |row| {
+                Ok(ChatMessage {
+                    id: row.get(0)?,
+                    conversation_id: row.get(1)?,
+                    role: row.get(2)?,
+                    content: row.get(3)?,
+                    created_at: row.get(4)?,
+                })
+            })?
+            .filter_map(|r| {
+                r.map_err(|e| warn!(error = %e, "skipping corrupted message row"))
+                    .ok()
+            })
+            .collect();
+
+        Ok(rows)
+    }
 }
 
 fn path_to_str(path: &Path) -> Result<&str, StoreError> {
@@ -553,6 +700,59 @@ mod tests {
         }
 
         assert_eq!(s.list_projects().unwrap().len(), 8);
+    }
+
+    #[test]
+    fn conversations_crud() {
+        let s = store();
+
+        s.create_conversation("c1", "provider-1", "gpt-4").unwrap();
+        s.create_conversation("c2", "provider-1", "claude-sonnet-4-5-20250929").unwrap();
+
+        let convs = s.list_conversations().unwrap();
+        assert_eq!(convs.len(), 2);
+        assert!(convs[0].title.is_none());
+
+        s.update_conversation_title("c1", "Test chat").unwrap();
+        let conv = s.find_conversation("c1").unwrap().unwrap();
+        assert_eq!(conv.title.as_deref(), Some("Test chat"));
+        assert_eq!(conv.model, "gpt-4");
+
+        assert!(s.find_conversation("nonexistent").unwrap().is_none());
+
+        s.delete_conversation("c1").unwrap();
+        assert_eq!(s.list_conversations().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn messages_crud() {
+        let s = store();
+        s.create_conversation("c1", "p1", "model").unwrap();
+
+        s.insert_message("m1", "c1", "user", "hello").unwrap();
+        s.insert_message("m2", "c1", "assistant", "hi there").unwrap();
+        s.insert_message("m3", "c1", "user", "how are you").unwrap();
+
+        let msgs = s.list_messages("c1").unwrap();
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(msgs[0].role, "user");
+        assert_eq!(msgs[0].content, "hello");
+        assert_eq!(msgs[1].role, "assistant");
+        assert_eq!(msgs[2].content, "how are you");
+
+        // messages from another conversation don't leak
+        assert!(s.list_messages("c2").unwrap().is_empty());
+    }
+
+    #[test]
+    fn delete_conversation_cascades_to_messages() {
+        let s = store();
+        s.create_conversation("c1", "p1", "model").unwrap();
+        s.insert_message("m1", "c1", "user", "hello").unwrap();
+        s.insert_message("m2", "c1", "assistant", "hi").unwrap();
+
+        s.delete_conversation("c1").unwrap();
+        assert!(s.list_messages("c1").unwrap().is_empty());
     }
 
     #[test]

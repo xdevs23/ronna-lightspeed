@@ -1,6 +1,7 @@
 use eventsource_stream::Eventsource;
 use futures::stream::StreamExt;
 use reqwest::Client;
+use reqwest::header::{HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::warn;
@@ -9,21 +10,44 @@ use super::LlmProvider;
 use super::types::*;
 
 const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
+const OPENROUTER_BASE_URL: &str = "https://openrouter.ai/api/v1";
 const SSE_DONE: &str = "[DONE]";
 
 pub struct OpenAiProvider {
     client: Client,
     api_key: String,
     base_url: String,
+    extra_headers: HeaderMap,
 }
 
 impl OpenAiProvider {
     pub fn new(api_key: String, base_url: Option<String>) -> Self {
+        Self::with_headers(api_key, base_url, DEFAULT_BASE_URL, HeaderMap::new())
+    }
+
+    pub fn openrouter(api_key: String, base_url: Option<String>) -> Self {
+        let mut headers = HeaderMap::new();
+        headers.insert("HTTP-Referer", HeaderValue::from_static("https://ronna.dev"));
+        headers.insert("X-Title", HeaderValue::from_static("Ronna Lightspeed"));
+        Self::with_headers(api_key, base_url, OPENROUTER_BASE_URL, headers)
+    }
+
+    fn with_headers(
+        api_key: String,
+        base_url: Option<String>,
+        default_base: &str,
+        extra_headers: HeaderMap,
+    ) -> Self {
         Self {
             client: Client::new(),
             api_key,
-            base_url: base_url.unwrap_or_else(|| DEFAULT_BASE_URL.to_string()),
+            base_url: base_url.unwrap_or_else(|| default_base.to_string()),
+            extra_headers,
         }
+    }
+
+    fn endpoint(&self) -> String {
+        format!("{}/chat/completions", self.base_url)
     }
 
     fn build_request_body(&self, request: &CompletionRequest, stream: bool) -> WireRequest {
@@ -57,26 +81,19 @@ impl OpenAiProvider {
 
         for msg in messages {
             match &msg.content {
-                MessageContent::Text(text) => match msg.role {
-                    Role::System => wire_messages.push(WireMessage {
-                        role: "system".to_string(),
+                MessageContent::Text(text) => {
+                    let role = match msg.role {
+                        Role::System => "system",
+                        Role::User => "user",
+                        Role::Assistant => "assistant",
+                    };
+                    wire_messages.push(WireMessage {
+                        role: role.to_string(),
                         content: Some(text.clone()),
                         tool_calls: None,
                         tool_call_id: None,
-                    }),
-                    Role::User => wire_messages.push(WireMessage {
-                        role: "user".to_string(),
-                        content: Some(text.clone()),
-                        tool_calls: None,
-                        tool_call_id: None,
-                    }),
-                    Role::Assistant => wire_messages.push(WireMessage {
-                        role: "assistant".to_string(),
-                        content: Some(text.clone()),
-                        tool_calls: None,
-                        tool_call_id: None,
-                    }),
-                },
+                    });
+                }
                 MessageContent::Parts(parts) => {
                     let mut text_parts = Vec::new();
                     let mut tool_calls = Vec::new();
@@ -191,8 +208,9 @@ impl LlmProvider for OpenAiProvider {
 
         let response = self
             .client
-            .post(format!("{}/chat/completions", self.base_url))
+            .post(self.endpoint())
             .bearer_auth(&self.api_key)
+            .headers(self.extra_headers.clone())
             .json(&body)
             .send()
             .await?;
@@ -218,8 +236,9 @@ impl LlmProvider for OpenAiProvider {
 
         let response = self
             .client
-            .post(format!("{}/chat/completions", self.base_url))
+            .post(self.endpoint())
             .bearer_auth(&self.api_key)
+            .headers(self.extra_headers.clone())
             .json(&body)
             .send()
             .await?;

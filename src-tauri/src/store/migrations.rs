@@ -24,6 +24,24 @@ const MIGRATIONS: &[&str] = &[
         branch       TEXT,
         created_at   TEXT NOT NULL DEFAULT (datetime('now'))
     );",
+    // v2: chat mode — standalone conversations independent of sessions/agents
+    "CREATE TABLE conversations (
+        id          TEXT PRIMARY KEY,
+        title       TEXT,
+        provider_id TEXT NOT NULL,
+        model       TEXT NOT NULL,
+        created_at  TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE messages (
+        id              TEXT PRIMARY KEY,
+        conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        role            TEXT NOT NULL,
+        content         TEXT NOT NULL,
+        created_at      TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE INDEX idx_messages_conversation ON messages(conversation_id, created_at);",
 ];
 
 pub fn run(conn: &Connection) -> rusqlite::Result<()> {

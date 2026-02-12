@@ -4,6 +4,7 @@ pub mod openai;
 pub mod providers;
 pub mod types;
 
+use providers::{ModelProvider, ProviderType};
 use types::{CompletionRequest, CompletionResponse, EventStream, LlmError};
 
 pub trait LlmProvider: Send + Sync {
@@ -24,6 +25,23 @@ pub enum AnyProvider {
 }
 
 impl AnyProvider {
+    pub fn from_config(provider: &ModelProvider) -> Self {
+        match provider.provider_type {
+            ProviderType::Openai => Self::OpenAi(openai::OpenAiProvider::new(
+                provider.api_key.clone(),
+                provider.base_url.clone(),
+            )),
+            ProviderType::Anthropic => Self::Anthropic(anthropic::AnthropicProvider::new(
+                provider.api_key.clone(),
+                provider.base_url.clone(),
+            )),
+            ProviderType::Openrouter => Self::OpenAi(openai::OpenAiProvider::openrouter(
+                provider.api_key.clone(),
+                provider.base_url.clone(),
+            )),
+        }
+    }
+
     pub async fn complete(
         &self,
         request: CompletionRequest,
