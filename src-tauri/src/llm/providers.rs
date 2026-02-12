@@ -70,8 +70,9 @@ impl ProviderStore {
     }
 
     fn persist(&self, providers: &[ModelProvider]) {
-        if let Err(e) = std::fs::write(&self.path, serde_json::to_string_pretty(providers).unwrap())
-        {
+        let json = serde_json::to_string_pretty(providers)
+            .expect("ModelProvider serialization is infallible");
+        if let Err(e) = std::fs::write(&self.path, json) {
             tracing::error!(error = %e, "failed to write providers.json");
         }
     }

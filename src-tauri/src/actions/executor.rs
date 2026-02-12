@@ -132,7 +132,7 @@ impl ActionExecutor {
         let command = format!(
             "grep -rn --include='*' -E {} {}",
             shell_escape(pattern),
-            search_dir.display()
+            shell_escape(&search_dir.display().to_string()),
         );
 
         match self.sandbox.execute(&command, None, None).await {

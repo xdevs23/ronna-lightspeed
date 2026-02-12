@@ -9,6 +9,7 @@ use super::LlmProvider;
 use super::types::*;
 
 const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
+const SSE_DONE: &str = "[DONE]";
 
 pub struct OpenAiProvider {
     client: Client,
@@ -155,9 +156,10 @@ impl OpenAiProvider {
         if let Some(tool_calls) = choice.message.tool_calls {
             for tc in tool_calls {
                 let input: Value =
-                    serde_json::from_str(&tc.function.arguments).unwrap_or(Value::Object(
-                        serde_json::Map::new(),
-                    ));
+                    serde_json::from_str(&tc.function.arguments).unwrap_or_else(|e| {
+                        warn!(error = %e, raw = %tc.function.arguments, "malformed tool call arguments");
+                        Value::Object(serde_json::Map::new())
+                    });
                 content.push(ContentPart::ToolUse {
                     id: tc.id,
                     name: tc.function.name,
@@ -235,7 +237,7 @@ impl LlmProvider for OpenAiProvider {
         let event_stream = byte_stream.eventsource().filter_map(|result| async move {
             match result {
                 Ok(event) => {
-                    if event.data == "[DONE]" {
+                    if event.data == SSE_DONE {
                         return None;
                     }
                     parse_sse_chunk(&event.data)

@@ -13,17 +13,14 @@ onMounted(async () => {
   providers.value = await listProviders()
 })
 
-const providerTypeLabels: Record<ProviderType, string> = {
-  openai: 'OpenAI',
-  anthropic: 'Anthropic',
-  openrouter: 'OpenRouter',
-}
-
-const providerTypes: { id: ProviderType; label: string; description: string }[] = [
+const PROVIDER_VENDORS: { id: ProviderType; label: string; description: string }[] = [
   { id: 'anthropic', label: 'Anthropic', description: 'Claude models via Messages API' },
   { id: 'openai', label: 'OpenAI', description: 'GPT, o-series, or any compatible API' },
   { id: 'openrouter', label: 'OpenRouter', description: 'Unified access to hundreds of models' },
 ]
+
+const vendorLabel = (type: ProviderType) =>
+  PROVIDER_VENDORS.find((v) => v.id === type)?.label ?? type
 
 const vendorOpen = ref(false)
 
@@ -106,7 +103,7 @@ function mask(key: string): string {
           <div class="flex items-center gap-2.5">
             <span class="text-sm font-medium text-text-primary">{{ provider.name }}</span>
             <span class="px-2 py-0.5 rounded-lg text-[11px] font-medium text-text-muted bg-border-subtle">
-              {{ providerTypeLabels[provider.type] }}
+              {{ vendorLabel(provider.type) }}
             </span>
           </div>
           <span class="text-xs font-mono text-text-muted mt-0.5 block">{{ mask(provider.api_key) }}</span>
@@ -191,8 +188,8 @@ function mask(key: string): string {
                     class="w-full flex items-center justify-between px-4 py-3 rounded-xl bg-bg hover:bg-surface-hover transition-all duration-150"
                   >
                     <div class="text-left">
-                      <span class="block text-sm font-medium text-text-primary">{{ providerTypeLabels[editing!.type] }}</span>
-                      <span class="block text-xs text-text-muted mt-0.5">{{ providerTypes.find(p => p.id === editing!.type)?.description }}</span>
+                      <span class="block text-sm font-medium text-text-primary">{{ vendorLabel(editing!.type) }}</span>
+                      <span class="block text-xs text-text-muted mt-0.5">{{ PROVIDER_VENDORS.find(p => p.id === editing!.type)?.description }}</span>
                     </div>
                     <ChevronDown
                       class="w-4 h-4 shrink-0 text-text-muted transition-transform duration-150"
@@ -210,7 +207,7 @@ function mask(key: string): string {
                   >
                     <div v-if="vendorOpen" class="absolute z-10 left-0 right-0 mt-1.5 rounded-xl bg-surface-raised shadow-xl ring-1 ring-border overflow-hidden">
                       <ActionButton
-                        v-for="pt in providerTypes"
+                        v-for="pt in PROVIDER_VENDORS"
                         :key="pt.id"
                         @click="selectVendor(pt.id)"
                         class="w-full flex items-center gap-3 px-4 py-3 text-left transition-colors duration-100"

@@ -2,6 +2,7 @@
 import { useSessionsStore } from '@/stores/sessions'
 import { useAgentsStore } from '@/stores/agents'
 import { useSettingsStore } from '@/stores/settings'
+import { STATE_COLORS } from '@/lib/agentState'
 import { computed } from 'vue'
 import { Zap, Sun, Moon } from 'lucide-vue-next'
 import WindowControls from './WindowControls.vue'
@@ -37,12 +38,7 @@ const isAuto = computed(() => settings.theme === 'system')
             v-for="agent in activeAgents"
             :key="agent.id"
             class="h-2 w-2 rounded-full"
-            :class="[
-              agent.state === 'idle' ? 'bg-text-muted' :
-              agent.state === 'waiting_for_llm' ? 'bg-amber-400 animate-pulse' :
-              agent.state === 'executing_action' ? 'bg-emerald-400 animate-pulse' :
-              'bg-ronna-500 animate-pulse'
-            ]"
+            :class="STATE_COLORS[agent.state] ?? 'bg-text-muted'"
             :title="`${agent.id}: ${agent.state}`"
           />
         </div>

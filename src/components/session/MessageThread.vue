@@ -52,18 +52,18 @@ function formatTime(timestamp: string): string {
 
         <div v-if="isMessage(entry)" class="min-w-0">
           <div class="flex items-center gap-2 mb-1">
-            <span class="text-xs font-semibold text-ronna-600">{{ (entry.data as AgentMessage).from }}</span>
+            <span class="text-xs font-semibold text-ronna-600">{{ entry.data.from }}</span>
             <ArrowRight class="w-3 h-3 text-border" />
-            <span class="text-xs text-text-muted">{{ (entry.data as AgentMessage).to }}</span>
+            <span class="text-xs text-text-muted">{{ entry.data.to }}</span>
           </div>
-          <p class="text-sm text-text-secondary leading-relaxed whitespace-pre-wrap break-words select-text">{{ (entry.data as AgentMessage).content }}</p>
+          <p class="text-sm text-text-secondary leading-relaxed whitespace-pre-wrap break-words select-text">{{ entry.data.content }}</p>
         </div>
 
         <div v-else-if="isAction(entry)" class="min-w-0">
           <div class="flex items-center gap-2">
-            <span class="text-xs font-mono font-medium text-emerald-600">{{ (entry.data as AgentAction).agent_id }}</span>
+            <span class="text-xs font-mono font-medium text-emerald-600">{{ entry.data.agent_id }}</span>
             <span class="px-2 py-0.5 rounded-lg text-[10px] font-mono font-medium bg-bg text-text-secondary">
-              {{ (entry.data as AgentAction).action }}
+              {{ entry.data.action }}
             </span>
           </div>
         </div>

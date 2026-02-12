@@ -3,50 +3,47 @@ use std::path::PathBuf;
 
 use super::Platform;
 
+const APP_DIR: &str = "ronna";
+
 pub struct LinuxPlatform;
 
 impl LinuxPlatform {
     fn home() -> PathBuf {
         env::var("HOME")
             .map(PathBuf::from)
-            .expect("HOME environment variable not set")
+            .expect("HOME must be set on Linux per POSIX")
+    }
+
+    fn xdg_or(var: &str, fallback: &str) -> PathBuf {
+        env::var(var)
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| Self::home().join(fallback))
+            .join(APP_DIR)
     }
 }
 
 impl Platform for LinuxPlatform {
     fn config_dir(&self) -> PathBuf {
-        env::var("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| Self::home().join(".config"))
-            .join("ronna")
+        Self::xdg_or("XDG_CONFIG_HOME", ".config")
     }
 
     fn data_dir(&self) -> PathBuf {
-        env::var("XDG_DATA_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| Self::home().join(".local/share"))
-            .join("ronna")
+        Self::xdg_or("XDG_DATA_HOME", ".local/share")
     }
 
     fn state_dir(&self) -> PathBuf {
-        env::var("XDG_STATE_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| Self::home().join(".local/state"))
-            .join("ronna")
+        Self::xdg_or("XDG_STATE_HOME", ".local/state")
     }
 
     fn cache_dir(&self) -> PathBuf {
-        env::var("XDG_CACHE_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| Self::home().join(".cache"))
-            .join("ronna")
+        Self::xdg_or("XDG_CACHE_HOME", ".cache")
     }
 
     fn runtime_dir(&self) -> PathBuf {
         env::var("XDG_RUNTIME_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|_| PathBuf::from("/tmp"))
-            .join("ronna")
+            .join(APP_DIR)
     }
 }
 

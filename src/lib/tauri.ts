@@ -78,6 +78,19 @@ export const deleteProvider = (providerId: string) =>
 export const respondToEscalation = (response: EscalationResponse) =>
   invoke<void>('respond_to_escalation', { response })
 
+// --- Event payload types ---
+
+export interface SessionStateEvent {
+  session_id: string
+  state: SessionState
+}
+
+export interface AgentStatusEvent {
+  session_id: string
+  agent_id: string
+  state: string
+}
+
 // --- Event listeners ---
 
 export const onAgentMessage = (cb: (msg: AgentMessage) => void): Promise<UnlistenFn> =>
@@ -92,8 +105,8 @@ export const onStreamChunk = (cb: (chunk: StreamChunk) => void): Promise<Unliste
 export const onEscalationRequest = (cb: (req: EscalationRequest) => void): Promise<UnlistenFn> =>
   listen<EscalationRequest>('escalation-request', (e) => cb(e.payload))
 
-export const onSessionState = (cb: (data: { session_id: string; state: SessionState }) => void): Promise<UnlistenFn> =>
-  listen('session-state', (e) => cb(e.payload as { session_id: string; state: SessionState }))
+export const onSessionState = (cb: (data: SessionStateEvent) => void): Promise<UnlistenFn> =>
+  listen<SessionStateEvent>('session-state', (e) => cb(e.payload))
 
-export const onAgentStatus = (cb: (data: { session_id: string; agent_id: string; state: string }) => void): Promise<UnlistenFn> =>
-  listen('agent-status', (e) => cb(e.payload as { session_id: string; agent_id: string; state: string }))
+export const onAgentStatus = (cb: (data: AgentStatusEvent) => void): Promise<UnlistenFn> =>
+  listen<AgentStatusEvent>('agent-status', (e) => cb(e.payload))

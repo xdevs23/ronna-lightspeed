@@ -18,6 +18,8 @@ use session::types::SessionInfo;
 use tauri::{Emitter, Manager};
 use tracing_subscriber::{fmt, EnvFilter};
 
+const EVENT_AGENT_STATUS: &str = "agent-status";
+
 // --- Desktop hints ---
 
 #[tauri::command]
@@ -93,7 +95,7 @@ async fn start_session(
 
     for (agent_id, _role) in manager.agent_info(&id).await {
         let _ = app.emit(
-            "agent-status",
+            EVENT_AGENT_STATUS,
             serde_json::json!({
                 "session_id": id.to_string(),
                 "agent_id": agent_id.to_string(),
