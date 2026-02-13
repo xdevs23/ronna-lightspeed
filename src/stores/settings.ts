@@ -2,8 +2,13 @@ import { defineStore } from 'pinia'
 import { ref } from 'vue'
 import type { Theme } from '@/lib/types'
 
+export type AppMode = 'code' | 'chat'
+
 const STORAGE_THEME = 'ronna-theme'
 const STORAGE_SIDEBAR = 'ronna-sidebar-collapsed'
+const STORAGE_MODE = 'ronna-mode'
+const STORAGE_PROVIDER = 'ronna-chat-provider'
+const STORAGE_MODEL = 'ronna-chat-model'
 
 export const useSettingsStore = defineStore('settings', () => {
   const theme = ref<Theme>(
@@ -52,5 +57,32 @@ export const useSettingsStore = defineStore('settings', () => {
     localStorage.setItem(STORAGE_SIDEBAR, String(sidebarCollapsed.value))
   }
 
-  return { theme, resolvedTheme, setTheme, cycleTheme, applyTheme, sidebarCollapsed, toggleSidebar }
+  const mode = ref<AppMode>(
+    (localStorage.getItem(STORAGE_MODE) as AppMode) ?? 'chat',
+  )
+
+  function setMode(m: AppMode) {
+    mode.value = m
+    localStorage.setItem(STORAGE_MODE, m)
+  }
+
+  const chatProviderId = ref(localStorage.getItem(STORAGE_PROVIDER) ?? '')
+  const chatModel = ref(localStorage.getItem(STORAGE_MODEL) ?? '')
+
+  function setChatProvider(id: string) {
+    chatProviderId.value = id
+    localStorage.setItem(STORAGE_PROVIDER, id)
+  }
+
+  function setChatModel(model: string) {
+    chatModel.value = model
+    localStorage.setItem(STORAGE_MODEL, model)
+  }
+
+  return {
+    theme, resolvedTheme, setTheme, cycleTheme, applyTheme,
+    sidebarCollapsed, toggleSidebar,
+    mode, setMode,
+    chatProviderId, chatModel, setChatProvider, setChatModel,
+  }
 })

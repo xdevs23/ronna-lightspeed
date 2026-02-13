@@ -142,10 +142,18 @@ export interface ChatMessage {
   created_at: string
 }
 
+export interface ModelInfo {
+  id: string
+  name: string
+}
+
+export type ChatStreamPhase = 'sending' | 'waiting' | 'responding'
+
 export interface ChatDelta {
   conversation_id: string
   text?: string
   done?: boolean
   error?: string
+  status?: ChatStreamPhase
   usage?: { input_tokens: number; output_tokens: number }
 }

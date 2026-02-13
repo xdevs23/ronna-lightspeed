@@ -88,11 +88,18 @@ pub struct Usage {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum StreamEvent {
+    Connected,
     TextDelta { text: String },
     ToolUseStart { id: String, name: String },
     ToolUseInputDelta { json: String },
     ToolUseEnd,
     MessageEnd { usage: Usage, stop_reason: StopReason },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelInfo {
+    pub id: String,
+    pub name: String,
 }
 
 #[derive(Debug, thiserror::Error)]

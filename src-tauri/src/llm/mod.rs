@@ -5,7 +5,7 @@ pub mod providers;
 pub mod types;
 
 use providers::{ModelProvider, ProviderType};
-use types::{CompletionRequest, CompletionResponse, EventStream, LlmError};
+use types::{CompletionRequest, CompletionResponse, EventStream, LlmError, ModelInfo};
 
 pub trait LlmProvider: Send + Sync {
     fn complete(
@@ -17,6 +17,10 @@ pub trait LlmProvider: Send + Sync {
         &self,
         request: CompletionRequest,
     ) -> impl Future<Output = Result<EventStream, LlmError>> + Send;
+
+    fn list_models(&self) -> impl Future<Output = Result<Vec<ModelInfo>, LlmError>> + Send {
+        async { Ok(vec![]) }
+    }
 }
 
 pub enum AnyProvider {
@@ -59,6 +63,13 @@ impl AnyProvider {
         match self {
             Self::OpenAi(p) => p.stream(request).await,
             Self::Anthropic(p) => p.stream(request).await,
+        }
+    }
+
+    pub async fn list_models(&self) -> Result<Vec<ModelInfo>, LlmError> {
+        match self {
+            Self::OpenAi(p) => p.list_models().await,
+            Self::Anthropic(p) => p.list_models().await,
         }
     }
 }

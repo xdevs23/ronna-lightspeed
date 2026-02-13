@@ -1,9 +1,9 @@
 use eventsource_stream::Eventsource;
-use futures::stream::StreamExt;
+use futures::stream::{self, StreamExt};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tracing::warn;
+use tracing::{debug, info, warn};
 
 use super::LlmProvider;
 use super::types::*;
@@ -122,7 +122,53 @@ impl AnthropicProvider {
 }
 
 impl LlmProvider for AnthropicProvider {
+    async fn list_models(&self) -> Result<Vec<ModelInfo>, LlmError> {
+        let url = format!("{}/v1/models", self.base_url);
+        info!(url, "fetching model list");
+
+        let response = self
+            .client
+            .get(&url)
+            .header("x-api-key", &self.api_key)
+            .header("anthropic-version", API_VERSION)
+            .send()
+            .await?;
+
+        if !response.status().is_success() {
+            let status = response.status().as_u16();
+            let text = response.text().await.unwrap_or_default();
+            warn!(status, body = %text, "list_models failed");
+            return Err(LlmError::Api {
+                status,
+                message: text,
+            });
+        }
+
+        let wire: WireModelsResponse = response.json().await?;
+        let mut models: Vec<ModelInfo> = wire
+            .data
+            .into_iter()
+            .map(|m| ModelInfo {
+                name: m.display_name.unwrap_or_else(|| m.id.clone()),
+                id: m.id,
+            })
+            .collect();
+        models.sort_by(|a, b| a.name.cmp(&b.name));
+        info!(count = models.len(), "fetched models");
+        Ok(models)
+    }
+
     async fn complete(&self, request: CompletionRequest) -> Result<CompletionResponse, LlmError> {
+        let msg_count = request.messages.len();
+        let tool_count = request.tools.len();
+        info!(
+            model = %request.model,
+            messages = msg_count,
+            tools = tool_count,
+            "anthropic complete request"
+        );
+        debug!(body = ?serde_json::to_string(&request.messages), "request messages");
+
         let body = self.build_request_body(&request, false);
 
         let response = self
@@ -137,6 +183,7 @@ impl LlmProvider for AnthropicProvider {
         if !response.status().is_success() {
             let status = response.status().as_u16();
             let text = response.text().await.unwrap_or_default();
+            warn!(status, body = %text, "anthropic complete failed");
             return Err(LlmError::Api {
                 status,
                 message: text,
@@ -144,45 +191,96 @@ impl LlmProvider for AnthropicProvider {
         }
 
         let wire: WireResponse = response.json().await?;
-        Ok(self.parse_response(wire))
+        let parsed = self.parse_response(wire);
+        info!(
+            input_tokens = parsed.usage.input_tokens,
+            output_tokens = parsed.usage.output_tokens,
+            stop_reason = ?parsed.stop_reason,
+            "anthropic complete response"
+        );
+        Ok(parsed)
     }
 
     async fn stream(
         &self,
         request: CompletionRequest,
     ) -> Result<EventStream, LlmError> {
+        let msg_count = request.messages.len();
+        info!(
+            model = %request.model,
+            messages = msg_count,
+            "anthropic stream request"
+        );
+        debug!(body = ?serde_json::to_string(&request.messages), "request messages");
+
         let body = self.build_request_body(&request, true);
+        let client = self.client.clone();
+        let api_key = self.api_key.clone();
+        let url = format!("{}/v1/messages", self.base_url);
 
-        let response = self
-            .client
-            .post(format!("{}/v1/messages", self.base_url))
-            .header("x-api-key", &self.api_key)
-            .header("anthropic-version", API_VERSION)
-            .json(&body)
-            .send()
-            .await?;
+        type Inner = EventStream;
 
-        if !response.status().is_success() {
-            let status = response.status().as_u16();
-            let text = response.text().await.unwrap_or_default();
-            return Err(LlmError::Api {
-                status,
-                message: text,
-            });
+        enum Phase {
+            Init(Client, String, String, WireRequest),
+            Streaming(Inner),
         }
 
-        let byte_stream = response.bytes_stream();
-        let event_stream = byte_stream.eventsource().filter_map(|result| async move {
-            match result {
-                Ok(event) => parse_sse_event(&event.data),
-                Err(e) => {
-                    warn!("SSE stream error: {e}");
-                    Some(Err(LlmError::Stream(e.to_string())))
-                }
-            }
-        });
+        let lazy = stream::unfold(
+            Phase::Init(client, api_key, url, body),
+            |phase| async move {
+                match phase {
+                    Phase::Init(client, api_key, url, body) => {
+                        let result = client
+                            .post(&url)
+                            .header("x-api-key", &api_key)
+                            .header("anthropic-version", API_VERSION)
+                            .json(&body)
+                            .send()
+                            .await;
 
-        Ok(Box::pin(event_stream))
+                        let response = match result {
+                            Ok(r) => r,
+                            Err(e) => {
+                                warn!(error = %e, "anthropic stream failed");
+                                let empty = Box::pin(stream::empty()) as Inner;
+                                return Some((Err(LlmError::Http(e)), Phase::Streaming(empty)));
+                            }
+                        };
+
+                        if !response.status().is_success() {
+                            let status = response.status().as_u16();
+                            let text = response.text().await.unwrap_or_default();
+                            warn!(status, body = %text, "anthropic stream failed");
+                            let empty = Box::pin(stream::empty()) as Inner;
+                            return Some((
+                                Err(LlmError::Api { status, message: text }),
+                                Phase::Streaming(empty),
+                            ));
+                        }
+
+                        info!("anthropic stream connected");
+                        let sse = response.bytes_stream().eventsource().filter_map(
+                            |result| async move {
+                                match result {
+                                    Ok(event) => parse_sse_event(&event.data),
+                                    Err(e) => {
+                                        warn!("SSE stream error: {e}");
+                                        Some(Err(LlmError::Stream(e.to_string())))
+                                    }
+                                }
+                            },
+                        );
+
+                        Some((Ok(StreamEvent::Connected), Phase::Streaming(Box::pin(sse))))
+                    }
+                    Phase::Streaming(mut inner) => {
+                        inner.next().await.map(|event| (event, Phase::Streaming(inner)))
+                    }
+                }
+            },
+        );
+
+        Ok(Box::pin(lazy))
     }
 }
 
@@ -322,4 +420,15 @@ struct WireResponse {
 struct WireUsage {
     input_tokens: u32,
     output_tokens: u32,
+}
+
+#[derive(Deserialize)]
+struct WireModelsResponse {
+    data: Vec<WireModel>,
+}
+
+#[derive(Deserialize)]
+struct WireModel {
+    id: String,
+    display_name: Option<String>,
 }

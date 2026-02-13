@@ -25,7 +25,11 @@ use tauri::{Emitter, Manager};
 use tracing_subscriber::{fmt, EnvFilter};
 
 const EVENT_AGENT_STATUS: &str = "agent-status";
-const EVENT_CHAT_DELTA: &str = "chat-delta";
+
+#[tauri::command]
+fn log_frontend(tag: String, msg: String) {
+    tracing::info!(tag, msg, "frontend");
+}
 
 // --- Desktop hints ---
 
@@ -49,6 +53,19 @@ fn save_provider(provider: ModelProvider, store: tauri::State<'_, Store>) -> Res
 #[tauri::command]
 fn delete_provider(provider_id: String, store: tauri::State<'_, Store>) -> Result<(), String> {
     store.delete_provider(&provider_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn list_models(
+    provider_id: String,
+    store: tauri::State<'_, Store>,
+) -> Result<Vec<llm::types::ModelInfo>, String> {
+    let provider_config = store
+        .find_provider(&provider_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("provider {provider_id} not found"))?;
+    let provider = llm::AnyProvider::from_config(&provider_config);
+    provider.list_models().await.map_err(|e| e.to_string())
 }
 
 // --- Project commands ---
@@ -183,11 +200,13 @@ fn list_messages(
 
 #[tauri::command]
 async fn send_chat_message(
-    app: tauri::AppHandle,
     conversation_id: String,
     content: String,
+    on_delta: tauri::ipc::Channel<serde_json::Value>,
     store: tauri::State<'_, Store>,
 ) -> Result<String, String> {
+    tracing::info!(conversation_id, content_len = content.len(), "chat message received");
+
     // Insert user message
     let user_msg_id = uuid::Uuid::new_v4().to_string();
     store
@@ -243,48 +262,47 @@ async fn send_chat_message(
         stream: true,
     };
 
-    // Stream response
+    // Stream returns immediately — HTTP request happens lazily on first poll
     let mut event_stream = provider
         .stream(request)
         .await
         .map_err(|e| e.to_string())?;
 
+    // Request is built, stream is ready — transition to waiting before polling
+    // (first poll sends the HTTP request and blocks until response)
+    let _ = on_delta.send(serde_json::json!({
+        "conversation_id": conversation_id,
+        "status": "waiting",
+    }));
+
     let mut full_text = String::new();
 
     while let Some(event) = event_stream.next().await {
         match event {
+            Ok(llm::types::StreamEvent::Connected) => {}
             Ok(llm::types::StreamEvent::TextDelta { text }) => {
                 full_text.push_str(&text);
-                let _ = app.emit(
-                    EVENT_CHAT_DELTA,
-                    serde_json::json!({
-                        "conversation_id": conversation_id,
-                        "text": text,
-                    }),
-                );
+                let _ = on_delta.send(serde_json::json!({
+                    "conversation_id": conversation_id,
+                    "text": text,
+                }));
             }
             Ok(llm::types::StreamEvent::MessageEnd { usage, .. }) => {
-                let _ = app.emit(
-                    EVENT_CHAT_DELTA,
-                    serde_json::json!({
-                        "conversation_id": conversation_id,
-                        "done": true,
-                        "usage": {
-                            "input_tokens": usage.input_tokens,
-                            "output_tokens": usage.output_tokens,
-                        },
-                    }),
-                );
+                let _ = on_delta.send(serde_json::json!({
+                    "conversation_id": conversation_id,
+                    "done": true,
+                    "usage": {
+                        "input_tokens": usage.input_tokens,
+                        "output_tokens": usage.output_tokens,
+                    },
+                }));
             }
             Err(e) => {
                 tracing::warn!(error = %e, "chat stream error");
-                let _ = app.emit(
-                    EVENT_CHAT_DELTA,
-                    serde_json::json!({
-                        "conversation_id": conversation_id,
-                        "error": e.to_string(),
-                    }),
-                );
+                let _ = on_delta.send(serde_json::json!({
+                    "conversation_id": conversation_id,
+                    "error": e.to_string(),
+                }));
                 break;
             }
             _ => {}
@@ -294,6 +312,11 @@ async fn send_chat_message(
     // Store assistant response (even partial on error)
     let assistant_msg_id = uuid::Uuid::new_v4().to_string();
     if !full_text.is_empty() {
+        tracing::info!(
+            conversation_id,
+            response_len = full_text.len(),
+            "chat response stored"
+        );
         store
             .insert_message(&assistant_msg_id, &conversation_id, "assistant", &full_text)
             .map_err(|e| e.to_string())?;
@@ -359,6 +382,7 @@ pub fn run() {
             list_providers,
             save_provider,
             delete_provider,
+            list_models,
             list_projects,
             add_project,
             untrack_project,
@@ -373,6 +397,7 @@ pub fn run() {
             delete_conversation,
             list_messages,
             send_chat_message,
+            log_frontend,
         ])
         .run(tauri::generate_context!())
         .expect("failed to run Ronna Lightspeed");

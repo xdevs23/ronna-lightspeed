@@ -5,12 +5,17 @@ const router = createRouter({
   routes: [
     {
       path: '/',
-      redirect: '/session',
+      redirect: '/chat',
     },
     {
       path: '/session',
       name: 'session',
       component: () => import('@/components/session/SessionView.vue'),
+    },
+    {
+      path: '/chat',
+      name: 'chat',
+      component: () => import('@/components/chat/ChatView.vue'),
     },
     {
       path: '/settings',

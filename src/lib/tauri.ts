@@ -1,4 +1,4 @@
-import { invoke } from '@tauri-apps/api/core'
+import { invoke, Channel } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import type {
   SessionInfo,
@@ -16,6 +16,7 @@ import type {
   Conversation,
   ChatMessage,
   ChatDelta,
+  ModelInfo,
 } from './types'
 
 // --- Session commands ---
@@ -73,6 +74,9 @@ export const listProviders = () =>
 export const saveProvider = (provider: ModelProvider) =>
   invoke<void>('save_provider', { provider })
 
+export const listModels = (providerId: string) =>
+  invoke<ModelInfo[]>('list_models', { providerId })
+
 export const deleteProvider = (providerId: string) =>
   invoke<void>('delete_provider', { providerId })
 
@@ -90,8 +94,15 @@ export const deleteConversation = (conversationId: string) =>
 export const listMessages = (conversationId: string) =>
   invoke<ChatMessage[]>('list_messages', { conversationId })
 
-export const sendChatMessage = (conversationId: string, content: string) =>
-  invoke<string>('send_chat_message', { conversationId, content })
+export function sendChatMessage(
+  conversationId: string,
+  content: string,
+  onDelta: (delta: ChatDelta) => void,
+): Promise<string> {
+  const channel = new Channel<ChatDelta>()
+  channel.onmessage = onDelta
+  return invoke<string>('send_chat_message', { conversationId, content, onDelta: channel })
+}
 
 // --- Escalation commands ---
 
@@ -131,5 +142,5 @@ export const onSessionState = (cb: (data: SessionStateEvent) => void): Promise<U
 export const onAgentStatus = (cb: (data: AgentStatusEvent) => void): Promise<UnlistenFn> =>
   listen<AgentStatusEvent>('agent-status', (e) => cb(e.payload))
 
-export const onChatDelta = (cb: (data: ChatDelta) => void): Promise<UnlistenFn> =>
-  listen<ChatDelta>('chat-delta', (e) => cb(e.payload))
+export const logFrontend = (tag: string, msg: string) =>
+  invoke<void>('log_frontend', { tag, msg })

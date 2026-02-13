@@ -1,39 +1,62 @@
 <script setup lang="ts">
-import { ref, onMounted } from 'vue'
+import { ref, onMounted, computed } from 'vue'
 import { open } from '@tauri-apps/plugin-dialog'
 import { useProjectsStore } from '@/stores/projects'
 import { useSessionsStore } from '@/stores/sessions'
 import { useSettingsStore } from '@/stores/settings'
+import { useChatStore } from '@/stores/chat'
 import { useRouter, useRoute } from 'vue-router'
 import {
   Settings, Plus, PanelLeftClose, PanelLeftOpen,
   FolderOpen, ChevronRight, X, GitBranch, Circle, Trash2,
+  MessageSquare, Code2,
 } from 'lucide-vue-next'
 import ActionButton from '@/components/shared/ActionButton.vue'
 import ConfirmDialog from '@/components/shared/ConfirmDialog.vue'
-import type { TrackedProject, SessionInfo } from '@/lib/types'
+import type { TrackedProject, SessionInfo, Conversation } from '@/lib/types'
 
 const projects = useProjectsStore()
 const sessions = useSessionsStore()
 const settings = useSettingsStore()
+const chat = useChatStore()
 const router = useRouter()
 const route = useRoute()
 
 const pendingUntrack = ref<TrackedProject | null>(null)
 const pendingDelete = ref<SessionInfo | null>(null)
+const pendingDeleteConv = ref<Conversation | null>(null)
+
+const isChat = computed(() => settings.mode === 'chat')
 
 onMounted(() => {
   projects.ensureLoaded()
   sessions.ensureLoaded()
+  chat.ensureLoaded()
 })
+
+function switchMode(mode: 'chat' | 'code') {
+  settings.setMode(mode)
+  router.push(mode === 'chat' ? '/chat' : '/session')
+}
 
 function selectSession(id: string) {
   sessions.setActive(id)
   router.push('/session')
 }
 
+function selectConversation(id: string) {
+  chat.selectConversation(id)
+  router.push('/chat')
+}
+
+function newConversation() {
+  chat.activeConversationId = null
+  router.push('/chat')
+}
+
 function toggleSettings() {
-  router.push(route.path === '/settings' ? '/session' : '/settings')
+  const back = isChat.value ? '/chat' : '/session'
+  router.push(route.path === '/settings' ? back : '/settings')
 }
 
 async function addProject() {
@@ -59,6 +82,16 @@ async function executeDelete() {
   await sessions.destroy(pendingDelete.value.id)
   pendingDelete.value = null
 }
+
+async function executeDeleteConv() {
+  if (!pendingDeleteConv.value) return
+  await chat.remove(pendingDeleteConv.value.id)
+  pendingDeleteConv.value = null
+}
+
+function convTitle(conv: Conversation) {
+  return conv.title ?? 'New conversation'
+}
 </script>
 
 <template>
@@ -76,8 +109,137 @@ async function executeDelete() {
       <span v-if="!settings.sidebarCollapsed" class="text-sm font-semibold tracking-wide text-text-muted pointer-events-none">ronna</span>
     </div>
 
-    <!-- Project tree -->
-    <nav class="flex-1 overflow-y-auto pt-4" :class="settings.sidebarCollapsed ? 'px-2' : 'px-3'">
+    <!-- Mode switcher -->
+    <div v-if="!settings.sidebarCollapsed" class="px-3 mb-3">
+      <div class="flex p-0.5 rounded-xl bg-bg">
+        <ActionButton
+          @click="switchMode('chat')"
+          class="flex-1 flex items-center justify-center gap-1.5 py-1.5 rounded-[10px] text-[12px] font-medium transition-all duration-150"
+          :class="[
+            isChat
+              ? 'bg-surface text-text-primary shadow-sm'
+              : 'text-text-muted hover:text-text-secondary'
+          ]"
+        >
+          <MessageSquare class="w-3.5 h-3.5" />
+          Chat
+        </ActionButton>
+        <ActionButton
+          @click="switchMode('code')"
+          class="flex-1 flex items-center justify-center gap-1.5 py-1.5 rounded-[10px] text-[12px] font-medium transition-all duration-150"
+          :class="[
+            !isChat
+              ? 'bg-surface text-text-primary shadow-sm'
+              : 'text-text-muted hover:text-text-secondary'
+          ]"
+        >
+          <Code2 class="w-3.5 h-3.5" />
+          Code
+        </ActionButton>
+      </div>
+    </div>
+
+    <!-- Collapsed mode icons -->
+    <div v-if="settings.sidebarCollapsed" class="flex flex-col items-center gap-1 px-2 mb-3">
+      <ActionButton
+        @click="switchMode('chat')"
+        class="w-9 h-9 flex items-center justify-center rounded-xl transition-colors duration-150"
+        :class="isChat ? 'bg-surface-hover text-text-primary' : 'text-text-muted hover:bg-surface-hover hover:text-text-secondary'"
+        title="Chat"
+      >
+        <MessageSquare class="w-4 h-4" />
+      </ActionButton>
+      <ActionButton
+        @click="switchMode('code')"
+        class="w-9 h-9 flex items-center justify-center rounded-xl transition-colors duration-150"
+        :class="!isChat ? 'bg-surface-hover text-text-primary' : 'text-text-muted hover:bg-surface-hover hover:text-text-secondary'"
+        title="Code"
+      >
+        <Code2 class="w-4 h-4" />
+      </ActionButton>
+    </div>
+
+    <!-- ====== CHAT MODE NAV ====== -->
+    <nav v-if="isChat" class="flex-1 overflow-y-auto" :class="settings.sidebarCollapsed ? 'px-2' : 'px-3'">
+      <!-- Header: expanded -->
+      <div v-if="!settings.sidebarCollapsed" class="flex items-center justify-between px-2 mb-2">
+        <p class="text-[11px] font-medium text-text-muted uppercase tracking-wider">Conversations</p>
+        <ActionButton
+          @click="newConversation"
+          class="flex items-center justify-center w-5 h-5 rounded-md text-text-muted hover:text-text-secondary hover:bg-surface-hover transition-all duration-150"
+          title="New conversation"
+        >
+          <Plus class="w-3.5 h-3.5" />
+        </ActionButton>
+      </div>
+
+      <!-- Header: collapsed -->
+      <ActionButton
+        v-if="settings.sidebarCollapsed"
+        @click="newConversation"
+        class="w-full flex items-center justify-center py-2 mb-2 rounded-xl text-text-muted hover:text-text-secondary hover:bg-surface-hover transition-all duration-150"
+        title="New conversation"
+      >
+        <Plus class="w-4 h-4" />
+      </ActionButton>
+
+      <!-- Empty state -->
+      <div v-if="chat.conversations.length === 0 && !settings.sidebarCollapsed" class="px-2 py-8 text-center">
+        <p class="text-[13px] text-text-muted">No conversations yet</p>
+      </div>
+
+      <!-- Conversation list: expanded -->
+      <template v-if="!settings.sidebarCollapsed">
+        <div
+          v-for="conv in chat.conversations"
+          :key="conv.id"
+          class="group/conv flex items-center"
+        >
+          <ActionButton
+            @click="selectConversation(conv.id)"
+            class="flex-1 flex items-center gap-2 px-2 py-2 rounded-xl text-left transition-colors duration-150 min-w-0"
+            :class="[
+              conv.id === chat.activeConversationId
+                ? 'bg-surface-hover text-text-primary'
+                : 'text-text-secondary hover:bg-surface-hover'
+            ]"
+          >
+            <MessageSquare class="w-3.5 h-3.5 shrink-0 text-text-muted" />
+            <span class="text-[13px] truncate" :class="!conv.title && 'italic text-text-muted'">
+              {{ convTitle(conv) }}
+            </span>
+          </ActionButton>
+          <ActionButton
+            @click.stop="pendingDeleteConv = conv"
+            class="shrink-0 flex items-center justify-center w-5 h-5 rounded-md opacity-0 group-hover/conv:opacity-100 text-text-muted hover:text-red-500 transition-all duration-150 mr-1"
+            title="Delete conversation"
+          >
+            <Trash2 class="w-2.5 h-2.5" />
+          </ActionButton>
+        </div>
+      </template>
+
+      <!-- Conversation list: collapsed (letter avatars) -->
+      <template v-if="settings.sidebarCollapsed">
+        <ActionButton
+          v-for="conv in chat.conversations"
+          :key="conv.id"
+          @click="selectConversation(conv.id)"
+          class="w-full flex items-center justify-center py-1"
+          :title="convTitle(conv)"
+        >
+          <div
+            class="w-9 h-9 rounded-xl flex items-center justify-center text-xs font-mono font-medium transition-colors duration-150"
+            :class="conv.id === chat.activeConversationId ? 'bg-surface-hover text-text-primary' : 'text-text-muted hover:bg-surface-hover hover:text-text-secondary'"
+          >
+            {{ (conv.title ?? 'N').charAt(0).toUpperCase() }}
+          </div>
+        </ActionButton>
+      </template>
+    </nav>
+
+    <!-- ====== CODE MODE NAV ====== -->
+    <nav v-else class="flex-1 overflow-y-auto" :class="settings.sidebarCollapsed ? 'px-2' : 'px-3'">
       <!-- Header: expanded -->
       <div v-if="!settings.sidebarCollapsed" class="flex items-center justify-between px-2 mb-2">
         <p class="text-[11px] font-medium text-text-muted uppercase tracking-wider">Projects</p>
@@ -242,5 +404,15 @@ async function executeDelete() {
     variant="danger"
     @confirm="executeDelete"
     @cancel="pendingDelete = null"
+  />
+
+  <ConfirmDialog
+    :open="!!pendingDeleteConv"
+    title="Delete conversation"
+    :message="`Delete &quot;${pendingDeleteConv?.title ?? 'this conversation'}&quot;? This cannot be undone.`"
+    confirm-label="Delete"
+    variant="danger"
+    @confirm="executeDeleteConv"
+    @cancel="pendingDeleteConv = null"
   />
 </template>
