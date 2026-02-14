@@ -7,7 +7,7 @@ use rusqlite::{Connection, OptionalExtension};
 use serde::Deserialize;
 use tracing::{info, warn};
 
-use crate::chat::{BranchPoint, ChatMessage, Conversation};
+use crate::chat::{BranchPoint, ChatMessage, Conversation, ConversationModel, ModelEntry};
 use crate::llm::providers::{ModelProvider, ProviderType};
 use crate::project::tracked::TrackedProject;
 use crate::session::types::{SessionConfig, SessionId, SessionRow};
@@ -333,17 +333,121 @@ impl Store {
         Ok(result)
     }
 
+    // --- Models ---
+
+    pub fn resolve_model(
+        &self,
+        provider_id: &str,
+        external_id: &str,
+        display_name: &str,
+        vendor: &str,
+    ) -> Result<i64, StoreError> {
+        let conn = self.conn()?;
+        conn.execute(
+            "INSERT OR IGNORE INTO models (external_id, display_name, vendor, provider_id)
+             VALUES (?1, ?2, ?3, ?4)",
+            (external_id, display_name, vendor, provider_id),
+        )?;
+        let id: i64 = conn.query_row(
+            "SELECT id FROM models WHERE external_id = ?1 AND provider_id = ?2",
+            (external_id, provider_id),
+            |row| row.get(0),
+        )?;
+        Ok(id)
+    }
+
+    pub fn recent_models(&self, limit: usize) -> Result<Vec<ModelEntry>, StoreError> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT m.id, m.external_id, m.display_name, m.vendor, m.provider_id,
+                    COALESCE(p.name, m.provider_id) as provider_name
+             FROM models m
+             JOIN conversations c ON c.model_id = m.id
+             LEFT JOIN providers p ON p.id = m.provider_id
+             GROUP BY m.id
+             ORDER BY MAX(c.created_at) DESC
+             LIMIT ?1",
+        )?;
+
+        let rows = stmt
+            .query_map([limit as i64], |row| {
+                Ok(ModelEntry {
+                    id: Some(row.get(0)?),
+                    external_id: row.get(1)?,
+                    display_name: row.get(2)?,
+                    vendor: row.get(3)?,
+                    provider_id: row.get(4)?,
+                    provider_name: row.get(5)?,
+                })
+            })?
+            .filter_map(|r| r.ok())
+            .collect();
+
+        Ok(rows)
+    }
+
+    pub fn frequent_models(
+        &self,
+        limit: usize,
+        exclude_ids: &[i64],
+    ) -> Result<Vec<ModelEntry>, StoreError> {
+        let conn = self.conn()?;
+
+        let placeholders = if exclude_ids.is_empty() {
+            "SELECT NULL WHERE 0".to_string()
+        } else {
+            exclude_ids
+                .iter()
+                .map(|id| id.to_string())
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+
+        let sql = format!(
+            "SELECT m.id, m.external_id, m.display_name, m.vendor, m.provider_id,
+                    COALESCE(p.name, m.provider_id) as provider_name
+             FROM models m
+             JOIN conversations c ON c.model_id = m.id
+             JOIN chat_messages cm ON cm.chat_id = c.id
+             LEFT JOIN providers p ON p.id = m.provider_id
+             WHERE m.id NOT IN ({placeholders})
+             GROUP BY m.id
+             ORDER BY COUNT(cm.id) DESC
+             LIMIT ?1"
+        );
+
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map([limit as i64], |row| {
+                Ok(ModelEntry {
+                    id: Some(row.get(0)?),
+                    external_id: row.get(1)?,
+                    display_name: row.get(2)?,
+                    vendor: row.get(3)?,
+                    provider_id: row.get(4)?,
+                    provider_name: row.get(5)?,
+                })
+            })?
+            .filter_map(|r| r.ok())
+            .collect();
+
+        Ok(rows)
+    }
+
     // --- Conversations ---
 
     pub fn create_conversation(
         &self,
         provider_id: &str,
-        model: &str,
+        external_id: &str,
+        display_name: &str,
+        vendor: &str,
     ) -> Result<i64, StoreError> {
+        let model_id = self.resolve_model(provider_id, external_id, display_name, vendor)?;
         let conn = self.conn()?;
         conn.execute(
-            "INSERT INTO conversations (provider_id, model) VALUES (?1, ?2)",
-            (provider_id, model),
+            "INSERT INTO conversations (model_id) VALUES (?1)",
+            [model_id],
         )?;
         Ok(conn.last_insert_rowid())
     }
@@ -352,17 +456,28 @@ impl Store {
         let conn = self.conn()?;
         let result = conn
             .prepare(
-                "SELECT id, parent_id, title, provider_id, model, created_at
-                 FROM conversations WHERE id = ?1",
+                "SELECT c.id, c.parent_id, c.title, c.created_at,
+                        m.id, m.external_id, m.display_name, m.vendor, m.provider_id,
+                        COALESCE(p.name, m.provider_id)
+                 FROM conversations c
+                 JOIN models m ON m.id = c.model_id
+                 LEFT JOIN providers p ON p.id = m.provider_id
+                 WHERE c.id = ?1",
             )?
             .query_row([id], |row| {
                 Ok(Conversation {
                     id: row.get(0)?,
                     parent_id: row.get(1)?,
                     title: row.get(2)?,
-                    provider_id: row.get(3)?,
-                    model: row.get(4)?,
-                    created_at: row.get(5)?,
+                    created_at: row.get(3)?,
+                    model: ConversationModel {
+                        id: row.get(4)?,
+                        external_id: row.get(5)?,
+                        display_name: row.get(6)?,
+                        vendor: row.get(7)?,
+                        provider_id: row.get(8)?,
+                        provider_name: row.get(9)?,
+                    },
                 })
             })
             .optional()?;
@@ -373,21 +488,17 @@ impl Store {
     pub fn list_conversations(&self) -> Result<Vec<Conversation>, StoreError> {
         let conn = self.conn()?;
         let mut stmt = conn.prepare(
-            "SELECT id, parent_id, title, provider_id, model, created_at
-             FROM conversations ORDER BY created_at DESC",
+            "SELECT c.id, c.parent_id, c.title, c.created_at,
+                    m.id, m.external_id, m.display_name, m.vendor, m.provider_id,
+                    COALESCE(p.name, m.provider_id)
+             FROM conversations c
+             JOIN models m ON m.id = c.model_id
+             LEFT JOIN providers p ON p.id = m.provider_id
+             ORDER BY c.created_at DESC",
         )?;
 
         let rows = stmt
-            .query_map([], |row| {
-                Ok(Conversation {
-                    id: row.get(0)?,
-                    parent_id: row.get(1)?,
-                    title: row.get(2)?,
-                    provider_id: row.get(3)?,
-                    model: row.get(4)?,
-                    created_at: row.get(5)?,
-                })
-            })?
+            .query_map([], row_to_conversation)?
             .filter_map(|r| {
                 r.map_err(|e| warn!(error = %e, "skipping corrupted conversation row"))
                     .ok()
@@ -400,21 +511,18 @@ impl Store {
     pub fn list_branches(&self, parent_id: i64) -> Result<Vec<Conversation>, StoreError> {
         let conn = self.conn()?;
         let mut stmt = conn.prepare(
-            "SELECT id, parent_id, title, provider_id, model, created_at
-             FROM conversations WHERE parent_id = ?1 ORDER BY created_at",
+            "SELECT c.id, c.parent_id, c.title, c.created_at,
+                    m.id, m.external_id, m.display_name, m.vendor, m.provider_id,
+                    COALESCE(p.name, m.provider_id)
+             FROM conversations c
+             JOIN models m ON m.id = c.model_id
+             LEFT JOIN providers p ON p.id = m.provider_id
+             WHERE c.parent_id = ?1
+             ORDER BY c.created_at",
         )?;
 
         let rows = stmt
-            .query_map([parent_id], |row| {
-                Ok(Conversation {
-                    id: row.get(0)?,
-                    parent_id: row.get(1)?,
-                    title: row.get(2)?,
-                    provider_id: row.get(3)?,
-                    model: row.get(4)?,
-                    created_at: row.get(5)?,
-                })
-            })?
+            .query_map([parent_id], row_to_conversation)?
             .filter_map(|r| {
                 r.map_err(|e| warn!(error = %e, "skipping corrupted conversation row"))
                     .ok()
@@ -504,36 +612,42 @@ impl Store {
         &self,
         source_id: i64,
         up_to_message_id: i64,
-        provider_id: Option<&str>,
-        model: Option<&str>,
+        override_provider_id: Option<&str>,
+        override_external_id: Option<&str>,
+        override_display_name: Option<&str>,
+        override_vendor: Option<&str>,
     ) -> Result<i64, StoreError> {
+        let fork_model_id = match (override_provider_id, override_external_id) {
+            (Some(pid), Some(eid)) => {
+                let name = override_display_name.unwrap_or(eid);
+                let vendor = override_vendor.unwrap_or("");
+                self.resolve_model(pid, eid, name, vendor)?
+            }
+            _ => {
+                let conn = self.conn()?;
+                conn.query_row(
+                    "SELECT model_id FROM conversations WHERE id = ?1",
+                    [source_id],
+                    |row| row.get(0),
+                )?
+            }
+        };
+
         let mut conn = self.conn()?;
         let tx = conn.transaction()?;
 
-        // Copy provider/model from source, apply overrides
-        let (src_provider, src_model): (String, String) = tx.query_row(
-            "SELECT provider_id, model FROM conversations WHERE id = ?1",
-            [source_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
-        let fork_provider = provider_id.unwrap_or(&src_provider);
-        let fork_model = model.unwrap_or(&src_model);
-
-        // Create the fork
         tx.execute(
-            "INSERT INTO conversations (parent_id, provider_id, model) VALUES (?1, ?2, ?3)",
-            (source_id, fork_provider, fork_model),
+            "INSERT INTO conversations (parent_id, model_id) VALUES (?1, ?2)",
+            (source_id, fork_model_id),
         )?;
         let fork_id = tx.last_insert_rowid();
 
-        // Find the junction row cutoff: the chat_messages.id for the target message in source
         let cutoff: i64 = tx.query_row(
             "SELECT id FROM chat_messages WHERE chat_id = ?1 AND message_id = ?2",
             (source_id, up_to_message_id),
             |row| row.get(0),
         )?;
 
-        // Copy junction rows up to (and including) the cutoff
         tx.execute(
             "INSERT INTO chat_messages (chat_id, message_id)
              SELECT ?1, message_id FROM chat_messages
@@ -611,6 +725,23 @@ fn provider_type_str(t: ProviderType) -> &'static str {
         ProviderType::Anthropic => "anthropic",
         ProviderType::Openrouter => "openrouter",
     }
+}
+
+fn row_to_conversation(row: &rusqlite::Row<'_>) -> rusqlite::Result<Conversation> {
+    Ok(Conversation {
+        id: row.get(0)?,
+        parent_id: row.get(1)?,
+        title: row.get(2)?,
+        created_at: row.get(3)?,
+        model: ConversationModel {
+            id: row.get(4)?,
+            external_id: row.get(5)?,
+            display_name: row.get(6)?,
+            vendor: row.get(7)?,
+            provider_id: row.get(8)?,
+            provider_name: row.get(9)?,
+        },
+    })
 }
 
 fn parse_provider_type(s: &str) -> ProviderType {
@@ -846,12 +977,16 @@ mod tests {
         assert_eq!(s.list_projects().unwrap().len(), 8);
     }
 
+    fn make_conv(s: &Store, provider_id: &str, model: &str) -> i64 {
+        s.create_conversation(provider_id, model, model, "").unwrap()
+    }
+
     #[test]
     fn conversations_crud() {
         let s = store();
 
-        let c1 = s.create_conversation("provider-1", "gpt-4").unwrap();
-        let c2 = s.create_conversation("provider-1", "claude-sonnet-4-5-20250929").unwrap();
+        let c1 = make_conv(&s, "provider-1", "gpt-4");
+        let c2 = make_conv(&s, "provider-1", "claude-sonnet-4-5-20250929");
         assert_ne!(c1, c2);
 
         let convs = s.list_conversations().unwrap();
@@ -862,7 +997,8 @@ mod tests {
         s.update_conversation_title(c1, "Test chat").unwrap();
         let conv = s.find_conversation(c1).unwrap().unwrap();
         assert_eq!(conv.title.as_deref(), Some("Test chat"));
-        assert_eq!(conv.model, "gpt-4");
+        assert_eq!(conv.model.external_id, "gpt-4");
+        assert_eq!(conv.model.provider_id, "provider-1");
 
         assert!(s.find_conversation(999999).unwrap().is_none());
 
@@ -873,8 +1009,8 @@ mod tests {
     #[test]
     fn messages_crud() {
         let s = store();
-        let c1 = s.create_conversation("p1", "model").unwrap();
-        let c2 = s.create_conversation("p1", "model").unwrap();
+        let c1 = make_conv(&s, "p1", "model");
+        let c2 = make_conv(&s, "p1", "model");
 
         s.insert_message(c1, "user", "hello").unwrap();
         s.insert_message(c1, "assistant", "hi there").unwrap();
@@ -887,51 +1023,45 @@ mod tests {
         assert_eq!(msgs[1].role, "assistant");
         assert_eq!(msgs[2].content, "how are you");
 
-        // messages from another conversation don't leak
         assert!(s.list_messages(c2).unwrap().is_empty());
     }
 
     #[test]
     fn delete_conversation_cascades_junction() {
         let s = store();
-        let c1 = s.create_conversation("p1", "model").unwrap();
+        let c1 = make_conv(&s, "p1", "model");
         s.insert_message(c1, "user", "hello").unwrap();
         s.insert_message(c1, "assistant", "hi").unwrap();
 
         s.delete_conversation(c1).unwrap();
-        // Junction rows removed by CASCADE, messages are orphans now
         assert!(s.list_messages(c1).unwrap().is_empty());
     }
 
     #[test]
     fn fork_conversation_shares_messages() {
         let s = store();
-        let c1 = s.create_conversation("p1", "gpt-4").unwrap();
+        let c1 = make_conv(&s, "p1", "gpt-4");
 
         let m1 = s.insert_message(c1, "user", "hello").unwrap();
         let m2 = s.insert_message(c1, "assistant", "hi").unwrap();
         let _m3 = s.insert_message(c1, "user", "how are you").unwrap();
 
-        // Fork after the assistant message (m2) — new branch gets m1 + m2
-        let c2 = s.fork_conversation(c1, m2, None, None).unwrap();
+        let c2 = s.fork_conversation(c1, m2, None, None, None, None).unwrap();
 
         let fork = s.find_conversation(c2).unwrap().unwrap();
         assert_eq!(fork.parent_id, Some(c1));
-        assert_eq!(fork.model, "gpt-4");
+        assert_eq!(fork.model.external_id, "gpt-4");
 
         let fork_msgs = s.list_messages(c2).unwrap();
         assert_eq!(fork_msgs.len(), 2);
         assert_eq!(fork_msgs[0].content, "hello");
         assert_eq!(fork_msgs[1].content, "hi");
 
-        // Original still has all 3
         assert_eq!(s.list_messages(c1).unwrap().len(), 3);
 
-        // Messages are shared (same IDs)
         assert_eq!(fork_msgs[0].id, m1);
         assert_eq!(fork_msgs[1].id, m2);
 
-        // list_branches finds the fork
         let branches = s.list_branches(c1).unwrap();
         assert_eq!(branches.len(), 1);
         assert_eq!(branches[0].id, c2);
@@ -940,13 +1070,12 @@ mod tests {
     #[test]
     fn gc_orphan_messages() {
         let s = store();
-        let c1 = s.create_conversation("p1", "model").unwrap();
+        let c1 = make_conv(&s, "p1", "model");
         s.insert_message(c1, "user", "hello").unwrap();
         s.insert_message(c1, "assistant", "hi").unwrap();
 
         s.delete_conversation(c1).unwrap();
 
-        // Messages are now orphans
         let cleaned = s.gc_orphan_messages().unwrap();
         assert_eq!(cleaned, 2);
     }
@@ -954,17 +1083,15 @@ mod tests {
     #[test]
     fn fork_parent_deletion_preserves_children() {
         let s = store();
-        let c1 = s.create_conversation("p1", "model").unwrap();
+        let c1 = make_conv(&s, "p1", "model");
         let m1 = s.insert_message(c1, "user", "hello").unwrap();
 
-        let c2 = s.fork_conversation(c1, m1, None, None).unwrap();
+        let c2 = s.fork_conversation(c1, m1, None, None, None, None).unwrap();
         s.delete_conversation(c1).unwrap();
 
-        // Fork survives, parent_id set to NULL
         let fork = s.find_conversation(c2).unwrap().unwrap();
         assert!(fork.parent_id.is_none());
 
-        // Fork still has the shared message
         let msgs = s.list_messages(c2).unwrap();
         assert_eq!(msgs.len(), 1);
         assert_eq!(msgs[0].content, "hello");
@@ -976,7 +1103,6 @@ mod tests {
         let db_path = dir.path().join("persist.db");
         let session_id;
 
-        // first "app launch": create a session
         {
             let s = Store::open(&db_path, dir.path()).unwrap();
             session_id = SessionId::new();
@@ -992,9 +1118,7 @@ mod tests {
 
             assert_eq!(s.list_sessions().unwrap().len(), 1);
         }
-        // Store dropped — connection closed
 
-        // second "app launch": open same DB, verify data survived
         {
             let s = Store::open(&db_path, dir.path()).unwrap();
             let sessions = s.list_sessions().unwrap();
@@ -1008,27 +1132,30 @@ mod tests {
     #[test]
     fn fork_conversation_with_model_override() {
         let s = store();
-        let c1 = s.create_conversation("provider-1", "gpt-4").unwrap();
+        let c1 = make_conv(&s, "provider-1", "gpt-4");
 
         let m1 = s.insert_message(c1, "user", "hello").unwrap();
         let _m2 = s.insert_message(c1, "assistant", "hi").unwrap();
 
-        // Fork with overridden provider and model
         let c2 = s
-            .fork_conversation(c1, m1, Some("provider-2"), Some("claude-sonnet-4-5-20250929"))
+            .fork_conversation(
+                c1, m1,
+                Some("provider-2"), Some("claude-sonnet-4-5-20250929"),
+                Some("Claude Sonnet"), Some("Anthropic"),
+            )
             .unwrap();
 
         let fork = s.find_conversation(c2).unwrap().unwrap();
         assert_eq!(fork.parent_id, Some(c1));
-        assert_eq!(fork.provider_id, "provider-2");
-        assert_eq!(fork.model, "claude-sonnet-4-5-20250929");
+        assert_eq!(fork.model.provider_id, "provider-2");
+        assert_eq!(fork.model.external_id, "claude-sonnet-4-5-20250929");
+        assert_eq!(fork.model.display_name, "Claude Sonnet");
+        assert_eq!(fork.model.vendor, "Anthropic");
 
-        // Original unchanged
         let original = s.find_conversation(c1).unwrap().unwrap();
-        assert_eq!(original.provider_id, "provider-1");
-        assert_eq!(original.model, "gpt-4");
+        assert_eq!(original.model.provider_id, "provider-1");
+        assert_eq!(original.model.external_id, "gpt-4");
 
-        // Fork only has the one message (forked at m1)
         let fork_msgs = s.list_messages(c2).unwrap();
         assert_eq!(fork_msgs.len(), 1);
         assert_eq!(fork_msgs[0].id, m1);
@@ -1037,10 +1164,10 @@ mod tests {
     #[test]
     fn unlink_conversation() {
         let s = store();
-        let c1 = s.create_conversation("p1", "model").unwrap();
+        let c1 = make_conv(&s, "p1", "model");
         let msg = s.insert_message(c1, "user", "hello").unwrap();
 
-        let c2 = s.fork_conversation(c1, msg, None, None).unwrap();
+        let c2 = s.fork_conversation(c1, msg, None, None, None, None).unwrap();
         assert_eq!(
             s.find_conversation(c2).unwrap().unwrap().parent_id,
             Some(c1)
@@ -1049,30 +1176,25 @@ mod tests {
         s.unlink_conversation(c2).unwrap();
         assert!(s.find_conversation(c2).unwrap().unwrap().parent_id.is_none());
 
-        // Messages still intact
         assert_eq!(s.list_messages(c2).unwrap().len(), 1);
     }
 
     #[test]
     fn branch_points() {
         let s = store();
-        let c1 = s.create_conversation("p1", "model").unwrap();
+        let c1 = make_conv(&s, "p1", "model");
 
-        let m1 = s.insert_message(c1, "user", "hello").unwrap();
+        let _m1 = s.insert_message(c1, "user", "hello").unwrap();
         let m2 = s.insert_message(c1, "assistant", "hi").unwrap();
         let m3 = s.insert_message(c1, "user", "how are you").unwrap();
 
-        // Fork A at m2 (shares m1, m2)
-        let _fork_a = s.fork_conversation(c1, m2, None, None).unwrap();
-        // Fork B also at m2 (shares m1, m2)
-        let _fork_b = s.fork_conversation(c1, m2, None, None).unwrap();
-        // Fork C at m3 (shares m1, m2, m3)
-        let _fork_c = s.fork_conversation(c1, m3, None, None).unwrap();
+        let _fork_a = s.fork_conversation(c1, m2, None, None, None, None).unwrap();
+        let _fork_b = s.fork_conversation(c1, m2, None, None, None, None).unwrap();
+        let _fork_c = s.fork_conversation(c1, m3, None, None, None, None).unwrap();
 
         let bps = s.branch_points(c1).unwrap();
         assert_eq!(bps.len(), 2);
 
-        // Sort by message_id for deterministic assertion
         let mut bps = bps;
         bps.sort_by_key(|bp| bp.message_id);
 
@@ -1081,8 +1203,49 @@ mod tests {
         assert_eq!(bps[1].message_id, m3);
         assert_eq!(bps[1].branch_count, 1);
 
-        // No branch points for a conversation with no children
         let empty = s.branch_points(_fork_a).unwrap();
         assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn resolve_model_idempotent() {
+        let s = store();
+        let id1 = s.resolve_model("p1", "gpt-4", "GPT-4", "OpenAI").unwrap();
+        let id2 = s.resolve_model("p1", "gpt-4", "GPT-4", "OpenAI").unwrap();
+        assert_eq!(id1, id2);
+
+        let id3 = s.resolve_model("p2", "gpt-4", "GPT-4", "OpenAI").unwrap();
+        assert_ne!(id1, id3);
+    }
+
+    #[test]
+    fn recent_models_ordering() {
+        let s = store();
+        let _c1 = s.create_conversation("p1", "model-a", "Model A", "Vendor").unwrap();
+        let _c2 = s.create_conversation("p1", "model-b", "Model B", "Vendor").unwrap();
+        let _c3 = s.create_conversation("p1", "model-c", "Model C", "Vendor").unwrap();
+
+        let recents = s.recent_models(5).unwrap();
+        assert_eq!(recents.len(), 3);
+        assert_eq!(recents[0].external_id, "model-c");
+        assert_eq!(recents[1].external_id, "model-b");
+        assert_eq!(recents[2].external_id, "model-a");
+    }
+
+    #[test]
+    fn frequent_models_ordering() {
+        let s = store();
+        let c1 = s.create_conversation("p1", "model-a", "Model A", "V").unwrap();
+        let c2 = s.create_conversation("p1", "model-b", "Model B", "V").unwrap();
+
+        s.insert_message(c1, "user", "hi").unwrap();
+        s.insert_message(c2, "user", "hi").unwrap();
+        s.insert_message(c2, "user", "more").unwrap();
+        s.insert_message(c2, "assistant", "ok").unwrap();
+
+        let freq = s.frequent_models(5, &[]).unwrap();
+        assert_eq!(freq.len(), 2);
+        assert_eq!(freq[0].external_id, "model-b");
+        assert_eq!(freq[1].external_id, "model-a");
     }
 }

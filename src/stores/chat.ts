@@ -1,6 +1,6 @@
 import { defineStore } from 'pinia'
 import { ref, computed, shallowReactive } from 'vue'
-import type { Conversation, ChatMessage, ChatDelta, ChatStreamPhase, BranchPoint, ForkOpts } from '@/lib/types'
+import type { Conversation, ChatMessage, ChatDelta, ChatStreamPhase, BranchPoint, ForkOpts, ModelEntry } from '@/lib/types'
 import * as tauri from '@/lib/tauri'
 
 const FLUSH_INTERVAL = 60
@@ -14,7 +14,6 @@ export const useChatStore = defineStore('chat', () => {
   const streamErrors = shallowReactive(new Map<number, string>())
   const branchPoints = shallowReactive(new Map<number, BranchPoint[]>())
 
-  // Non-reactive accumulator — deltas land here without triggering renders
   const pending = new Map<number, string>()
   const flushTimers = new Map<number, ReturnType<typeof setTimeout>>()
 
@@ -63,8 +62,8 @@ export const useChatStore = defineStore('chat', () => {
     loadBranchPoints(id)
   }
 
-  async function create(providerId: string, model: string) {
-    const conv = await tauri.createConversation(providerId, model)
+  async function create(entry: ModelEntry) {
+    const conv = await tauri.createConversation(entry)
     conversations.value = [conv, ...conversations.value]
     activeConversationId.value = conv.id
     messageCache.set(conv.id, [])
@@ -112,7 +111,6 @@ export const useChatStore = defineStore('chat', () => {
     streamBuffer.set(targetId, '')
     streamPhases.set(targetId, 'sending')
 
-    // Fire and forget — multiple conversations can stream concurrently
     tauri.sendChatMessage(targetId, content, handleDelta)
       .then(() => reload(targetId))
       .catch((e) => streamErrors.set(targetId, String(e)))
@@ -150,7 +148,8 @@ export const useChatStore = defineStore('chat', () => {
       conversations.value = [forked, ...conversations.value]
     } else {
       const conv = activeConversation.value!
-      const forked = await tauri.createConversation(conv.provider_id, conv.model)
+      const entry: ModelEntry = { ...conv.model, id: conv.model.id }
+      const forked = await tauri.createConversation(entry)
       forkId = forked.id
       conversations.value = [forked, ...conversations.value]
     }
@@ -174,8 +173,7 @@ export const useChatStore = defineStore('chat', () => {
 
   async function forkSwitchModel(
     messageId: number,
-    providerId: string,
-    model: string,
+    entry: ModelEntry,
     opts: ForkOpts = {},
   ) {
     const convId = activeConversationId.value
@@ -188,11 +186,11 @@ export const useChatStore = defineStore('chat', () => {
 
     let forkId: number
     if (parentMsg) {
-      const forked = await tauri.forkConversation(convId, parentMsg.id, providerId, model)
+      const forked = await tauri.forkConversation(convId, parentMsg.id, entry)
       forkId = forked.id
       conversations.value = [forked, ...conversations.value]
     } else {
-      const forked = await tauri.createConversation(providerId, model)
+      const forked = await tauri.createConversation(entry)
       forkId = forked.id
       conversations.value = [forked, ...conversations.value]
     }
@@ -213,7 +211,8 @@ export const useChatStore = defineStore('chat', () => {
     if (!msg) return
 
     const conv = activeConversation.value!
-    const newConv = await tauri.createConversation(conv.provider_id, conv.model)
+    const entry: ModelEntry = { ...conv.model, id: conv.model.id }
+    const newConv = await tauri.createConversation(entry)
     conversations.value = [newConv, ...conversations.value]
 
     if (!opts.background) {
@@ -271,7 +270,6 @@ export const useChatStore = defineStore('chat', () => {
     }
 
     if (delta.done || delta.error) {
-      // Final frame — flush immediately, cancel pending timer
       const timer = flushTimers.get(id)
       if (timer) clearTimeout(timer)
       flushTimers.delete(id)

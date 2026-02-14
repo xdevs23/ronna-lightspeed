@@ -1,14 +1,23 @@
 import { defineStore } from 'pinia'
 import { ref } from 'vue'
-import type { Theme } from '@/lib/types'
+import type { Theme, ModelEntry } from '@/lib/types'
 
 export type AppMode = 'code' | 'chat'
 
 const STORAGE_THEME = 'ronna-theme'
 const STORAGE_SIDEBAR = 'ronna-sidebar-collapsed'
 const STORAGE_MODE = 'ronna-mode'
-const STORAGE_PROVIDER = 'ronna-chat-provider'
-const STORAGE_MODEL = 'ronna-chat-model'
+const STORAGE_CHAT_MODEL = 'ronna-chat-model-entry'
+
+function loadModelEntry(): ModelEntry | null {
+  const raw = localStorage.getItem(STORAGE_CHAT_MODEL)
+  if (!raw) return null
+  try {
+    return JSON.parse(raw)
+  } catch {
+    return null
+  }
+}
 
 export const useSettingsStore = defineStore('settings', () => {
   const theme = ref<Theme>(
@@ -66,23 +75,17 @@ export const useSettingsStore = defineStore('settings', () => {
     localStorage.setItem(STORAGE_MODE, m)
   }
 
-  const chatProviderId = ref(localStorage.getItem(STORAGE_PROVIDER) ?? '')
-  const chatModel = ref(localStorage.getItem(STORAGE_MODEL) ?? '')
+  const chatModelEntry = ref<ModelEntry | null>(loadModelEntry())
 
-  function setChatProvider(id: string) {
-    chatProviderId.value = id
-    localStorage.setItem(STORAGE_PROVIDER, id)
-  }
-
-  function setChatModel(model: string) {
-    chatModel.value = model
-    localStorage.setItem(STORAGE_MODEL, model)
+  function setChatModel(entry: ModelEntry) {
+    chatModelEntry.value = entry
+    localStorage.setItem(STORAGE_CHAT_MODEL, JSON.stringify(entry))
   }
 
   return {
     theme, resolvedTheme, setTheme, cycleTheme, applyTheme,
     sidebarCollapsed, toggleSidebar,
     mode, setMode,
-    chatProviderId, chatModel, setChatProvider, setChatModel,
+    chatModelEntry, setChatModel,
   }
 })

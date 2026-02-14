@@ -17,6 +17,7 @@ import type {
   ChatMessage,
   ChatDelta,
   ModelInfo,
+  ModelEntry,
   BranchPoint,
 } from './types'
 
@@ -81,10 +82,26 @@ export const listModels = (providerId: string) =>
 export const deleteProvider = (providerId: string) =>
   invoke<void>('delete_provider', { providerId })
 
+// --- Model commands ---
+
+export const listAllModels = () =>
+  invoke<ModelEntry[]>('list_all_models')
+
+export const recentModels = (limit: number) =>
+  invoke<ModelEntry[]>('recent_models', { limit })
+
+export const frequentModels = (limit: number, excludeIds: number[]) =>
+  invoke<ModelEntry[]>('frequent_models', { limit, excludeIds })
+
 // --- Chat commands ---
 
-export const createConversation = (providerId: string, model: string) =>
-  invoke<Conversation>('create_conversation', { providerId, model })
+export const createConversation = (entry: ModelEntry) =>
+  invoke<Conversation>('create_conversation', {
+    providerId: entry.provider_id,
+    externalId: entry.external_id,
+    displayName: entry.display_name,
+    vendor: entry.vendor,
+  })
 
 export const listConversations = () =>
   invoke<Conversation[]>('list_conversations')
@@ -108,14 +125,15 @@ export function sendChatMessage(
 export const forkConversation = (
   conversationId: number,
   messageId: number,
-  providerId?: string,
-  model?: string,
+  entry?: ModelEntry,
 ) =>
   invoke<Conversation>('fork_conversation', {
     conversationId,
     messageId,
-    providerId: providerId ?? null,
-    model: model ?? null,
+    providerId: entry?.provider_id ?? null,
+    externalId: entry?.external_id ?? null,
+    displayName: entry?.display_name ?? null,
+    vendor: entry?.vendor ?? null,
   })
 
 export const unlinkConversation = (conversationId: number) =>

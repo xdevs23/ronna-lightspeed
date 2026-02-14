@@ -126,12 +126,20 @@ export interface SessionProfile {
 
 export type Theme = 'light' | 'dark' | 'system'
 
+export interface ConversationModel {
+  id: number
+  external_id: string
+  display_name: string
+  vendor: string
+  provider_id: string
+  provider_name: string
+}
+
 export interface Conversation {
   id: number
   parent_id: number | null
   title: string | null
-  provider_id: string
-  model: string
+  model: ConversationModel
   created_at: string
 }
 
@@ -145,6 +153,16 @@ export interface ChatMessage {
 export interface ModelInfo {
   id: string
   name: string
+  vendor: string
+}
+
+export interface ModelEntry {
+  id?: number
+  external_id: string
+  display_name: string
+  vendor: string
+  provider_id: string
+  provider_name: string
 }
 
 export type ChatStreamPhase = 'sending' | 'waiting' | 'responding'

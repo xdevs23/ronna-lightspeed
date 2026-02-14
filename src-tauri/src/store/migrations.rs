@@ -73,6 +73,42 @@ const MIGRATIONS: &[&str] = &[
     );
 
     CREATE INDEX idx_chat_messages_chat ON chat_messages(chat_id);",
+    // v4: models table — normalizes model metadata out of conversations.
+    // Enables recents/frequency queries and preserves display names for vanished models.
+    "PRAGMA foreign_keys = OFF;
+
+    CREATE TABLE models (
+        id           INTEGER PRIMARY KEY,
+        external_id  TEXT NOT NULL,
+        display_name TEXT NOT NULL,
+        vendor       TEXT NOT NULL DEFAULT '',
+        provider_id  TEXT NOT NULL,
+        created_at   TEXT NOT NULL DEFAULT (datetime('now')),
+        UNIQUE(external_id, provider_id)
+    );
+
+    INSERT OR IGNORE INTO models (external_id, display_name, vendor, provider_id)
+    SELECT DISTINCT model, model, '', provider_id FROM conversations;
+
+    CREATE TABLE conversations_v4 (
+        id        INTEGER PRIMARY KEY,
+        parent_id INTEGER REFERENCES conversations_v4(id) ON DELETE SET NULL,
+        title     TEXT,
+        model_id  INTEGER NOT NULL REFERENCES models(id),
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE INDEX idx_conv_v4_parent ON conversations_v4(parent_id);
+
+    INSERT INTO conversations_v4 (id, parent_id, title, model_id, created_at)
+    SELECT c.id, c.parent_id, c.title, m.id, c.created_at
+    FROM conversations c
+    JOIN models m ON m.external_id = c.model AND m.provider_id = c.provider_id;
+
+    DROP TABLE conversations;
+    ALTER TABLE conversations_v4 RENAME TO conversations;
+
+    PRAGMA foreign_keys = ON;",
 ];
 
 pub fn run(conn: &Connection) -> rusqlite::Result<()> {

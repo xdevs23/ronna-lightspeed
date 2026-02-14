@@ -3,8 +3,7 @@ import { ref, computed, watch, nextTick, onMounted } from 'vue'
 import { useChatStore } from '@/stores/chat'
 import { useSettingsStore } from '@/stores/settings'
 import { renderMarkdown } from '@/lib/markdown'
-import { listProviders } from '@/lib/tauri'
-import type { ModelProvider } from '@/lib/types'
+import type { ModelEntry } from '@/lib/types'
 import { SendHorizontal, Loader2, AlertCircle, Sparkles, GitBranch } from 'lucide-vue-next'
 import ActionButton from '@/components/shared/ActionButton.vue'
 import ModelPicker from './ModelPicker.vue'
@@ -21,9 +20,7 @@ const scrollEl = ref<HTMLDivElement>()
 const editingMessageId = ref<number | null>(null)
 const forkMenuMessageId = ref<number | null>(null)
 
-const providers = ref<ModelProvider[]>([])
-
-const hasProvider = computed(() => settings.chatProviderId && settings.chatModel)
+const hasModel = computed(() => settings.chatModelEntry !== null)
 
 const phaseLabels: Record<string, string> = {
   sending: 'Sending…',
@@ -38,7 +35,7 @@ const activeError = computed(() =>
 )
 
 const canSend = computed(() =>
-  input.value.trim().length > 0 && !chat.isStreaming && hasProvider.value,
+  input.value.trim().length > 0 && !chat.isStreaming && hasModel.value,
 )
 
 const activeBranchPoints = computed(() => {
@@ -48,34 +45,10 @@ const activeBranchPoints = computed(() => {
 })
 
 onMounted(async () => {
-  providers.value = await listProviders()
-
-  if (!settings.chatProviderId || !providers.value.some((p) => p.id === settings.chatProviderId)) {
-    const first = providers.value[0]
-    if (first) {
-      settings.setChatProvider(first.id)
-      settings.setChatModel(defaultModelForProvider(first))
-    }
-  }
-
   await chat.ensureLoaded()
   if (chat.activeConversationId) {
     await chat.selectConversation(chat.activeConversationId)
   }
-})
-
-function defaultModelForProvider(p: ModelProvider): string {
-  const defaults: Record<string, string> = {
-    openrouter: 'anthropic/claude-sonnet-4-5-20250929',
-    anthropic: 'claude-sonnet-4-5-20250929',
-    openai: 'gpt-4o',
-  }
-  return defaults[p.type] ?? ''
-}
-
-watch(() => settings.chatProviderId, (id) => {
-  const p = providers.value.find((pv) => pv.id === id)
-  if (p) settings.setChatModel(defaultModelForProvider(p))
 })
 
 watch(() => chat.activeConversationId, (id) => {
@@ -95,6 +68,10 @@ function scrollToBottom() {
 watch(() => chat.activeStreamText, scrollToBottom)
 watch(() => chat.activeMessages.length, scrollToBottom)
 
+function onModelSelect(entry: ModelEntry) {
+  settings.setChatModel(entry)
+}
+
 async function send() {
   if (!canSend.value) return
 
@@ -103,7 +80,7 @@ async function send() {
   autoResize()
 
   if (!chat.activeConversation) {
-    await chat.create(settings.chatProviderId, settings.chatModel)
+    await chat.create(settings.chatModelEntry!)
   }
 
   chat.send(text)
@@ -147,8 +124,8 @@ function onForkDuplicate(messageId: number, opts: { background?: boolean }) {
   chat.forkDuplicate(messageId, opts)
 }
 
-function onForkSwitchModel(messageId: number, providerId: string, model: string, opts: { background?: boolean }) {
-  chat.forkSwitchModel(messageId, providerId, model, opts)
+function onForkSwitchModel(messageId: number, entry: ModelEntry, opts: { background?: boolean }) {
+  chat.forkSwitchModel(messageId, entry, opts)
 }
 
 function onForkNewThread(messageId: number, opts: { background?: boolean }) {
@@ -220,12 +197,11 @@ function onForkNewThread(messageId: number, opts: { background?: boolean }) {
                 />
                 <ForkMenu
                   :open="forkMenuMessageId === msg.id"
-                  :providers="providers"
-                  :current-provider-id="settings.chatProviderId"
-                  :current-model="settings.chatModel"
+                  :current-provider-id="chat.activeConversation?.model.provider_id ?? ''"
+                  :current-external-id="chat.activeConversation?.model.external_id ?? ''"
                   @close="forkMenuMessageId = null"
                   @duplicate="(opts) => onForkDuplicate(msg.id, opts)"
-                  @switch-model="(p, m, opts) => onForkSwitchModel(msg.id, p, m, opts)"
+                  @switch-model="(entry, opts) => onForkSwitchModel(msg.id, entry, opts)"
                   @new-thread="(opts) => onForkNewThread(msg.id, opts)"
                 />
               </div>
@@ -272,11 +248,9 @@ function onForkNewThread(messageId: number, opts: { background?: boolean }) {
       <!-- Model picker -->
       <div class="mb-2">
         <ModelPicker
-          :providers="providers"
-          :provider-id="settings.chatProviderId"
-          :model="settings.chatModel"
-          @update:provider-id="settings.setChatProvider($event)"
-          @update:model="settings.setChatModel($event)"
+          :selected-provider-id="settings.chatModelEntry?.provider_id"
+          :selected-external-id="settings.chatModelEntry?.external_id"
+          @select="onModelSelect"
         />
       </div>
 

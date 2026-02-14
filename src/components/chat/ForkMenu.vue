@@ -1,27 +1,24 @@
 <script setup lang="ts">
 import { ref, onMounted, onBeforeUnmount } from 'vue'
 import { Copy, RefreshCw, Plus, ChevronLeft } from 'lucide-vue-next'
-import type { ModelProvider, ForkOpts } from '@/lib/types'
+import type { ForkOpts, ModelEntry } from '@/lib/types'
 import ModelPicker from './ModelPicker.vue'
 import ActionButton from '@/components/shared/ActionButton.vue'
 
 const props = defineProps<{
   open: boolean
-  providers: ModelProvider[]
   currentProviderId: string
-  currentModel: string
+  currentExternalId: string
 }>()
 
 const emit = defineEmits<{
   close: []
   duplicate: [opts: ForkOpts]
-  switchModel: [providerId: string, model: string, opts: ForkOpts]
+  switchModel: [entry: ModelEntry, opts: ForkOpts]
   newThread: [opts: ForkOpts]
 }>()
 
 const showModelPicker = ref(false)
-const pickerProviderId = ref(props.currentProviderId)
-const pickerModel = ref(props.currentModel)
 const menuEl = ref<HTMLElement>()
 const shiftHeld = ref(false)
 
@@ -43,8 +40,8 @@ function onSelectModel() {
   showModelPicker.value = true
 }
 
-function onModelConfirm() {
-  emit('switchModel', pickerProviderId.value, pickerModel.value, forkOpts())
+function onModelSelect(entry: ModelEntry) {
+  emit('switchModel', entry, forkOpts())
   showModelPicker.value = false
   emit('close')
 }
@@ -101,8 +98,8 @@ onBeforeUnmount(() => {
     <div
       v-if="open"
       ref="menuEl"
-      class="absolute right-0 top-full mt-1 z-50 rounded-2xl bg-surface-raised shadow-xl ring-1 ring-border overflow-hidden"
-      :class="showModelPicker ? 'w-80' : 'w-64'"
+      class="absolute right-0 top-full mt-1 z-50 rounded-2xl bg-surface-raised shadow-xl ring-1 ring-border overflow-hidden select-none"
+      :class="showModelPicker ? 'w-96' : 'w-64'"
     >
       <!-- Main menu -->
       <div v-if="!showModelPicker" class="p-1.5 space-y-0.5">
@@ -145,24 +142,25 @@ onBeforeUnmount(() => {
       </div>
 
       <!-- Model picker sub-view -->
-      <div v-else class="p-2">
-        <div class="flex items-center gap-2 mb-2">
+      <div v-else class="flex flex-col">
+        <div class="flex items-center gap-2 px-2 pt-2 pb-1">
           <ActionButton
             @click="showModelPicker = false"
             class="w-6 h-6 rounded-lg flex items-center justify-center text-text-muted hover:text-text-secondary hover:bg-surface-hover transition-all duration-150"
           >
             <ChevronLeft class="w-3.5 h-3.5" />
           </ActionButton>
-          <span class="text-[12px] font-medium text-text-secondary">Pick model</span>
+          <span class="text-[12px] font-medium text-text-secondary">Switch model</span>
         </div>
 
-        <ModelPicker
-          :providers="providers"
-          :provider-id="pickerProviderId"
-          :model="pickerModel"
-          @update:provider-id="pickerProviderId = $event"
-          @update:model="(m) => { pickerModel = m; onModelConfirm() }"
-        />
+        <div class="px-2 pb-1">
+          <ModelPicker
+            inline
+            :selected-provider-id="currentProviderId"
+            :selected-external-id="currentExternalId"
+            @select="onModelSelect"
+          />
+        </div>
       </div>
     </div>
   </Transition>

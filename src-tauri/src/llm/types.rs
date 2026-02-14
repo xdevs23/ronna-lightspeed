@@ -100,6 +100,7 @@ pub enum StreamEvent {
 pub struct ModelInfo {
     pub id: String,
     pub name: String,
+    pub vendor: String,
 }
 
 #[derive(Debug, thiserror::Error)]

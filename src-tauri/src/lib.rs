@@ -14,7 +14,7 @@ mod platform;
 
 use futures::StreamExt;
 
-use chat::{BranchPoint, ChatMessage, Conversation};
+use chat::{BranchPoint, ChatMessage, Conversation, ModelEntry};
 use llm::providers::ModelProvider;
 use platform::Platform;
 use project::tracked::TrackedProject;
@@ -66,6 +66,65 @@ async fn list_models(
         .ok_or_else(|| format!("provider {provider_id} not found"))?;
     let provider = llm::AnyProvider::from_config(&provider_config);
     provider.list_models().await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn list_all_models(
+    store: tauri::State<'_, Store>,
+) -> Result<Vec<ModelEntry>, String> {
+    let providers = store.list_providers().map_err(|e| e.to_string())?;
+
+    let futures: Vec<_> = providers
+        .iter()
+        .map(|p| {
+            let provider = llm::AnyProvider::from_config(p);
+            let provider_id = p.id.clone();
+            let provider_name = p.name.clone();
+            async move {
+                match provider.list_models().await {
+                    Ok(models) => models
+                        .into_iter()
+                        .map(|m| ModelEntry {
+                            id: None,
+                            external_id: m.id,
+                            display_name: m.name,
+                            vendor: m.vendor,
+                            provider_id: provider_id.clone(),
+                            provider_name: provider_name.clone(),
+                        })
+                        .collect::<Vec<_>>(),
+                    Err(e) => {
+                        tracing::warn!(
+                            provider_id,
+                            error = %e,
+                            "failed to list models, skipping"
+                        );
+                        vec![]
+                    }
+                }
+            }
+        })
+        .collect();
+
+    let results = futures::future::join_all(futures).await;
+    Ok(results.into_iter().flatten().collect())
+}
+
+#[tauri::command]
+fn recent_models(
+    limit: usize,
+    store: tauri::State<'_, Store>,
+) -> Result<Vec<ModelEntry>, String> {
+    store.recent_models(limit).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn frequent_models(
+    limit: usize,
+    exclude_ids: Vec<i64>,
+    store: tauri::State<'_, Store>,
+) -> Result<Vec<ModelEntry>, String> {
+    store.frequent_models(limit, &exclude_ids).map_err(|e| e.to_string())
 }
 
 // --- Project commands ---
@@ -159,11 +218,13 @@ async fn destroy_session(
 #[tauri::command]
 fn create_conversation(
     provider_id: String,
-    model: String,
+    external_id: String,
+    display_name: String,
+    vendor: String,
     store: tauri::State<'_, Store>,
 ) -> Result<Conversation, String> {
     let id = store
-        .create_conversation(&provider_id, &model)
+        .create_conversation(&provider_id, &external_id, &display_name, &vendor)
         .map_err(|e| e.to_string())?;
 
     store
@@ -202,7 +263,9 @@ fn fork_conversation(
     conversation_id: i64,
     message_id: i64,
     provider_id: Option<String>,
-    model: Option<String>,
+    external_id: Option<String>,
+    display_name: Option<String>,
+    vendor: Option<String>,
     store: tauri::State<'_, Store>,
 ) -> Result<Conversation, String> {
     let fork_id = store
@@ -210,7 +273,9 @@ fn fork_conversation(
             conversation_id,
             message_id,
             provider_id.as_deref(),
-            model.as_deref(),
+            external_id.as_deref(),
+            display_name.as_deref(),
+            vendor.as_deref(),
         )
         .map_err(|e| e.to_string())?;
 
@@ -272,9 +337,9 @@ async fn send_chat_message(
 
     // Resolve LLM provider
     let provider_config = store
-        .find_provider(&conv.provider_id)
+        .find_provider(&conv.model.provider_id)
         .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("provider {} not found", conv.provider_id))?;
+        .ok_or_else(|| format!("provider {} not found", conv.model.provider_id))?;
     let provider = llm::AnyProvider::from_config(&provider_config);
 
     // Build message history
@@ -295,7 +360,7 @@ async fn send_chat_message(
         .collect();
 
     let request = llm::types::CompletionRequest {
-        model: conv.model,
+        model: conv.model.external_id,
         messages: llm_messages,
         tools: vec![],
         max_tokens: 4096,
@@ -425,6 +490,9 @@ pub fn run() {
             save_provider,
             delete_provider,
             list_models,
+            list_all_models,
+            recent_models,
+            frequent_models,
             list_projects,
             add_project,
             untrack_project,

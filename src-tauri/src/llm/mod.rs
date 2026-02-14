@@ -21,6 +21,10 @@ pub trait LlmProvider: Send + Sync {
     fn list_models(&self) -> impl Future<Output = Result<Vec<ModelInfo>, LlmError>> + Send {
         async { Ok(vec![]) }
     }
+
+    fn trending_models(&self) -> impl Future<Output = Result<Vec<ModelInfo>, LlmError>> + Send {
+        async { Ok(vec![]) }
+    }
 }
 
 pub enum AnyProvider {

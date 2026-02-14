@@ -202,6 +202,32 @@ impl OpenAiProvider {
     }
 }
 
+impl OpenAiProvider {
+    fn is_openrouter(&self) -> bool {
+        self.base_url.contains("openrouter.ai")
+    }
+
+    fn resolve_vendor(&self, model_id: &str) -> String {
+        if self.is_openrouter() {
+            model_id
+                .split('/')
+                .next()
+                .map(|prefix| {
+                    let mut chars = prefix.chars();
+                    match chars.next() {
+                        Some(c) => c.to_uppercase().to_string() + chars.as_str(),
+                        None => prefix.to_string(),
+                    }
+                })
+                .unwrap_or_else(|| "Unknown".to_string())
+        } else if self.base_url == DEFAULT_BASE_URL {
+            "OpenAI".to_string()
+        } else {
+            "OpenAI (custom)".to_string()
+        }
+    }
+}
+
 impl LlmProvider for OpenAiProvider {
     async fn list_models(&self) -> Result<Vec<ModelInfo>, LlmError> {
         let url = format!("{}/models", self.base_url);
@@ -229,9 +255,13 @@ impl LlmProvider for OpenAiProvider {
         let mut models: Vec<ModelInfo> = wire
             .data
             .into_iter()
-            .map(|m| ModelInfo {
-                name: m.name.unwrap_or_else(|| m.id.clone()),
-                id: m.id,
+            .map(|m| {
+                let vendor = self.resolve_vendor(&m.id);
+                ModelInfo {
+                    name: m.name.unwrap_or_else(|| m.id.clone()),
+                    id: m.id,
+                    vendor,
+                }
             })
             .collect();
         models.sort_by(|a, b| a.name.cmp(&b.name));

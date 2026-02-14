@@ -145,12 +145,19 @@ impl LlmProvider for AnthropicProvider {
         }
 
         let wire: WireModelsResponse = response.json().await?;
+        let vendor = if self.base_url == DEFAULT_BASE_URL {
+            "Anthropic"
+        } else {
+            "Anthropic (custom)"
+        };
+
         let mut models: Vec<ModelInfo> = wire
             .data
             .into_iter()
             .map(|m| ModelInfo {
                 name: m.display_name.unwrap_or_else(|| m.id.clone()),
                 id: m.id,
+                vendor: vendor.to_string(),
             })
             .collect();
         models.sort_by(|a, b| a.name.cmp(&b.name));
