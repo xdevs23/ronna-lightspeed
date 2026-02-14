@@ -17,6 +17,7 @@ import type {
   ChatMessage,
   ChatDelta,
   ModelInfo,
+  BranchPoint,
 } from './types'
 
 // --- Session commands ---
@@ -104,8 +105,24 @@ export function sendChatMessage(
   return invoke<number>('send_chat_message', { conversationId, content, onDelta: channel })
 }
 
-export const forkConversation = (conversationId: number, messageId: number) =>
-  invoke<Conversation>('fork_conversation', { conversationId, messageId })
+export const forkConversation = (
+  conversationId: number,
+  messageId: number,
+  providerId?: string,
+  model?: string,
+) =>
+  invoke<Conversation>('fork_conversation', {
+    conversationId,
+    messageId,
+    providerId: providerId ?? null,
+    model: model ?? null,
+  })
+
+export const unlinkConversation = (conversationId: number) =>
+  invoke<void>('unlink_conversation', { conversationId })
+
+export const listBranchPoints = (conversationId: number) =>
+  invoke<BranchPoint[]>('list_branch_points', { conversationId })
 
 // --- Escalation commands ---
 

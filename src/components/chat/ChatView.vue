@@ -5,9 +5,12 @@ import { useSettingsStore } from '@/stores/settings'
 import { renderMarkdown } from '@/lib/markdown'
 import { listProviders } from '@/lib/tauri'
 import type { ModelProvider } from '@/lib/types'
-import { SendHorizontal, Loader2, AlertCircle, Sparkles } from 'lucide-vue-next'
+import { SendHorizontal, Loader2, AlertCircle, Sparkles, GitBranch } from 'lucide-vue-next'
 import ActionButton from '@/components/shared/ActionButton.vue'
 import ModelPicker from './ModelPicker.vue'
+import MessageActions from './MessageActions.vue'
+import InlineEdit from './InlineEdit.vue'
+import ForkMenu from './ForkMenu.vue'
 
 const chat = useChatStore()
 const settings = useSettingsStore()
@@ -15,8 +18,8 @@ const settings = useSettingsStore()
 const input = ref('')
 const inputEl = ref<HTMLTextAreaElement>()
 const scrollEl = ref<HTMLDivElement>()
-const sending = ref(false)
-const error = ref('')
+const editingMessageId = ref<number | null>(null)
+const forkMenuMessageId = ref<number | null>(null)
 
 const providers = ref<ModelProvider[]>([])
 
@@ -28,9 +31,21 @@ const phaseLabels: Record<string, string> = {
 }
 const phaseLabel = computed(() => phaseLabels[chat.activePhase ?? ''] ?? '')
 
-const canSend = computed(() =>
-  input.value.trim().length > 0 && !sending.value && hasProvider.value,
+const activeError = computed(() =>
+  chat.activeConversationId
+    ? chat.streamErrors.get(chat.activeConversationId) ?? ''
+    : '',
 )
+
+const canSend = computed(() =>
+  input.value.trim().length > 0 && !chat.isStreaming && hasProvider.value,
+)
+
+const activeBranchPoints = computed(() => {
+  if (!chat.activeConversationId) return new Map<number, number>()
+  const points = chat.branchPoints.get(chat.activeConversationId) ?? []
+  return new Map(points.map((bp) => [bp.message_id, bp.branch_count]))
+})
 
 onMounted(async () => {
   providers.value = await listProviders()
@@ -63,6 +78,12 @@ watch(() => settings.chatProviderId, (id) => {
   if (p) settings.setChatModel(defaultModelForProvider(p))
 })
 
+watch(() => chat.activeConversationId, (id) => {
+  if (id) chat.loadBranchPoints(id)
+  editingMessageId.value = null
+  forkMenuMessageId.value = null
+})
+
 function scrollToBottom() {
   nextTick(() => {
     if (scrollEl.value) {
@@ -76,7 +97,6 @@ watch(() => chat.activeMessages.length, scrollToBottom)
 
 async function send() {
   if (!canSend.value) return
-  error.value = ''
 
   const text = input.value.trim()
   input.value = ''
@@ -86,15 +106,8 @@ async function send() {
     await chat.create(settings.chatProviderId, settings.chatModel)
   }
 
-  sending.value = true
-  try {
-    await chat.send(text)
-  } catch (e) {
-    error.value = String(e)
-  } finally {
-    sending.value = false
-    inputEl.value?.focus()
-  }
+  chat.send(text)
+  inputEl.value?.focus()
 }
 
 function onKeydown(e: KeyboardEvent) {
@@ -109,6 +122,37 @@ function autoResize() {
   if (!el) return
   el.style.height = 'auto'
   el.style.height = Math.min(el.scrollHeight, 200) + 'px'
+}
+
+function startEdit(messageId: number) {
+  editingMessageId.value = messageId
+  forkMenuMessageId.value = null
+}
+
+function cancelEdit() {
+  editingMessageId.value = null
+}
+
+function onEditSubmit(messageId: number, newContent: string, background: boolean) {
+  editingMessageId.value = null
+  chat.editAndFork(messageId, newContent, { background })
+}
+
+function toggleForkMenu(messageId: number) {
+  forkMenuMessageId.value = forkMenuMessageId.value === messageId ? null : messageId
+  editingMessageId.value = null
+}
+
+function onForkDuplicate(messageId: number, opts: { background?: boolean }) {
+  chat.forkDuplicate(messageId, opts)
+}
+
+function onForkSwitchModel(messageId: number, providerId: string, model: string, opts: { background?: boolean }) {
+  chat.forkSwitchModel(messageId, providerId, model, opts)
+}
+
+function onForkNewThread(messageId: number, opts: { background?: boolean }) {
+  chat.forkNewThread(messageId, opts)
 }
 </script>
 
@@ -137,20 +181,73 @@ function autoResize() {
         <div
           v-for="msg in chat.activeMessages"
           :key="msg.id"
-          class="flex"
-          :class="msg.role === 'user' ? 'justify-end' : 'justify-start'"
+          class="group/msg"
         >
-          <div
-            v-if="msg.role === 'user'"
-            class="max-w-[80%] px-4 py-3 rounded-2xl rounded-br-md bg-ronna-600 text-white text-sm leading-relaxed whitespace-pre-wrap"
-          >
-            {{ msg.content }}
+          <!-- User message -->
+          <div v-if="msg.role === 'user'" class="flex flex-col items-end gap-1">
+            <!-- Inline edit mode -->
+            <InlineEdit
+              v-if="editingMessageId === msg.id"
+              :content="msg.content"
+              @submit="(text, bg) => onEditSubmit(msg.id, text, bg)"
+              @cancel="cancelEdit"
+            />
+
+            <!-- Normal message bubble -->
+            <div
+              v-else
+              class="max-w-[80%] px-4 py-3 rounded-2xl rounded-br-md bg-ronna-600 text-white text-sm leading-relaxed whitespace-pre-wrap"
+            >
+              {{ msg.content }}
+            </div>
+
+            <!-- Actions row: message actions + branch indicator -->
+            <div v-if="editingMessageId !== msg.id" class="flex items-center gap-2">
+              <!-- Branch indicator -->
+              <div
+                v-if="activeBranchPoints.has(msg.id)"
+                class="flex items-center gap-1 text-text-muted"
+              >
+                <GitBranch class="w-3 h-3" />
+                <span class="text-[10px] tabular-nums">{{ activeBranchPoints.get(msg.id) }}</span>
+              </div>
+
+              <!-- Fork menu (positioned relative to actions) -->
+              <div class="relative">
+                <MessageActions
+                  @edit="startEdit(msg.id)"
+                  @fork="toggleForkMenu(msg.id)"
+                />
+                <ForkMenu
+                  :open="forkMenuMessageId === msg.id"
+                  :providers="providers"
+                  :current-provider-id="settings.chatProviderId"
+                  :current-model="settings.chatModel"
+                  @close="forkMenuMessageId = null"
+                  @duplicate="(opts) => onForkDuplicate(msg.id, opts)"
+                  @switch-model="(p, m, opts) => onForkSwitchModel(msg.id, p, m, opts)"
+                  @new-thread="(opts) => onForkNewThread(msg.id, opts)"
+                />
+              </div>
+            </div>
           </div>
-          <div
-            v-else
-            class="max-w-[85%] prose text-sm"
-            v-html="renderMarkdown(msg.content)"
-          />
+
+          <!-- Assistant message -->
+          <div v-else class="flex flex-col items-start gap-1">
+            <div
+              class="max-w-[85%] prose text-sm"
+              v-html="renderMarkdown(msg.content)"
+            />
+
+            <!-- Branch indicator for assistant messages -->
+            <div
+              v-if="activeBranchPoints.has(msg.id)"
+              class="flex items-center gap-1 text-text-muted"
+            >
+              <GitBranch class="w-3 h-3" />
+              <span class="text-[10px] tabular-nums">{{ activeBranchPoints.get(msg.id) }}</span>
+            </div>
+          </div>
         </div>
 
         <!-- Streaming response -->
@@ -165,9 +262,9 @@ function autoResize() {
     </div>
 
     <!-- Error -->
-    <div v-if="error" class="mx-6 mb-2 flex items-center gap-2 px-3 py-2 rounded-xl bg-red-500/10 text-red-500 text-xs">
+    <div v-if="activeError" class="mx-6 mb-2 flex items-center gap-2 px-3 py-2 rounded-xl bg-red-500/10 text-red-500 text-xs">
       <AlertCircle class="w-3.5 h-3.5 shrink-0" />
-      <span class="truncate">{{ error }}</span>
+      <span class="truncate">{{ activeError }}</span>
     </div>
 
     <!-- Input area -->
@@ -204,7 +301,7 @@ function autoResize() {
               : 'text-text-muted opacity-30'
           ]"
         >
-          <Loader2 v-if="sending" class="w-4 h-4 animate-spin" />
+          <Loader2 v-if="chat.isStreaming" class="w-4 h-4 animate-spin" />
           <SendHorizontal v-else class="w-4 h-4" />
         </ActionButton>
       </div>

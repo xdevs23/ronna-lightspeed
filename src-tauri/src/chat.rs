@@ -17,3 +17,9 @@ pub struct ChatMessage {
     pub content: String,
     pub created_at: String,
 }
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BranchPoint {
+    pub message_id: i64,
+    pub branch_count: i64,
+}

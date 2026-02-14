@@ -7,7 +7,7 @@ use rusqlite::{Connection, OptionalExtension};
 use serde::Deserialize;
 use tracing::{info, warn};
 
-use crate::chat::{ChatMessage, Conversation};
+use crate::chat::{BranchPoint, ChatMessage, Conversation};
 use crate::llm::providers::{ModelProvider, ProviderType};
 use crate::project::tracked::TrackedProject;
 use crate::session::types::{SessionConfig, SessionId, SessionRow};
@@ -504,21 +504,25 @@ impl Store {
         &self,
         source_id: i64,
         up_to_message_id: i64,
+        provider_id: Option<&str>,
+        model: Option<&str>,
     ) -> Result<i64, StoreError> {
         let mut conn = self.conn()?;
         let tx = conn.transaction()?;
 
-        // Copy provider/model from source
-        let (provider_id, model): (String, String) = tx.query_row(
+        // Copy provider/model from source, apply overrides
+        let (src_provider, src_model): (String, String) = tx.query_row(
             "SELECT provider_id, model FROM conversations WHERE id = ?1",
             [source_id],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
+        let fork_provider = provider_id.unwrap_or(&src_provider);
+        let fork_model = model.unwrap_or(&src_model);
 
         // Create the fork
         tx.execute(
             "INSERT INTO conversations (parent_id, provider_id, model) VALUES (?1, ?2, ?3)",
-            (source_id, &provider_id, &model),
+            (source_id, fork_provider, fork_model),
         )?;
         let fork_id = tx.last_insert_rowid();
 
@@ -540,6 +544,48 @@ impl Store {
 
         tx.commit()?;
         Ok(fork_id)
+    }
+
+    pub fn unlink_conversation(&self, id: i64) -> Result<(), StoreError> {
+        let conn = self.conn()?;
+        conn.execute(
+            "UPDATE conversations SET parent_id = NULL WHERE id = ?1",
+            [id],
+        )?;
+        Ok(())
+    }
+
+    pub fn branch_points(&self, conversation_id: i64) -> Result<Vec<BranchPoint>, StoreError> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT fork_msg.message_id, COUNT(*) as branch_count
+             FROM conversations c
+             JOIN (
+                 SELECT cm.chat_id, MAX(cm.id) as max_junction_id
+                 FROM chat_messages cm
+                 WHERE cm.chat_id IN (SELECT id FROM conversations WHERE parent_id = ?1)
+                 AND cm.message_id IN (SELECT message_id FROM chat_messages WHERE chat_id = ?1)
+                 GROUP BY cm.chat_id
+             ) last_shared ON last_shared.chat_id = c.id
+             JOIN chat_messages fork_msg ON fork_msg.id = last_shared.max_junction_id
+             WHERE c.parent_id = ?1
+             GROUP BY fork_msg.message_id",
+        )?;
+
+        let rows = stmt
+            .query_map([conversation_id], |row| {
+                Ok(BranchPoint {
+                    message_id: row.get(0)?,
+                    branch_count: row.get(1)?,
+                })
+            })?
+            .filter_map(|r| {
+                r.map_err(|e| warn!(error = %e, "skipping corrupted branch_point row"))
+                    .ok()
+            })
+            .collect();
+
+        Ok(rows)
     }
 
     // --- Cleanup ---
@@ -867,7 +913,7 @@ mod tests {
         let _m3 = s.insert_message(c1, "user", "how are you").unwrap();
 
         // Fork after the assistant message (m2) — new branch gets m1 + m2
-        let c2 = s.fork_conversation(c1, m2).unwrap();
+        let c2 = s.fork_conversation(c1, m2, None, None).unwrap();
 
         let fork = s.find_conversation(c2).unwrap().unwrap();
         assert_eq!(fork.parent_id, Some(c1));
@@ -911,7 +957,7 @@ mod tests {
         let c1 = s.create_conversation("p1", "model").unwrap();
         let m1 = s.insert_message(c1, "user", "hello").unwrap();
 
-        let c2 = s.fork_conversation(c1, m1).unwrap();
+        let c2 = s.fork_conversation(c1, m1, None, None).unwrap();
         s.delete_conversation(c1).unwrap();
 
         // Fork survives, parent_id set to NULL
@@ -957,5 +1003,86 @@ mod tests {
             assert_eq!(sessions[0].project_path, "/my/project");
             assert_eq!(sessions[0].branch.as_deref(), Some("feature-x"));
         }
+    }
+
+    #[test]
+    fn fork_conversation_with_model_override() {
+        let s = store();
+        let c1 = s.create_conversation("provider-1", "gpt-4").unwrap();
+
+        let m1 = s.insert_message(c1, "user", "hello").unwrap();
+        let _m2 = s.insert_message(c1, "assistant", "hi").unwrap();
+
+        // Fork with overridden provider and model
+        let c2 = s
+            .fork_conversation(c1, m1, Some("provider-2"), Some("claude-sonnet-4-5-20250929"))
+            .unwrap();
+
+        let fork = s.find_conversation(c2).unwrap().unwrap();
+        assert_eq!(fork.parent_id, Some(c1));
+        assert_eq!(fork.provider_id, "provider-2");
+        assert_eq!(fork.model, "claude-sonnet-4-5-20250929");
+
+        // Original unchanged
+        let original = s.find_conversation(c1).unwrap().unwrap();
+        assert_eq!(original.provider_id, "provider-1");
+        assert_eq!(original.model, "gpt-4");
+
+        // Fork only has the one message (forked at m1)
+        let fork_msgs = s.list_messages(c2).unwrap();
+        assert_eq!(fork_msgs.len(), 1);
+        assert_eq!(fork_msgs[0].id, m1);
+    }
+
+    #[test]
+    fn unlink_conversation() {
+        let s = store();
+        let c1 = s.create_conversation("p1", "model").unwrap();
+        let msg = s.insert_message(c1, "user", "hello").unwrap();
+
+        let c2 = s.fork_conversation(c1, msg, None, None).unwrap();
+        assert_eq!(
+            s.find_conversation(c2).unwrap().unwrap().parent_id,
+            Some(c1)
+        );
+
+        s.unlink_conversation(c2).unwrap();
+        assert!(s.find_conversation(c2).unwrap().unwrap().parent_id.is_none());
+
+        // Messages still intact
+        assert_eq!(s.list_messages(c2).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn branch_points() {
+        let s = store();
+        let c1 = s.create_conversation("p1", "model").unwrap();
+
+        let m1 = s.insert_message(c1, "user", "hello").unwrap();
+        let m2 = s.insert_message(c1, "assistant", "hi").unwrap();
+        let m3 = s.insert_message(c1, "user", "how are you").unwrap();
+
+        // Fork A at m2 (shares m1, m2)
+        let _fork_a = s.fork_conversation(c1, m2, None, None).unwrap();
+        // Fork B also at m2 (shares m1, m2)
+        let _fork_b = s.fork_conversation(c1, m2, None, None).unwrap();
+        // Fork C at m3 (shares m1, m2, m3)
+        let _fork_c = s.fork_conversation(c1, m3, None, None).unwrap();
+
+        let bps = s.branch_points(c1).unwrap();
+        assert_eq!(bps.len(), 2);
+
+        // Sort by message_id for deterministic assertion
+        let mut bps = bps;
+        bps.sort_by_key(|bp| bp.message_id);
+
+        assert_eq!(bps[0].message_id, m2);
+        assert_eq!(bps[0].branch_count, 2);
+        assert_eq!(bps[1].message_id, m3);
+        assert_eq!(bps[1].branch_count, 1);
+
+        // No branch points for a conversation with no children
+        let empty = s.branch_points(_fork_a).unwrap();
+        assert!(empty.is_empty());
     }
 }

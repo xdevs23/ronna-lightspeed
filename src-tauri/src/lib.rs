@@ -14,7 +14,7 @@ mod platform;
 
 use futures::StreamExt;
 
-use chat::{ChatMessage, Conversation};
+use chat::{BranchPoint, ChatMessage, Conversation};
 use llm::providers::ModelProvider;
 use platform::Platform;
 use project::tracked::TrackedProject;
@@ -201,16 +201,43 @@ fn list_messages(
 fn fork_conversation(
     conversation_id: i64,
     message_id: i64,
+    provider_id: Option<String>,
+    model: Option<String>,
     store: tauri::State<'_, Store>,
 ) -> Result<Conversation, String> {
     let fork_id = store
-        .fork_conversation(conversation_id, message_id)
+        .fork_conversation(
+            conversation_id,
+            message_id,
+            provider_id.as_deref(),
+            model.as_deref(),
+        )
         .map_err(|e| e.to_string())?;
 
     store
         .find_conversation(fork_id)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "forked conversation not found after creation".into())
+}
+
+#[tauri::command]
+fn unlink_conversation(
+    conversation_id: i64,
+    store: tauri::State<'_, Store>,
+) -> Result<(), String> {
+    store
+        .unlink_conversation(conversation_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_branch_points(
+    conversation_id: i64,
+    store: tauri::State<'_, Store>,
+) -> Result<Vec<BranchPoint>, String> {
+    store
+        .branch_points(conversation_id)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -413,6 +440,8 @@ pub fn run() {
             list_messages,
             send_chat_message,
             fork_conversation,
+            unlink_conversation,
+            list_branch_points,
             log_frontend,
         ])
         .run(tauri::generate_context!())

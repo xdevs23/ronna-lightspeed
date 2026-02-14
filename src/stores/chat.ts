@@ -1,6 +1,6 @@
 import { defineStore } from 'pinia'
 import { ref, computed, shallowReactive } from 'vue'
-import type { Conversation, ChatMessage, ChatDelta, ChatStreamPhase } from '@/lib/types'
+import type { Conversation, ChatMessage, ChatDelta, ChatStreamPhase, BranchPoint, ForkOpts } from '@/lib/types'
 import * as tauri from '@/lib/tauri'
 
 const FLUSH_INTERVAL = 60
@@ -11,6 +11,8 @@ export const useChatStore = defineStore('chat', () => {
   const messageCache = shallowReactive(new Map<number, ChatMessage[]>())
   const streamBuffer = shallowReactive(new Map<number, string>())
   const streamPhases = shallowReactive(new Map<number, ChatStreamPhase>())
+  const streamErrors = shallowReactive(new Map<number, string>())
+  const branchPoints = shallowReactive(new Map<number, BranchPoint[]>())
 
   // Non-reactive accumulator — deltas land here without triggering renders
   const pending = new Map<number, string>()
@@ -41,6 +43,7 @@ export const useChatStore = defineStore('chat', () => {
   )
 
   const isStreaming = computed(() => activePhase.value !== null)
+  const streamingConversations = computed(() => new Set(streamPhases.keys()))
 
   let loaded = false
 
@@ -57,6 +60,7 @@ export const useChatStore = defineStore('chat', () => {
       const msgs = await tauri.listMessages(id)
       messageCache.set(id, msgs)
     }
+    loadBranchPoints(id)
   }
 
   async function create(providerId: string, model: string) {
@@ -90,9 +94,9 @@ export const useChatStore = defineStore('chat', () => {
     return forked
   }
 
-  async function send(content: string) {
-    const convId = activeConversationId.value
-    if (!convId) return
+  function send(content: string, convId?: number) {
+    const targetId = convId ?? activeConversationId.value
+    if (!targetId) return
 
     const userMsg: ChatMessage = {
       id: -Date.now(),
@@ -101,26 +105,133 @@ export const useChatStore = defineStore('chat', () => {
       created_at: new Date().toISOString(),
     }
 
-    const cached = messageCache.get(convId) ?? []
-    messageCache.set(convId, [...cached, userMsg])
+    const cached = messageCache.get(targetId) ?? []
+    messageCache.set(targetId, [...cached, userMsg])
 
-    pending.set(convId, '')
-    streamBuffer.set(convId, '')
-    streamPhases.set(convId, 'sending')
+    pending.set(targetId, '')
+    streamBuffer.set(targetId, '')
+    streamPhases.set(targetId, 'sending')
 
-    try {
-      await tauri.sendChatMessage(convId, content, handleDelta)
-    } finally {
-      clearStream(convId)
-    }
+    // Fire and forget — multiple conversations can stream concurrently
+    tauri.sendChatMessage(targetId, content, handleDelta)
+      .then(() => reload(targetId))
+      .catch((e) => streamErrors.set(targetId, String(e)))
+      .finally(() => clearStream(targetId))
+  }
 
-    // Reload from DB — source of truth, avoids race with event delivery
-    const [msgs] = await Promise.all([
+  async function reload(convId: number) {
+    const [msgs, convs] = await Promise.all([
       tauri.listMessages(convId),
-      tauri.listConversations().then((c) => (conversations.value = c)),
+      tauri.listConversations(),
     ])
     messageCache.set(convId, msgs)
+    conversations.value = convs
   }
+
+  async function loadBranchPoints(convId: number) {
+    const points = await tauri.listBranchPoints(convId)
+    branchPoints.set(convId, points)
+  }
+
+  // --- Fork operations ---
+
+  async function editAndFork(messageId: number, newContent: string, opts: ForkOpts = {}) {
+    const convId = activeConversationId.value
+    if (!convId) return
+
+    const msgs = messageCache.get(convId) ?? []
+    const idx = msgs.findIndex((m) => m.id === messageId)
+    const parentMsg = idx > 0 ? msgs[idx - 1] : null
+
+    let forkId: number
+    if (parentMsg) {
+      const forked = await tauri.forkConversation(convId, parentMsg.id)
+      forkId = forked.id
+      conversations.value = [forked, ...conversations.value]
+    } else {
+      const conv = activeConversation.value!
+      const forked = await tauri.createConversation(conv.provider_id, conv.model)
+      forkId = forked.id
+      conversations.value = [forked, ...conversations.value]
+    }
+
+    if (!opts.background) {
+      activeConversationId.value = forkId
+      messageCache.set(forkId, await tauri.listMessages(forkId))
+    }
+
+    send(newContent, forkId)
+  }
+
+  async function forkDuplicate(messageId: number, opts: ForkOpts = {}) {
+    const convId = activeConversationId.value
+    if (!convId) return
+    const msgs = messageCache.get(convId) ?? []
+    const msg = msgs.find((m) => m.id === messageId)
+    if (!msg) return
+    await editAndFork(messageId, msg.content, opts)
+  }
+
+  async function forkSwitchModel(
+    messageId: number,
+    providerId: string,
+    model: string,
+    opts: ForkOpts = {},
+  ) {
+    const convId = activeConversationId.value
+    if (!convId) return
+
+    const msgs = messageCache.get(convId) ?? []
+    const idx = msgs.findIndex((m) => m.id === messageId)
+    if (idx < 0) return
+    const parentMsg = idx > 0 ? msgs[idx - 1] : null
+
+    let forkId: number
+    if (parentMsg) {
+      const forked = await tauri.forkConversation(convId, parentMsg.id, providerId, model)
+      forkId = forked.id
+      conversations.value = [forked, ...conversations.value]
+    } else {
+      const forked = await tauri.createConversation(providerId, model)
+      forkId = forked.id
+      conversations.value = [forked, ...conversations.value]
+    }
+
+    if (!opts.background) {
+      activeConversationId.value = forkId
+      messageCache.set(forkId, await tauri.listMessages(forkId))
+    }
+
+    send(msgs[idx]!.content, forkId)
+  }
+
+  async function forkNewThread(messageId: number, opts: ForkOpts = {}) {
+    const convId = activeConversationId.value
+    if (!convId) return
+    const msgs = messageCache.get(convId) ?? []
+    const msg = msgs.find((m) => m.id === messageId)
+    if (!msg) return
+
+    const conv = activeConversation.value!
+    const newConv = await tauri.createConversation(conv.provider_id, conv.model)
+    conversations.value = [newConv, ...conversations.value]
+
+    if (!opts.background) {
+      activeConversationId.value = newConv.id
+      messageCache.set(newConv.id, [])
+    }
+
+    send(msg.content, newConv.id)
+  }
+
+  async function unlinkFromParent(convId: number) {
+    await tauri.unlinkConversation(convId)
+    conversations.value = conversations.value.map((c) =>
+      c.id === convId ? { ...c, parent_id: null } : c,
+    )
+  }
+
+  // --- Stream internals ---
 
   function clearStream(convId: number) {
     const timer = flushTimers.get(convId)
@@ -177,12 +288,22 @@ export const useChatStore = defineStore('chat', () => {
     activeStreamText,
     activePhase,
     isStreaming,
+    streamingConversations,
+    streamErrors,
+    branchPoints,
     ensureLoaded,
     selectConversation,
     create,
     remove,
     fork,
     send,
+    reload,
+    loadBranchPoints,
+    editAndFork,
+    forkDuplicate,
+    forkSwitchModel,
+    forkNewThread,
+    unlinkFromParent,
     handleDelta,
   }
 })

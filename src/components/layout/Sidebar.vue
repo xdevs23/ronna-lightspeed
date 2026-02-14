@@ -9,10 +9,11 @@ import { useRouter, useRoute } from 'vue-router'
 import {
   Settings, Plus, PanelLeftClose, PanelLeftOpen,
   FolderOpen, ChevronRight, X, GitBranch, Circle, Trash2,
-  MessageSquare, Code2,
+  MessageSquare, Code2, MoreHorizontal, Loader2, Link2Off,
 } from 'lucide-vue-next'
 import ActionButton from '@/components/shared/ActionButton.vue'
 import ConfirmDialog from '@/components/shared/ConfirmDialog.vue'
+import ContextMenu from '@/components/shared/ContextMenu.vue'
 import type { TrackedProject, SessionInfo, Conversation } from '@/lib/types'
 
 const projects = useProjectsStore()
@@ -25,8 +26,26 @@ const route = useRoute()
 const pendingUntrack = ref<TrackedProject | null>(null)
 const pendingDelete = ref<SessionInfo | null>(null)
 const pendingDeleteConv = ref<Conversation | null>(null)
+const convMenuId = ref<number | null>(null)
 
 const isChat = computed(() => settings.mode === 'chat')
+
+const conversationTree = computed(() => {
+  const roots: Conversation[] = []
+  const childMap = new Map<number, Conversation[]>()
+
+  for (const conv of chat.conversations) {
+    if (conv.parent_id === null) {
+      roots.push(conv)
+    } else {
+      const siblings = childMap.get(conv.parent_id) ?? []
+      siblings.push(conv)
+      childMap.set(conv.parent_id, siblings)
+    }
+  }
+
+  return { roots, childMap }
+})
 
 onMounted(() => {
   projects.ensureLoaded()
@@ -87,6 +106,11 @@ async function executeDeleteConv() {
   if (!pendingDeleteConv.value) return
   await chat.remove(pendingDeleteConv.value.id)
   pendingDeleteConv.value = null
+}
+
+async function unlinkConv(conv: Conversation) {
+  await chat.unlinkFromParent(conv.id)
+  convMenuId.value = null
 }
 
 function convTitle(conv: Conversation) {
@@ -188,41 +212,129 @@ function convTitle(conv: Conversation) {
         <p class="text-[13px] text-text-muted">No conversations yet</p>
       </div>
 
-      <!-- Conversation list: expanded -->
+      <!-- Conversation list: expanded (nested tree) -->
       <template v-if="!settings.sidebarCollapsed">
-        <div
-          v-for="conv in chat.conversations"
-          :key="conv.id"
-          class="group/conv flex items-center"
-        >
-          <ActionButton
-            @click="selectConversation(conv.id)"
-            class="flex-1 flex items-center gap-2 px-2 py-2 rounded-xl text-left transition-colors duration-150 min-w-0"
-            :class="[
-              conv.id === chat.activeConversationId
-                ? 'bg-surface-hover text-text-primary'
-                : 'text-text-secondary hover:bg-surface-hover'
-            ]"
+        <div v-for="conv in conversationTree.roots" :key="conv.id" class="mb-0.5">
+          <!-- Root conversation row -->
+          <div class="group/conv flex items-center">
+            <ActionButton
+              @click="selectConversation(conv.id)"
+              class="flex-1 flex items-center gap-2 px-2 py-2 rounded-xl text-left transition-colors duration-150 min-w-0"
+              :class="[
+                conv.id === chat.activeConversationId
+                  ? 'bg-surface-hover text-text-primary'
+                  : 'text-text-secondary hover:bg-surface-hover'
+              ]"
+            >
+              <Loader2
+                v-if="chat.streamingConversations.has(conv.id)"
+                class="w-3.5 h-3.5 shrink-0 text-ronna-500 animate-spin"
+              />
+              <MessageSquare v-else class="w-3.5 h-3.5 shrink-0 text-text-muted" />
+              <span class="text-[13px] truncate" :class="!conv.title && 'italic text-text-muted'">
+                {{ convTitle(conv) }}
+              </span>
+            </ActionButton>
+            <ContextMenu
+              :open="convMenuId === conv.id"
+              @close="convMenuId = null"
+            >
+              <template #trigger>
+                <ActionButton
+                  @click.stop="convMenuId = convMenuId === conv.id ? null : conv.id"
+                  class="shrink-0 flex items-center justify-center w-5 h-5 rounded-md opacity-0 group-hover/conv:opacity-100 text-text-muted hover:text-text-secondary transition-all duration-150 mr-1"
+                  title="More options"
+                >
+                  <MoreHorizontal class="w-3 h-3" />
+                </ActionButton>
+              </template>
+              <div class="w-44 space-y-0.5">
+                <ActionButton
+                  v-if="conv.parent_id !== null"
+                  @click="unlinkConv(conv)"
+                  class="w-full flex items-center gap-2 px-2.5 py-2 rounded-xl text-[13px] text-text-secondary hover:bg-surface-hover transition-colors duration-150"
+                >
+                  <Link2Off class="w-3.5 h-3.5 text-text-muted" />
+                  Unlink from parent
+                </ActionButton>
+                <ActionButton
+                  @click="pendingDeleteConv = conv; convMenuId = null"
+                  class="w-full flex items-center gap-2 px-2.5 py-2 rounded-xl text-[13px] text-red-500 hover:bg-red-500/10 transition-colors duration-150"
+                >
+                  <Trash2 class="w-3 h-3" />
+                  Delete
+                </ActionButton>
+              </div>
+            </ContextMenu>
+          </div>
+
+          <!-- Child conversations (nested) -->
+          <div
+            v-if="conversationTree.childMap.has(conv.id)"
+            class="ml-4 pl-3 border-l border-border-subtle"
           >
-            <MessageSquare class="w-3.5 h-3.5 shrink-0 text-text-muted" />
-            <span class="text-[13px] truncate" :class="!conv.title && 'italic text-text-muted'">
-              {{ convTitle(conv) }}
-            </span>
-          </ActionButton>
-          <ActionButton
-            @click.stop="pendingDeleteConv = conv"
-            class="shrink-0 flex items-center justify-center w-5 h-5 rounded-md opacity-0 group-hover/conv:opacity-100 text-text-muted hover:text-red-500 transition-all duration-150 mr-1"
-            title="Delete conversation"
-          >
-            <Trash2 class="w-2.5 h-2.5" />
-          </ActionButton>
+            <div
+              v-for="child in conversationTree.childMap.get(conv.id)"
+              :key="child.id"
+              class="group/conv flex items-center"
+            >
+              <ActionButton
+                @click="selectConversation(child.id)"
+                class="flex-1 flex items-center gap-2 px-2 py-1.5 rounded-lg text-left transition-colors duration-150 min-w-0"
+                :class="[
+                  child.id === chat.activeConversationId
+                    ? 'bg-surface-hover text-text-primary'
+                    : 'text-text-secondary hover:bg-surface-hover'
+                ]"
+              >
+                <Loader2
+                  v-if="chat.streamingConversations.has(child.id)"
+                  class="w-3 h-3 shrink-0 text-ronna-500 animate-spin"
+                />
+                <GitBranch v-else class="w-3 h-3 shrink-0 text-text-muted" />
+                <span class="text-[13px] truncate" :class="!child.title && 'italic text-text-muted'">
+                  {{ convTitle(child) }}
+                </span>
+              </ActionButton>
+              <ContextMenu
+                :open="convMenuId === child.id"
+                @close="convMenuId = null"
+              >
+                <template #trigger>
+                  <ActionButton
+                    @click.stop="convMenuId = convMenuId === child.id ? null : child.id"
+                    class="shrink-0 flex items-center justify-center w-5 h-5 rounded-md opacity-0 group-hover/conv:opacity-100 text-text-muted hover:text-text-secondary transition-all duration-150 mr-1"
+                    title="More options"
+                  >
+                    <MoreHorizontal class="w-3 h-3" />
+                  </ActionButton>
+                </template>
+                <div class="w-44 space-y-0.5">
+                  <ActionButton
+                    @click="unlinkConv(child)"
+                    class="w-full flex items-center gap-2 px-2.5 py-2 rounded-xl text-[13px] text-text-secondary hover:bg-surface-hover transition-colors duration-150"
+                  >
+                    <Link2Off class="w-3.5 h-3.5 text-text-muted" />
+                    Unlink from parent
+                  </ActionButton>
+                  <ActionButton
+                    @click="pendingDeleteConv = child; convMenuId = null"
+                    class="w-full flex items-center gap-2 px-2.5 py-2 rounded-xl text-[13px] text-red-500 hover:bg-red-500/10 transition-colors duration-150"
+                  >
+                    <Trash2 class="w-3 h-3" />
+                    Delete
+                  </ActionButton>
+                </div>
+              </ContextMenu>
+            </div>
+          </div>
         </div>
       </template>
 
       <!-- Conversation list: collapsed (letter avatars) -->
       <template v-if="settings.sidebarCollapsed">
         <ActionButton
-          v-for="conv in chat.conversations"
+          v-for="conv in conversationTree.roots"
           :key="conv.id"
           @click="selectConversation(conv.id)"
           class="w-full flex items-center justify-center py-1"
@@ -232,7 +344,11 @@ function convTitle(conv: Conversation) {
             class="w-9 h-9 rounded-xl flex items-center justify-center text-xs font-mono font-medium transition-colors duration-150"
             :class="conv.id === chat.activeConversationId ? 'bg-surface-hover text-text-primary' : 'text-text-muted hover:bg-surface-hover hover:text-text-secondary'"
           >
-            {{ (conv.title ?? 'N').charAt(0).toUpperCase() }}
+            <Loader2
+              v-if="chat.streamingConversations.has(conv.id)"
+              class="w-3.5 h-3.5 text-ronna-500 animate-spin"
+            />
+            <span v-else>{{ (conv.title ?? 'N').charAt(0).toUpperCase() }}</span>
           </div>
         </ActionButton>
       </template>

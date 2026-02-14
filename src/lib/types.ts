@@ -157,3 +157,12 @@ export interface ChatDelta {
   status?: ChatStreamPhase
   usage?: { input_tokens: number; output_tokens: number }
 }
+
+export interface BranchPoint {
+  message_id: number
+  branch_count: number
+}
+
+export interface ForkOpts {
+  background?: boolean
+}
