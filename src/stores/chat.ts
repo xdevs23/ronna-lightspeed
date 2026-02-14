@@ -2,6 +2,7 @@ import { defineStore } from 'pinia'
 import { ref, computed, shallowReactive } from 'vue'
 import type { Conversation, ChatMessage, ChatDelta, ChatStreamPhase, BranchPoint, ForkOpts, ModelEntry } from '@/lib/types'
 import * as tauri from '@/lib/tauri'
+import { useLazyLoad } from '@/composables/useLazyLoad'
 
 const FLUSH_INTERVAL = 60
 
@@ -44,14 +45,9 @@ export const useChatStore = defineStore('chat', () => {
   const isStreaming = computed(() => activePhase.value !== null)
   const streamingConversations = computed(() => new Set(streamPhases.keys()))
 
-  let loaded = false
-
-  async function ensureLoaded() {
-    if (!loaded) {
-      conversations.value = await tauri.listConversations()
-      loaded = true
-    }
-  }
+  const { ensureLoaded } = useLazyLoad(async () => {
+    conversations.value = await tauri.listConversations()
+  })
 
   async function selectConversation(id: number) {
     activeConversationId.value = id
@@ -133,94 +129,56 @@ export const useChatStore = defineStore('chat', () => {
 
   // --- Fork operations ---
 
-  async function editAndFork(messageId: number, newContent: string, opts: ForkOpts = {}) {
-    const convId = activeConversationId.value
-    if (!convId) return
-
-    const msgs = messageCache.get(convId) ?? []
-    const idx = msgs.findIndex((m) => m.id === messageId)
-    const parentMsg = idx > 0 ? msgs[idx - 1] : null
-
-    let forkId: number
-    if (parentMsg) {
-      const forked = await tauri.forkConversation(convId, parentMsg.id)
-      forkId = forked.id
-      conversations.value = [forked, ...conversations.value]
-    } else {
-      const conv = activeConversation.value!
-      const entry: ModelEntry = { ...conv.model, id: conv.model.id }
-      const forked = await tauri.createConversation(entry)
-      forkId = forked.id
-      conversations.value = [forked, ...conversations.value]
-    }
-
-    if (!opts.background) {
-      activeConversationId.value = forkId
-      messageCache.set(forkId, await tauri.listMessages(forkId))
-    }
-
-    send(newContent, forkId)
-  }
-
-  async function forkDuplicate(messageId: number, opts: ForkOpts = {}) {
-    const convId = activeConversationId.value
-    if (!convId) return
-    const msgs = messageCache.get(convId) ?? []
-    const msg = msgs.find((m) => m.id === messageId)
-    if (!msg) return
-    await editAndFork(messageId, msg.content, opts)
-  }
-
-  async function forkSwitchModel(
-    messageId: number,
-    entry: ModelEntry,
-    opts: ForkOpts = {},
-  ) {
+  async function forkAndSend({
+    messageId,
+    content,
+    model,
+    newThread,
+    opts = {},
+  }: {
+    messageId: number
+    content?: string
+    model?: ModelEntry
+    newThread?: boolean
+    opts?: ForkOpts
+  }) {
     const convId = activeConversationId.value
     if (!convId) return
 
     const msgs = messageCache.get(convId) ?? []
     const idx = msgs.findIndex((m) => m.id === messageId)
     if (idx < 0) return
-    const parentMsg = idx > 0 ? msgs[idx - 1] : null
 
-    let forkId: number
-    if (parentMsg) {
-      const forked = await tauri.forkConversation(convId, parentMsg.id, entry)
-      forkId = forked.id
-      conversations.value = [forked, ...conversations.value]
-    } else {
-      const forked = await tauri.createConversation(entry)
-      forkId = forked.id
-      conversations.value = [forked, ...conversations.value]
-    }
+    const parentMsg = !newThread && idx > 0 ? msgs[idx - 1] : null
+
+    const forked = parentMsg
+      ? await tauri.forkConversation(convId, parentMsg.id, model)
+      : await tauri.createConversation(model ?? { ...activeConversation.value!.model })
+
+    conversations.value = [forked, ...conversations.value]
 
     if (!opts.background) {
-      activeConversationId.value = forkId
-      messageCache.set(forkId, await tauri.listMessages(forkId))
+      activeConversationId.value = forked.id
+      messageCache.set(forked.id, await tauri.listMessages(forked.id))
     }
 
-    send(msgs[idx]!.content, forkId)
+    send(content ?? msgs[idx]!.content, forked.id)
+  }
+
+  async function editAndFork(messageId: number, newContent: string, opts: ForkOpts = {}) {
+    return forkAndSend({ messageId, content: newContent, opts })
+  }
+
+  async function forkDuplicate(messageId: number, opts: ForkOpts = {}) {
+    return forkAndSend({ messageId, opts })
+  }
+
+  async function forkSwitchModel(messageId: number, entry: ModelEntry, opts: ForkOpts = {}) {
+    return forkAndSend({ messageId, model: entry, opts })
   }
 
   async function forkNewThread(messageId: number, opts: ForkOpts = {}) {
-    const convId = activeConversationId.value
-    if (!convId) return
-    const msgs = messageCache.get(convId) ?? []
-    const msg = msgs.find((m) => m.id === messageId)
-    if (!msg) return
-
-    const conv = activeConversation.value!
-    const entry: ModelEntry = { ...conv.model, id: conv.model.id }
-    const newConv = await tauri.createConversation(entry)
-    conversations.value = [newConv, ...conversations.value]
-
-    if (!opts.background) {
-      activeConversationId.value = newConv.id
-      messageCache.set(newConv.id, [])
-    }
-
-    send(msg.content, newConv.id)
+    return forkAndSend({ messageId, newThread: true, opts })
   }
 
   async function unlinkFromParent(convId: number) {
@@ -270,11 +228,7 @@ export const useChatStore = defineStore('chat', () => {
     }
 
     if (delta.done || delta.error) {
-      const timer = flushTimers.get(id)
-      if (timer) clearTimeout(timer)
-      flushTimers.delete(id)
       flush(id)
-      streamPhases.delete(id)
     }
   }
 

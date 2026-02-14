@@ -1,10 +1,12 @@
 <script setup lang="ts">
-import { ref, computed, onMounted, onBeforeUnmount, nextTick } from 'vue'
+import { ref, computed, onMounted, nextTick } from 'vue'
 import type { ModelEntry } from '@/lib/types'
 import { listAllModels, recentModels, frequentModels } from '@/lib/tauri'
+import { useDismiss } from '@/composables/useDismiss'
 import { ChevronDown, Search, Loader2, Clock, TrendingUp, Layers } from 'lucide-vue-next'
-import ActionButton from '@/components/shared/ActionButton.vue'
+import ModelRow from './ModelRow.vue'
 import VirtualList from '@/components/shared/VirtualList.vue'
+import PopoverTransition from '@/components/shared/PopoverTransition.vue'
 
 const props = defineProps<{
   selected?: ModelEntry | null
@@ -121,23 +123,13 @@ function toggle() {
   }
 }
 
+useDismiss([triggerEl, popoverEl], () => {
+  if (!props.inline) open.value = false
+})
+
 function select(entry: ModelEntry) {
   emit('select', entry)
   if (!props.inline) open.value = false
-}
-
-function onClickOutside(e: MouseEvent) {
-  if (props.inline) return
-  const target = e.target as Node
-  if (triggerEl.value?.contains(target) || popoverEl.value?.contains(target)) return
-  open.value = false
-}
-
-function onKeydown(e: KeyboardEvent) {
-  if (props.inline) return
-  if (e.key === 'Escape' && open.value) {
-    open.value = false
-  }
 }
 
 onMounted(() => {
@@ -146,13 +138,6 @@ onMounted(() => {
     loadData()
     nextTick(() => searchEl.value?.focus())
   }
-  document.addEventListener('mousedown', onClickOutside)
-  document.addEventListener('keydown', onKeydown)
-})
-
-onBeforeUnmount(() => {
-  document.removeEventListener('mousedown', onClickOutside)
-  document.removeEventListener('keydown', onKeydown)
 })
 </script>
 
@@ -191,14 +176,7 @@ onBeforeUnmount(() => {
     </button>
 
     <!-- Model list content -->
-    <Transition
-      :enter-active-class="inline ? '' : 'transition duration-150 ease-out'"
-      :enter-from-class="inline ? '' : 'opacity-0 translate-y-1 scale-[0.98]'"
-      :enter-to-class="inline ? '' : 'opacity-100 translate-y-0 scale-100'"
-      :leave-active-class="inline ? '' : 'transition duration-100 ease-in'"
-      :leave-from-class="inline ? '' : 'opacity-100 translate-y-0 scale-100'"
-      :leave-to-class="inline ? '' : 'opacity-0 translate-y-1 scale-[0.98]'"
-    >
+    <PopoverTransition :disabled="inline">
       <div
         v-if="open"
         ref="popoverEl"
@@ -236,27 +214,14 @@ onBeforeUnmount(() => {
                 <TrendingUp class="w-3 h-3 inline-block mr-1 -mt-px" />Top Picks
               </p>
               <div class="space-y-0.5">
-                <ActionButton
+                <ModelRow
                   v-for="m in topPicks"
                   :key="`pick-${m.provider_id}-${m.external_id}`"
-                  @click="select(m)"
-                  class="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-xl text-left transition-all duration-100"
-                  :class="[
-                    isSelected(m)
-                      ? 'text-text-muted'
-                      : 'text-text-secondary hover:bg-surface-hover hover:text-text-primary'
-                  ]"
-                >
-                  <div class="flex-1 min-w-0 flex items-center gap-2">
-                    <span class="text-[10px] font-semibold text-text-muted uppercase tracking-tight shrink-0">{{ m.vendor }}</span>
-                    <span class="text-[12px] font-medium truncate">{{ m.display_name }}</span>
-                    <span
-                      class="shrink-0 px-1.5 py-0.5 rounded-md text-[9px] font-medium leading-none"
-                      :class="m.badge === 'Recent' ? 'bg-sky-500/10 text-sky-600' : 'bg-amber-500/10 text-amber-600'"
-                    >{{ m.badge }}</span>
-                  </div>
-                  <span class="text-[10px] text-text-muted truncate max-w-24 shrink-0 text-right">{{ m.provider_name }}</span>
-                </ActionButton>
+                  :model="m"
+                  :selected="isSelected(m)"
+                  :badge="m.badge"
+                  @select="select(m)"
+                />
               </div>
             </div>
 
@@ -270,21 +235,7 @@ onBeforeUnmount(() => {
               </p>
               <VirtualList v-if="filtered.length > 0" :items="filtered" :item-height="30">
                 <template #default="{ item: m }: { item: ModelEntry }">
-                  <ActionButton
-                    @click="select(m)"
-                    class="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-xl text-left transition-all duration-100"
-                    :class="[
-                      isSelected(m)
-                        ? 'text-text-muted'
-                        : 'text-text-secondary hover:bg-surface-hover hover:text-text-primary'
-                    ]"
-                  >
-                    <div class="flex-1 min-w-0 flex items-center gap-2">
-                      <span class="text-[10px] font-semibold text-text-muted uppercase tracking-tight shrink-0">{{ m.vendor }}</span>
-                      <span class="text-[12px] font-medium truncate">{{ m.display_name }}</span>
-                    </div>
-                    <span class="text-[10px] text-text-muted truncate max-w-24 shrink-0 text-right">{{ m.provider_name }}</span>
-                  </ActionButton>
+                  <ModelRow :model="m" :selected="isSelected(m)" @select="select(m)" />
                 </template>
               </VirtualList>
 
@@ -302,23 +253,13 @@ onBeforeUnmount(() => {
                 <Clock class="w-3 h-3 inline-block mr-1 -mt-px" />Recents
               </p>
               <div class="space-y-0.5">
-                <ActionButton
+                <ModelRow
                   v-for="m in recents"
                   :key="`rec-${m.provider_id}-${m.external_id}`"
-                  @click="select(m)"
-                  class="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-xl text-left transition-all duration-100"
-                  :class="[
-                    isSelected(m)
-                      ? 'text-text-muted'
-                      : 'text-text-secondary hover:bg-surface-hover hover:text-text-primary'
-                  ]"
-                >
-                  <div class="flex-1 min-w-0 flex items-center gap-2">
-                    <span class="text-[10px] font-semibold text-text-muted uppercase tracking-tight shrink-0">{{ m.vendor }}</span>
-                    <span class="text-[12px] font-medium truncate">{{ m.display_name }}</span>
-                  </div>
-                  <span class="text-[10px] text-text-muted truncate max-w-24 shrink-0 text-right">{{ m.provider_name }}</span>
-                </ActionButton>
+                  :model="m"
+                  :selected="isSelected(m)"
+                  @select="select(m)"
+                />
               </div>
             </div>
 
@@ -340,21 +281,7 @@ onBeforeUnmount(() => {
               <!-- Model list (virtualized) -->
               <VirtualList v-if="allModels.length > 0" :items="allModels" :item-height="30">
                 <template #default="{ item: m }: { item: ModelEntry }">
-                  <ActionButton
-                    @click="select(m)"
-                    class="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-xl text-left transition-all duration-100"
-                    :class="[
-                      isSelected(m)
-                        ? 'text-text-muted'
-                        : 'text-text-secondary hover:bg-surface-hover hover:text-text-primary'
-                    ]"
-                  >
-                    <div class="flex-1 min-w-0 flex items-center gap-2">
-                      <span class="text-[10px] font-semibold text-text-muted uppercase tracking-tight shrink-0">{{ m.vendor }}</span>
-                      <span class="text-[12px] font-medium truncate">{{ m.display_name }}</span>
-                    </div>
-                    <span class="text-[10px] text-text-muted truncate max-w-24 shrink-0 text-right">{{ m.provider_name }}</span>
-                  </ActionButton>
+                  <ModelRow :model="m" :selected="isSelected(m)" @select="select(m)" />
                 </template>
               </VirtualList>
 
@@ -366,6 +293,6 @@ onBeforeUnmount(() => {
           </template>
         </div>
       </div>
-    </Transition>
+    </PopoverTransition>
   </div>
 </template>

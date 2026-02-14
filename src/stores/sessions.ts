@@ -2,6 +2,7 @@ import { defineStore } from 'pinia'
 import { ref, computed } from 'vue'
 import type { SessionInfo, SessionState } from '@/lib/types'
 import * as tauri from '@/lib/tauri'
+import { useLazyLoad } from '@/composables/useLazyLoad'
 
 const VALID_STATES: Set<string> = new Set<SessionState>(['draft', 'running', 'shutting_down', 'stopped'])
 
@@ -17,17 +18,10 @@ export const useSessionsStore = defineStore('sessions', () => {
     activeSessionId.value ? sessions.value.get(activeSessionId.value) ?? null : null
   )
 
-  let loaded = false
-
-  async function loadSessions() {
+  const { load: loadSessions, ensureLoaded } = useLazyLoad(async () => {
     const list = await tauri.listSessions()
     sessions.value = new Map(list.map((s) => [s.id, s]))
-    loaded = true
-  }
-
-  async function ensureLoaded() {
-    if (!loaded) await loadSessions()
-  }
+  })
 
   async function create(projectPath: string) {
     const id = await tauri.createSession(projectPath)

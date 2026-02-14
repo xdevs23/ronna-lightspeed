@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia'
-import { ref } from 'vue'
+import { ref, computed } from 'vue'
 import type { Theme, ModelEntry } from '@/lib/types'
 
 export type AppMode = 'code' | 'chat'
@@ -24,16 +24,18 @@ export const useSettingsStore = defineStore('settings', () => {
     (localStorage.getItem(STORAGE_THEME) as Theme) ?? 'system'
   )
 
-  function resolvedTheme(): 'light' | 'dark' {
-    if (theme.value === 'system') {
-      return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
-    }
+  const prefersDark = ref(
+    typeof window !== 'undefined'
+      && window.matchMedia('(prefers-color-scheme: dark)').matches,
+  )
+
+  const resolvedTheme = computed<'light' | 'dark'>(() => {
+    if (theme.value === 'system') return prefersDark.value ? 'dark' : 'light'
     return theme.value
-  }
+  })
 
   function applyTheme() {
-    const resolved = resolvedTheme()
-    document.documentElement.classList.toggle('dark', resolved === 'dark')
+    document.documentElement.classList.toggle('dark', resolvedTheme.value === 'dark')
   }
 
   function setTheme(t: Theme) {
@@ -46,13 +48,13 @@ export const useSettingsStore = defineStore('settings', () => {
     if (theme.value !== 'system') {
       setTheme('system')
     } else {
-      const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches
-      setTheme(prefersDark ? 'light' : 'dark')
+      setTheme(prefersDark.value ? 'light' : 'dark')
     }
   }
 
   if (typeof window !== 'undefined') {
-    window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
+    window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', (e) => {
+      prefersDark.value = e.matches
       if (theme.value === 'system') applyTheme()
     })
   }

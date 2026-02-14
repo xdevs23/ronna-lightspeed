@@ -2,6 +2,7 @@
 import { ref } from 'vue'
 import { GitBranch, ChevronDown } from 'lucide-vue-next'
 import ActionButton from '@/components/shared/ActionButton.vue'
+import { useDismiss } from '@/composables/useDismiss'
 
 const props = defineProps<{
   modelValue: string
@@ -13,6 +14,9 @@ const emit = defineEmits<{
 }>()
 
 const open = ref(false)
+const pickerEl = ref<HTMLElement>()
+
+useDismiss(pickerEl, () => { open.value = false })
 
 function select(branch: string) {
   emit('update:modelValue', branch)
@@ -21,7 +25,7 @@ function select(branch: string) {
 </script>
 
 <template>
-  <div class="relative">
+  <div ref="pickerEl" class="relative">
     <ActionButton
       @click="open = !open"
       class="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-border bg-bg text-xs font-mono font-medium text-text-secondary hover:border-border transition-colors duration-150"

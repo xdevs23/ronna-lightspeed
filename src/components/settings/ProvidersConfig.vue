@@ -4,6 +4,8 @@ import type { ModelProvider, ProviderType } from '@/lib/types'
 import { listProviders, saveProvider, deleteProvider } from '@/lib/tauri'
 import { X, Plus, Trash2, Server, ChevronDown, Check } from 'lucide-vue-next'
 import ActionButton from '@/components/shared/ActionButton.vue'
+import PopoverTransition from '@/components/shared/PopoverTransition.vue'
+import ModalTransition from '@/components/shared/ModalTransition.vue'
 
 const providers = ref<ModelProvider[]>([])
 const editing = ref<ModelProvider | null>(null)
@@ -144,27 +146,8 @@ function mask(key: string): string {
     </ActionButton>
 
     <!-- Modal -->
-    <Teleport to="body">
-      <Transition
-        enter-active-class="duration-200"
-        enter-from-class="opacity-0"
-        enter-to-class="opacity-100"
-        leave-active-class="duration-150"
-        leave-from-class="opacity-100"
-        leave-to-class="opacity-0"
-      >
-        <div v-if="editing" class="fixed inset-0 z-50 flex items-center justify-center">
-          <div class="absolute inset-0 bg-black/40 backdrop-blur-sm" @click="cancelEdit" />
-
-          <Transition
-            enter-active-class="duration-200 ease-out"
-            enter-from-class="opacity-0 scale-95"
-            enter-to-class="opacity-100 scale-100"
-            leave-active-class="duration-150 ease-in"
-            leave-from-class="opacity-100 scale-100"
-            leave-to-class="opacity-0 scale-95"
-          >
-            <div v-if="editing" class="relative w-full max-w-md rounded-3xl bg-surface-raised shadow-2xl ring-1 ring-border p-6 space-y-5">
+    <ModalTransition :open="!!editing" @close="cancelEdit">
+      <div class="relative w-full max-w-md rounded-3xl bg-surface-raised shadow-2xl ring-1 ring-border p-6 space-y-5">
               <!-- Header -->
               <div class="flex items-center justify-between">
                 <h2 class="text-lg font-semibold text-text-primary">
@@ -197,14 +180,7 @@ function mask(key: string): string {
                     />
                   </ActionButton>
 
-                  <Transition
-                    enter-active-class="duration-150 ease-out"
-                    enter-from-class="opacity-0 -translate-y-1"
-                    enter-to-class="opacity-100 translate-y-0"
-                    leave-active-class="duration-100 ease-in"
-                    leave-from-class="opacity-100 translate-y-0"
-                    leave-to-class="opacity-0 -translate-y-1"
-                  >
+                  <PopoverTransition origin="bottom">
                     <div v-if="vendorOpen" class="absolute z-10 left-0 right-0 mt-1.5 rounded-xl bg-surface-raised shadow-xl ring-1 ring-border overflow-hidden">
                       <ActionButton
                         v-for="pt in PROVIDER_VENDORS"
@@ -227,7 +203,7 @@ function mask(key: string): string {
                         />
                       </ActionButton>
                     </div>
-                  </Transition>
+                  </PopoverTransition>
                 </div>
 
                 <div>
@@ -280,10 +256,7 @@ function mask(key: string): string {
                   {{ isNew ? 'Add' : 'Save' }}
                 </ActionButton>
               </div>
-            </div>
-          </Transition>
-        </div>
-      </Transition>
-    </Teleport>
+      </div>
+    </ModalTransition>
   </div>
 </template>

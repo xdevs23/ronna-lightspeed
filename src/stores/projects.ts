@@ -2,6 +2,7 @@ import { defineStore } from 'pinia'
 import { ref, computed } from 'vue'
 import type { TrackedProject } from '@/lib/types'
 import * as tauri from '@/lib/tauri'
+import { useLazyLoad } from '@/composables/useLazyLoad'
 
 export const useProjectsStore = defineStore('projects', () => {
   const projects = ref<TrackedProject[]>([])
@@ -25,16 +26,9 @@ export const useProjectsStore = defineStore('projects', () => {
     expandedIds.value = next
   }
 
-  let loaded = false
-
-  async function load() {
+  const { load, ensureLoaded } = useLazyLoad(async () => {
     projects.value = await tauri.listProjects()
-    loaded = true
-  }
-
-  async function ensureLoaded() {
-    if (!loaded) await load()
-  }
+  })
 
   async function add(path: string) {
     const name = path.split('/').pop() ?? path

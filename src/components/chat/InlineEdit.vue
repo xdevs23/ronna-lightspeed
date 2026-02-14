@@ -1,6 +1,8 @@
 <script setup lang="ts">
-import { ref, onMounted, onBeforeUnmount, nextTick } from 'vue'
+import { ref, onMounted, nextTick } from 'vue'
 import { Check, X } from 'lucide-vue-next'
+import { useShiftKey } from '@/composables/useShiftKey'
+import { useAutoResize } from '@/composables/useAutoResize'
 import ActionButton from '@/components/shared/ActionButton.vue'
 
 const props = defineProps<{
@@ -14,7 +16,8 @@ const emit = defineEmits<{
 
 const text = ref(props.content)
 const textareaEl = ref<HTMLTextAreaElement>()
-const shiftHeld = ref(false)
+const shiftHeld = useShiftKey()
+const autoResize = useAutoResize(textareaEl, 300)
 
 function onKeydown(e: KeyboardEvent) {
   if (e.key === 'Enter' && !e.shiftKey) {
@@ -32,33 +35,11 @@ function submit() {
   emit('submit', trimmed, shiftHeld.value)
 }
 
-function autoResize() {
-  const el = textareaEl.value
-  if (!el) return
-  el.style.height = 'auto'
-  el.style.height = Math.min(el.scrollHeight, 300) + 'px'
-}
-
-function trackShift(e: KeyboardEvent) {
-  if (e.key === 'Shift') shiftHeld.value = true
-}
-
-function releaseShift(e: KeyboardEvent) {
-  if (e.key === 'Shift') shiftHeld.value = false
-}
-
 onMounted(() => {
   nextTick(() => {
     textareaEl.value?.focus()
     autoResize()
   })
-  window.addEventListener('keydown', trackShift)
-  window.addEventListener('keyup', releaseShift)
-})
-
-onBeforeUnmount(() => {
-  window.removeEventListener('keydown', trackShift)
-  window.removeEventListener('keyup', releaseShift)
 })
 </script>
 

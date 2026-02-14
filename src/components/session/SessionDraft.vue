@@ -4,6 +4,7 @@ import { ref, computed, watch } from 'vue'
 import { listBranches, listProfiles } from '@/lib/tauri'
 import { GitBranch, ChevronDown, Check, Loader2, ArrowUp } from 'lucide-vue-next'
 import ActionButton from '@/components/shared/ActionButton.vue'
+import PopoverTransition from '@/components/shared/PopoverTransition.vue'
 
 const DEFAULT_PROFILE = 'pair'
 const DEFAULT_BRANCHES = ['main', 'master'] as const
@@ -127,14 +128,7 @@ async function submit() {
             />
           </ActionButton>
 
-          <Transition
-            enter-active-class="duration-150 ease-out"
-            enter-from-class="opacity-0 -translate-y-1 scale-[0.98]"
-            enter-to-class="opacity-100 translate-y-0 scale-100"
-            leave-active-class="duration-100 ease-in"
-            leave-from-class="opacity-100 translate-y-0 scale-100"
-            leave-to-class="opacity-0 -translate-y-1 scale-[0.98]"
-          >
+          <PopoverTransition origin="bottom">
             <div
               v-if="branchOpen"
               class="absolute z-10 left-0 bottom-full mb-2 min-w-48 rounded-2xl bg-surface-raised shadow-xl ring-1 ring-border overflow-hidden max-h-56 overflow-y-auto"
@@ -150,7 +144,7 @@ async function submit() {
                 <Check v-if="branch === b" class="w-4 h-4 shrink-0 text-ronna-500" />
               </ActionButton>
             </div>
-          </Transition>
+          </PopoverTransition>
         </div>
 
         <!-- Loading branches -->

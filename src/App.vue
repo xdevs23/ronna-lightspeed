@@ -7,7 +7,6 @@ import StatusBar from '@/components/layout/StatusBar.vue'
 import { useProjectsStore } from '@/stores/projects'
 import { useSessionsStore } from '@/stores/sessions'
 import { useAgentsStore } from '@/stores/agents'
-import { useSettingsStore } from '@/stores/settings'
 import * as tauri from '@/lib/tauri'
 import type { UnlistenFn } from '@tauri-apps/api/event'
 
@@ -15,7 +14,6 @@ const route = useRoute()
 const projectsStore = useProjectsStore()
 const sessions = useSessionsStore()
 const agents = useAgentsStore()
-const _settings = useSettingsStore()
 
 const isSettings = computed(() => route.path === '/settings')
 

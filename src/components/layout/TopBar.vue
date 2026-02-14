@@ -20,7 +20,7 @@ const activeAgents = computed(() => {
 })
 
 const themeIcon = computed(() => {
-  return settings.resolvedTheme() === 'dark' ? 'moon' : 'sun'
+  return settings.resolvedTheme === 'dark' ? 'moon' : 'sun'
 })
 
 const isAuto = computed(() => settings.theme === 'system')

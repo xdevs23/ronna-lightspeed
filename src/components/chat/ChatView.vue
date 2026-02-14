@@ -4,6 +4,7 @@ import { useChatStore } from '@/stores/chat'
 import { useSettingsStore } from '@/stores/settings'
 import { renderMarkdown } from '@/lib/markdown'
 import type { ModelEntry } from '@/lib/types'
+import { useAutoResize } from '@/composables/useAutoResize'
 import { SendHorizontal, Loader2, AlertCircle, Sparkles, GitBranch } from 'lucide-vue-next'
 import ActionButton from '@/components/shared/ActionButton.vue'
 import ModelPicker from './ModelPicker.vue'
@@ -16,6 +17,7 @@ const settings = useSettingsStore()
 
 const input = ref('')
 const inputEl = ref<HTMLTextAreaElement>()
+const autoResize = useAutoResize(inputEl, 200)
 const scrollEl = ref<HTMLDivElement>()
 const editingMessageId = ref<number | null>(null)
 const forkMenuMessageId = ref<number | null>(null)
@@ -103,13 +105,6 @@ function onKeydown(e: KeyboardEvent) {
     e.preventDefault()
     send()
   }
-}
-
-function autoResize() {
-  const el = inputEl.value
-  if (!el) return
-  el.style.height = 'auto'
-  el.style.height = Math.min(el.scrollHeight, 200) + 'px'
 }
 
 function startEdit(messageId: number) {

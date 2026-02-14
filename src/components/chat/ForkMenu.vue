@@ -2,8 +2,11 @@
 import { ref, onMounted, onBeforeUnmount } from 'vue'
 import { Copy, RefreshCw, Plus, ChevronLeft } from 'lucide-vue-next'
 import type { ForkOpts, ModelEntry } from '@/lib/types'
+import { useShiftKey } from '@/composables/useShiftKey'
+import { useDismiss } from '@/composables/useDismiss'
 import ModelPicker from './ModelPicker.vue'
 import ActionButton from '@/components/shared/ActionButton.vue'
+import PopoverTransition from '@/components/shared/PopoverTransition.vue'
 
 const props = defineProps<{
   open: boolean
@@ -19,7 +22,9 @@ const emit = defineEmits<{
 
 const showModelPicker = ref(false)
 const menuEl = ref<HTMLElement>()
-const shiftHeld = ref(false)
+const shiftHeld = useShiftKey()
+
+useDismiss(menuEl, () => { showModelPicker.value = false; emit('close') }, { escape: false })
 
 function forkOpts(): ForkOpts {
   return { background: shiftHeld.value }
@@ -45,13 +50,6 @@ function onModelSelect(entry: ModelEntry) {
   emit('close')
 }
 
-function onClickOutside(e: MouseEvent) {
-  if (menuEl.value && !menuEl.value.contains(e.target as Node)) {
-    showModelPicker.value = false
-    emit('close')
-  }
-}
-
 function onEscape(e: KeyboardEvent) {
   if (e.key === 'Escape') {
     if (showModelPicker.value) {
@@ -62,38 +60,17 @@ function onEscape(e: KeyboardEvent) {
   }
 }
 
-function trackShift(e: KeyboardEvent) {
-  if (e.key === 'Shift') shiftHeld.value = true
-}
-
-function releaseShift(e: KeyboardEvent) {
-  if (e.key === 'Shift') shiftHeld.value = false
-}
-
 onMounted(() => {
-  document.addEventListener('mousedown', onClickOutside)
   document.addEventListener('keydown', onEscape)
-  window.addEventListener('keydown', trackShift)
-  window.addEventListener('keyup', releaseShift)
 })
 
 onBeforeUnmount(() => {
-  document.removeEventListener('mousedown', onClickOutside)
   document.removeEventListener('keydown', onEscape)
-  window.removeEventListener('keydown', trackShift)
-  window.removeEventListener('keyup', releaseShift)
 })
 </script>
 
 <template>
-  <Transition
-    enter-active-class="transition duration-150 ease-out"
-    enter-from-class="opacity-0 translate-y-1 scale-[0.98]"
-    enter-to-class="opacity-100 translate-y-0 scale-100"
-    leave-active-class="transition duration-100 ease-in"
-    leave-from-class="opacity-100 translate-y-0 scale-100"
-    leave-to-class="opacity-0 translate-y-1 scale-[0.98]"
-  >
+  <PopoverTransition>
     <div
       v-if="open"
       ref="menuEl"
@@ -161,5 +138,5 @@ onBeforeUnmount(() => {
         </div>
       </div>
     </div>
-  </Transition>
+  </PopoverTransition>
 </template>
