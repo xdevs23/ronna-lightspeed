@@ -127,7 +127,8 @@ export interface SessionProfile {
 export type Theme = 'light' | 'dark' | 'system'
 
 export interface Conversation {
-  id: string
+  id: number
+  parent_id: number | null
   title: string | null
   provider_id: string
   model: string
@@ -135,8 +136,7 @@ export interface Conversation {
 }
 
 export interface ChatMessage {
-  id: string
-  conversation_id: string
+  id: number
   role: 'user' | 'assistant' | 'system'
   content: string
   created_at: string
@@ -150,7 +150,7 @@ export interface ModelInfo {
 export type ChatStreamPhase = 'sending' | 'waiting' | 'responding'
 
 export interface ChatDelta {
-  conversation_id: string
+  conversation_id: number
   text?: string
   done?: boolean
   error?: string

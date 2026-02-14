@@ -162,13 +162,12 @@ fn create_conversation(
     model: String,
     store: tauri::State<'_, Store>,
 ) -> Result<Conversation, String> {
-    let id = uuid::Uuid::new_v4().to_string();
-    store
-        .create_conversation(&id, &provider_id, &model)
+    let id = store
+        .create_conversation(&provider_id, &model)
         .map_err(|e| e.to_string())?;
 
     store
-        .find_conversation(&id)
+        .find_conversation(id)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "conversation not found after creation".into())
 }
@@ -180,52 +179,67 @@ fn list_conversations(store: tauri::State<'_, Store>) -> Result<Vec<Conversation
 
 #[tauri::command]
 fn delete_conversation(
-    conversation_id: String,
+    conversation_id: i64,
     store: tauri::State<'_, Store>,
 ) -> Result<(), String> {
     store
-        .delete_conversation(&conversation_id)
+        .delete_conversation(conversation_id)
         .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 fn list_messages(
-    conversation_id: String,
+    conversation_id: i64,
     store: tauri::State<'_, Store>,
 ) -> Result<Vec<ChatMessage>, String> {
     store
-        .list_messages(&conversation_id)
+        .list_messages(conversation_id)
         .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
+fn fork_conversation(
+    conversation_id: i64,
+    message_id: i64,
+    store: tauri::State<'_, Store>,
+) -> Result<Conversation, String> {
+    let fork_id = store
+        .fork_conversation(conversation_id, message_id)
+        .map_err(|e| e.to_string())?;
+
+    store
+        .find_conversation(fork_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "forked conversation not found after creation".into())
+}
+
+#[tauri::command]
 async fn send_chat_message(
-    conversation_id: String,
+    conversation_id: i64,
     content: String,
     on_delta: tauri::ipc::Channel<serde_json::Value>,
     store: tauri::State<'_, Store>,
-) -> Result<String, String> {
+) -> Result<i64, String> {
     tracing::info!(conversation_id, content_len = content.len(), "chat message received");
 
+    // Auto-title from first user message (check before inserting)
+    let is_first = store
+        .message_count(conversation_id)
+        .map_err(|e| e.to_string())? == 0;
+
     // Insert user message
-    let user_msg_id = uuid::Uuid::new_v4().to_string();
     store
-        .insert_message(&user_msg_id, &conversation_id, "user", &content)
+        .insert_message(conversation_id, "user", &content)
         .map_err(|e| e.to_string())?;
 
-    // Auto-title from first user message
-    let msg_count = store
-        .list_messages(&conversation_id)
-        .map_err(|e| e.to_string())?
-        .len();
-    if msg_count == 1 {
+    if is_first {
         let title: String = content.chars().take(60).collect();
-        let _ = store.update_conversation_title(&conversation_id, title.trim());
+        let _ = store.update_conversation_title(conversation_id, title.trim());
     }
 
     // Load conversation config
     let conv = store
-        .find_conversation(&conversation_id)
+        .find_conversation(conversation_id)
         .map_err(|e| e.to_string())?
         .ok_or("conversation not found")?;
 
@@ -238,7 +252,7 @@ async fn send_chat_message(
 
     // Build message history
     let db_messages = store
-        .list_messages(&conversation_id)
+        .list_messages(conversation_id)
         .map_err(|e| e.to_string())?;
 
     let llm_messages: Vec<llm::types::Message> = db_messages
@@ -310,17 +324,18 @@ async fn send_chat_message(
     }
 
     // Store assistant response (even partial on error)
-    let assistant_msg_id = uuid::Uuid::new_v4().to_string();
-    if !full_text.is_empty() {
+    let assistant_msg_id = if !full_text.is_empty() {
         tracing::info!(
             conversation_id,
             response_len = full_text.len(),
             "chat response stored"
         );
         store
-            .insert_message(&assistant_msg_id, &conversation_id, "assistant", &full_text)
-            .map_err(|e| e.to_string())?;
-    }
+            .insert_message(conversation_id, "assistant", &full_text)
+            .map_err(|e| e.to_string())?
+    } else {
+        0
+    };
 
     Ok(assistant_msg_id)
 }
@@ -397,6 +412,7 @@ pub fn run() {
             delete_conversation,
             list_messages,
             send_chat_message,
+            fork_conversation,
             log_frontend,
         ])
         .run(tauri::generate_context!())

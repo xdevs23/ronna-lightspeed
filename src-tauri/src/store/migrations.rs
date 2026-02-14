@@ -42,6 +42,37 @@ const MIGRATIONS: &[&str] = &[
     );
 
     CREATE INDEX idx_messages_conversation ON messages(conversation_id, created_at);",
+    // v3: conversation branching — junction table model with integer IDs
+    // Messages become standalone entities shared across conversations via chat_messages.
+    // DB wipe required for this migration (drop + recreate).
+    "DROP TABLE IF EXISTS messages;
+    DROP TABLE IF EXISTS conversations;
+
+    CREATE TABLE conversations (
+        id          INTEGER PRIMARY KEY,
+        parent_id   INTEGER REFERENCES conversations(id) ON DELETE SET NULL,
+        title       TEXT,
+        provider_id TEXT NOT NULL,
+        model       TEXT NOT NULL,
+        created_at  TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE INDEX idx_conversations_parent ON conversations(parent_id);
+
+    CREATE TABLE messages (
+        id         INTEGER PRIMARY KEY,
+        role       TEXT NOT NULL,
+        content    TEXT NOT NULL,
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE chat_messages (
+        id         INTEGER PRIMARY KEY,
+        chat_id    INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE
+    );
+
+    CREATE INDEX idx_chat_messages_chat ON chat_messages(chat_id);",
 ];
 
 pub fn run(conn: &Connection) -> rusqlite::Result<()> {

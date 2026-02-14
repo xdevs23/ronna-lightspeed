@@ -7,14 +7,14 @@ const FLUSH_INTERVAL = 60
 
 export const useChatStore = defineStore('chat', () => {
   const conversations = ref<Conversation[]>([])
-  const activeConversationId = ref<string | null>(null)
-  const messageCache = shallowReactive(new Map<string, ChatMessage[]>())
-  const streamBuffer = shallowReactive(new Map<string, string>())
-  const streamPhases = shallowReactive(new Map<string, ChatStreamPhase>())
+  const activeConversationId = ref<number | null>(null)
+  const messageCache = shallowReactive(new Map<number, ChatMessage[]>())
+  const streamBuffer = shallowReactive(new Map<number, string>())
+  const streamPhases = shallowReactive(new Map<number, ChatStreamPhase>())
 
   // Non-reactive accumulator — deltas land here without triggering renders
-  const pending = new Map<string, string>()
-  const flushTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  const pending = new Map<number, string>()
+  const flushTimers = new Map<number, ReturnType<typeof setTimeout>>()
 
   const activeConversation = computed(() =>
     activeConversationId.value
@@ -51,7 +51,7 @@ export const useChatStore = defineStore('chat', () => {
     }
   }
 
-  async function selectConversation(id: string) {
+  async function selectConversation(id: number) {
     activeConversationId.value = id
     if (!messageCache.has(id)) {
       const msgs = await tauri.listMessages(id)
@@ -67,19 +67,27 @@ export const useChatStore = defineStore('chat', () => {
     return conv
   }
 
-  async function remove(conversationId: string) {
+  async function remove(conversationId: number) {
     await tauri.deleteConversation(conversationId)
     conversations.value = conversations.value.filter((c) => c.id !== conversationId)
     messageCache.delete(conversationId)
-    const timer = flushTimers.get(conversationId)
-    if (timer) clearTimeout(timer)
-    flushTimers.delete(conversationId)
-    pending.delete(conversationId)
-    streamBuffer.delete(conversationId)
-    streamPhases.delete(conversationId)
+    clearStream(conversationId)
     if (activeConversationId.value === conversationId) {
       activeConversationId.value = conversations.value[0]?.id ?? null
     }
+  }
+
+  async function fork(messageId: number) {
+    const convId = activeConversationId.value
+    if (!convId) return null
+
+    const forked = await tauri.forkConversation(convId, messageId)
+    conversations.value = [forked, ...conversations.value]
+    activeConversationId.value = forked.id
+
+    const msgs = await tauri.listMessages(forked.id)
+    messageCache.set(forked.id, msgs)
+    return forked
   }
 
   async function send(content: string) {
@@ -87,8 +95,7 @@ export const useChatStore = defineStore('chat', () => {
     if (!convId) return
 
     const userMsg: ChatMessage = {
-      id: crypto.randomUUID(),
-      conversation_id: convId,
+      id: -Date.now(),
       role: 'user',
       content,
       created_at: new Date().toISOString(),
@@ -104,12 +111,7 @@ export const useChatStore = defineStore('chat', () => {
     try {
       await tauri.sendChatMessage(convId, content, handleDelta)
     } finally {
-      const timer = flushTimers.get(convId)
-      if (timer) clearTimeout(timer)
-      flushTimers.delete(convId)
-      pending.delete(convId)
-      streamPhases.delete(convId)
-      streamBuffer.delete(convId)
+      clearStream(convId)
     }
 
     // Reload from DB — source of truth, avoids race with event delivery
@@ -120,7 +122,16 @@ export const useChatStore = defineStore('chat', () => {
     messageCache.set(convId, msgs)
   }
 
-  function flush(convId: string) {
+  function clearStream(convId: number) {
+    const timer = flushTimers.get(convId)
+    if (timer) clearTimeout(timer)
+    flushTimers.delete(convId)
+    pending.delete(convId)
+    streamPhases.delete(convId)
+    streamBuffer.delete(convId)
+  }
+
+  function flush(convId: number) {
     flushTimers.delete(convId)
     const text = pending.get(convId)
     if (text !== undefined) {
@@ -128,7 +139,7 @@ export const useChatStore = defineStore('chat', () => {
     }
   }
 
-  function scheduleFlush(convId: string) {
+  function scheduleFlush(convId: number) {
     if (!flushTimers.has(convId)) {
       flushTimers.set(convId, setTimeout(() => flush(convId), FLUSH_INTERVAL))
     }
@@ -170,6 +181,7 @@ export const useChatStore = defineStore('chat', () => {
     selectConversation,
     create,
     remove,
+    fork,
     send,
     handleDelta,
   }

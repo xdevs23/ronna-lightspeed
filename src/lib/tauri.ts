@@ -88,21 +88,24 @@ export const createConversation = (providerId: string, model: string) =>
 export const listConversations = () =>
   invoke<Conversation[]>('list_conversations')
 
-export const deleteConversation = (conversationId: string) =>
+export const deleteConversation = (conversationId: number) =>
   invoke<void>('delete_conversation', { conversationId })
 
-export const listMessages = (conversationId: string) =>
+export const listMessages = (conversationId: number) =>
   invoke<ChatMessage[]>('list_messages', { conversationId })
 
 export function sendChatMessage(
-  conversationId: string,
+  conversationId: number,
   content: string,
   onDelta: (delta: ChatDelta) => void,
-): Promise<string> {
+): Promise<number> {
   const channel = new Channel<ChatDelta>()
   channel.onmessage = onDelta
-  return invoke<string>('send_chat_message', { conversationId, content, onDelta: channel })
+  return invoke<number>('send_chat_message', { conversationId, content, onDelta: channel })
 }
+
+export const forkConversation = (conversationId: number, messageId: number) =>
+  invoke<Conversation>('fork_conversation', { conversationId, messageId })
 
 // --- Escalation commands ---
 

@@ -337,33 +337,32 @@ impl Store {
 
     pub fn create_conversation(
         &self,
-        id: &str,
         provider_id: &str,
         model: &str,
-    ) -> Result<(), StoreError> {
+    ) -> Result<i64, StoreError> {
         let conn = self.conn()?;
         conn.execute(
-            "INSERT INTO conversations (id, provider_id, model) VALUES (?1, ?2, ?3)",
-            (id, provider_id, model),
+            "INSERT INTO conversations (provider_id, model) VALUES (?1, ?2)",
+            (provider_id, model),
         )?;
-        Ok(())
+        Ok(conn.last_insert_rowid())
     }
 
-    pub fn find_conversation(&self, id: &str) -> Result<Option<Conversation>, StoreError> {
+    pub fn find_conversation(&self, id: i64) -> Result<Option<Conversation>, StoreError> {
         let conn = self.conn()?;
-        let mut stmt = conn.prepare(
-            "SELECT id, title, provider_id, model, created_at
-             FROM conversations WHERE id = ?1",
-        )?;
-
-        let result = stmt
+        let result = conn
+            .prepare(
+                "SELECT id, parent_id, title, provider_id, model, created_at
+                 FROM conversations WHERE id = ?1",
+            )?
             .query_row([id], |row| {
                 Ok(Conversation {
                     id: row.get(0)?,
-                    title: row.get(1)?,
-                    provider_id: row.get(2)?,
-                    model: row.get(3)?,
-                    created_at: row.get(4)?,
+                    parent_id: row.get(1)?,
+                    title: row.get(2)?,
+                    provider_id: row.get(3)?,
+                    model: row.get(4)?,
+                    created_at: row.get(5)?,
                 })
             })
             .optional()?;
@@ -374,7 +373,7 @@ impl Store {
     pub fn list_conversations(&self) -> Result<Vec<Conversation>, StoreError> {
         let conn = self.conn()?;
         let mut stmt = conn.prepare(
-            "SELECT id, title, provider_id, model, created_at
+            "SELECT id, parent_id, title, provider_id, model, created_at
              FROM conversations ORDER BY created_at DESC",
         )?;
 
@@ -382,10 +381,11 @@ impl Store {
             .query_map([], |row| {
                 Ok(Conversation {
                     id: row.get(0)?,
-                    title: row.get(1)?,
-                    provider_id: row.get(2)?,
-                    model: row.get(3)?,
-                    created_at: row.get(4)?,
+                    parent_id: row.get(1)?,
+                    title: row.get(2)?,
+                    provider_id: row.get(3)?,
+                    model: row.get(4)?,
+                    created_at: row.get(5)?,
                 })
             })?
             .filter_map(|r| {
@@ -397,7 +397,34 @@ impl Store {
         Ok(rows)
     }
 
-    pub fn update_conversation_title(&self, id: &str, title: &str) -> Result<(), StoreError> {
+    pub fn list_branches(&self, parent_id: i64) -> Result<Vec<Conversation>, StoreError> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, parent_id, title, provider_id, model, created_at
+             FROM conversations WHERE parent_id = ?1 ORDER BY created_at",
+        )?;
+
+        let rows = stmt
+            .query_map([parent_id], |row| {
+                Ok(Conversation {
+                    id: row.get(0)?,
+                    parent_id: row.get(1)?,
+                    title: row.get(2)?,
+                    provider_id: row.get(3)?,
+                    model: row.get(4)?,
+                    created_at: row.get(5)?,
+                })
+            })?
+            .filter_map(|r| {
+                r.map_err(|e| warn!(error = %e, "skipping corrupted conversation row"))
+                    .ok()
+            })
+            .collect();
+
+        Ok(rows)
+    }
+
+    pub fn update_conversation_title(&self, id: i64, title: &str) -> Result<(), StoreError> {
         let conn = self.conn()?;
         conn.execute(
             "UPDATE conversations SET title = ?1 WHERE id = ?2",
@@ -406,7 +433,7 @@ impl Store {
         Ok(())
     }
 
-    pub fn delete_conversation(&self, id: &str) -> Result<(), StoreError> {
+    pub fn delete_conversation(&self, id: i64) -> Result<(), StoreError> {
         let conn = self.conn()?;
         conn.execute("DELETE FROM conversations WHERE id = ?1", [id])?;
         Ok(())
@@ -416,34 +443,40 @@ impl Store {
 
     pub fn insert_message(
         &self,
-        id: &str,
-        conversation_id: &str,
+        chat_id: i64,
         role: &str,
         content: &str,
-    ) -> Result<(), StoreError> {
+    ) -> Result<i64, StoreError> {
         let conn = self.conn()?;
         conn.execute(
-            "INSERT INTO messages (id, conversation_id, role, content) VALUES (?1, ?2, ?3, ?4)",
-            (id, conversation_id, role, content),
+            "INSERT INTO messages (role, content) VALUES (?1, ?2)",
+            (role, content),
         )?;
-        Ok(())
+        let message_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO chat_messages (chat_id, message_id) VALUES (?1, ?2)",
+            (chat_id, message_id),
+        )?;
+        Ok(message_id)
     }
 
-    pub fn list_messages(&self, conversation_id: &str) -> Result<Vec<ChatMessage>, StoreError> {
+    pub fn list_messages(&self, chat_id: i64) -> Result<Vec<ChatMessage>, StoreError> {
         let conn = self.conn()?;
         let mut stmt = conn.prepare(
-            "SELECT id, conversation_id, role, content, created_at
-             FROM messages WHERE conversation_id = ?1 ORDER BY created_at",
+            "SELECT m.id, m.role, m.content, m.created_at
+             FROM chat_messages cm
+             JOIN messages m ON m.id = cm.message_id
+             WHERE cm.chat_id = ?1
+             ORDER BY cm.id",
         )?;
 
         let rows = stmt
-            .query_map([conversation_id], |row| {
+            .query_map([chat_id], |row| {
                 Ok(ChatMessage {
                     id: row.get(0)?,
-                    conversation_id: row.get(1)?,
-                    role: row.get(2)?,
-                    content: row.get(3)?,
-                    created_at: row.get(4)?,
+                    role: row.get(1)?,
+                    content: row.get(2)?,
+                    created_at: row.get(3)?,
                 })
             })?
             .filter_map(|r| {
@@ -453,6 +486,71 @@ impl Store {
             .collect();
 
         Ok(rows)
+    }
+
+    pub fn message_count(&self, chat_id: i64) -> Result<usize, StoreError> {
+        let conn = self.conn()?;
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM chat_messages WHERE chat_id = ?1",
+            [chat_id],
+            |row| row.get(0),
+        )?;
+        Ok(count as usize)
+    }
+
+    // --- Forking ---
+
+    pub fn fork_conversation(
+        &self,
+        source_id: i64,
+        up_to_message_id: i64,
+    ) -> Result<i64, StoreError> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+
+        // Copy provider/model from source
+        let (provider_id, model): (String, String) = tx.query_row(
+            "SELECT provider_id, model FROM conversations WHERE id = ?1",
+            [source_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+
+        // Create the fork
+        tx.execute(
+            "INSERT INTO conversations (parent_id, provider_id, model) VALUES (?1, ?2, ?3)",
+            (source_id, &provider_id, &model),
+        )?;
+        let fork_id = tx.last_insert_rowid();
+
+        // Find the junction row cutoff: the chat_messages.id for the target message in source
+        let cutoff: i64 = tx.query_row(
+            "SELECT id FROM chat_messages WHERE chat_id = ?1 AND message_id = ?2",
+            (source_id, up_to_message_id),
+            |row| row.get(0),
+        )?;
+
+        // Copy junction rows up to (and including) the cutoff
+        tx.execute(
+            "INSERT INTO chat_messages (chat_id, message_id)
+             SELECT ?1, message_id FROM chat_messages
+             WHERE chat_id = ?2 AND id <= ?3
+             ORDER BY id",
+            (fork_id, source_id, cutoff),
+        )?;
+
+        tx.commit()?;
+        Ok(fork_id)
+    }
+
+    // --- Cleanup ---
+
+    pub fn gc_orphan_messages(&self) -> Result<u64, StoreError> {
+        let conn = self.conn()?;
+        let deleted = conn.execute(
+            "DELETE FROM messages WHERE id NOT IN (SELECT DISTINCT message_id FROM chat_messages)",
+            [],
+        )?;
+        Ok(deleted as u64)
     }
 }
 
@@ -706,34 +804,37 @@ mod tests {
     fn conversations_crud() {
         let s = store();
 
-        s.create_conversation("c1", "provider-1", "gpt-4").unwrap();
-        s.create_conversation("c2", "provider-1", "claude-sonnet-4-5-20250929").unwrap();
+        let c1 = s.create_conversation("provider-1", "gpt-4").unwrap();
+        let c2 = s.create_conversation("provider-1", "claude-sonnet-4-5-20250929").unwrap();
+        assert_ne!(c1, c2);
 
         let convs = s.list_conversations().unwrap();
         assert_eq!(convs.len(), 2);
         assert!(convs[0].title.is_none());
+        assert!(convs[0].parent_id.is_none());
 
-        s.update_conversation_title("c1", "Test chat").unwrap();
-        let conv = s.find_conversation("c1").unwrap().unwrap();
+        s.update_conversation_title(c1, "Test chat").unwrap();
+        let conv = s.find_conversation(c1).unwrap().unwrap();
         assert_eq!(conv.title.as_deref(), Some("Test chat"));
         assert_eq!(conv.model, "gpt-4");
 
-        assert!(s.find_conversation("nonexistent").unwrap().is_none());
+        assert!(s.find_conversation(999999).unwrap().is_none());
 
-        s.delete_conversation("c1").unwrap();
+        s.delete_conversation(c1).unwrap();
         assert_eq!(s.list_conversations().unwrap().len(), 1);
     }
 
     #[test]
     fn messages_crud() {
         let s = store();
-        s.create_conversation("c1", "p1", "model").unwrap();
+        let c1 = s.create_conversation("p1", "model").unwrap();
+        let c2 = s.create_conversation("p1", "model").unwrap();
 
-        s.insert_message("m1", "c1", "user", "hello").unwrap();
-        s.insert_message("m2", "c1", "assistant", "hi there").unwrap();
-        s.insert_message("m3", "c1", "user", "how are you").unwrap();
+        s.insert_message(c1, "user", "hello").unwrap();
+        s.insert_message(c1, "assistant", "hi there").unwrap();
+        s.insert_message(c1, "user", "how are you").unwrap();
 
-        let msgs = s.list_messages("c1").unwrap();
+        let msgs = s.list_messages(c1).unwrap();
         assert_eq!(msgs.len(), 3);
         assert_eq!(msgs[0].role, "user");
         assert_eq!(msgs[0].content, "hello");
@@ -741,18 +842,86 @@ mod tests {
         assert_eq!(msgs[2].content, "how are you");
 
         // messages from another conversation don't leak
-        assert!(s.list_messages("c2").unwrap().is_empty());
+        assert!(s.list_messages(c2).unwrap().is_empty());
     }
 
     #[test]
-    fn delete_conversation_cascades_to_messages() {
+    fn delete_conversation_cascades_junction() {
         let s = store();
-        s.create_conversation("c1", "p1", "model").unwrap();
-        s.insert_message("m1", "c1", "user", "hello").unwrap();
-        s.insert_message("m2", "c1", "assistant", "hi").unwrap();
+        let c1 = s.create_conversation("p1", "model").unwrap();
+        s.insert_message(c1, "user", "hello").unwrap();
+        s.insert_message(c1, "assistant", "hi").unwrap();
 
-        s.delete_conversation("c1").unwrap();
-        assert!(s.list_messages("c1").unwrap().is_empty());
+        s.delete_conversation(c1).unwrap();
+        // Junction rows removed by CASCADE, messages are orphans now
+        assert!(s.list_messages(c1).unwrap().is_empty());
+    }
+
+    #[test]
+    fn fork_conversation_shares_messages() {
+        let s = store();
+        let c1 = s.create_conversation("p1", "gpt-4").unwrap();
+
+        let m1 = s.insert_message(c1, "user", "hello").unwrap();
+        let m2 = s.insert_message(c1, "assistant", "hi").unwrap();
+        let _m3 = s.insert_message(c1, "user", "how are you").unwrap();
+
+        // Fork after the assistant message (m2) — new branch gets m1 + m2
+        let c2 = s.fork_conversation(c1, m2).unwrap();
+
+        let fork = s.find_conversation(c2).unwrap().unwrap();
+        assert_eq!(fork.parent_id, Some(c1));
+        assert_eq!(fork.model, "gpt-4");
+
+        let fork_msgs = s.list_messages(c2).unwrap();
+        assert_eq!(fork_msgs.len(), 2);
+        assert_eq!(fork_msgs[0].content, "hello");
+        assert_eq!(fork_msgs[1].content, "hi");
+
+        // Original still has all 3
+        assert_eq!(s.list_messages(c1).unwrap().len(), 3);
+
+        // Messages are shared (same IDs)
+        assert_eq!(fork_msgs[0].id, m1);
+        assert_eq!(fork_msgs[1].id, m2);
+
+        // list_branches finds the fork
+        let branches = s.list_branches(c1).unwrap();
+        assert_eq!(branches.len(), 1);
+        assert_eq!(branches[0].id, c2);
+    }
+
+    #[test]
+    fn gc_orphan_messages() {
+        let s = store();
+        let c1 = s.create_conversation("p1", "model").unwrap();
+        s.insert_message(c1, "user", "hello").unwrap();
+        s.insert_message(c1, "assistant", "hi").unwrap();
+
+        s.delete_conversation(c1).unwrap();
+
+        // Messages are now orphans
+        let cleaned = s.gc_orphan_messages().unwrap();
+        assert_eq!(cleaned, 2);
+    }
+
+    #[test]
+    fn fork_parent_deletion_preserves_children() {
+        let s = store();
+        let c1 = s.create_conversation("p1", "model").unwrap();
+        let m1 = s.insert_message(c1, "user", "hello").unwrap();
+
+        let c2 = s.fork_conversation(c1, m1).unwrap();
+        s.delete_conversation(c1).unwrap();
+
+        // Fork survives, parent_id set to NULL
+        let fork = s.find_conversation(c2).unwrap().unwrap();
+        assert!(fork.parent_id.is_none());
+
+        // Fork still has the shared message
+        let msgs = s.list_messages(c2).unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].content, "hello");
     }
 
     #[test]

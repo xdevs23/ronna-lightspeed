@@ -44,7 +44,7 @@ function selectSession(id: string) {
   router.push('/session')
 }
 
-function selectConversation(id: string) {
+function selectConversation(id: number) {
   chat.selectConversation(id)
   router.push('/chat')
 }
