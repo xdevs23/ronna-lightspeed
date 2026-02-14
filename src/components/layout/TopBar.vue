@@ -2,15 +2,17 @@
 import { useSessionsStore } from '@/stores/sessions'
 import { useAgentsStore } from '@/stores/agents'
 import { useSettingsStore } from '@/stores/settings'
+import { useChatStore } from '@/stores/chat'
 import { STATE_COLORS } from '@/lib/agentState'
 import { computed } from 'vue'
-import { Zap, Sun, Moon } from 'lucide-vue-next'
+import { Zap, Sun, Moon, MessageSquare } from 'lucide-vue-next'
 import WindowControls from './WindowControls.vue'
 import ActionButton from '@/components/shared/ActionButton.vue'
 
 const sessions = useSessionsStore()
 const agents = useAgentsStore()
 const settings = useSettingsStore()
+const chat = useChatStore()
 
 const activeAgents = computed(() => {
   if (!sessions.activeSessionId) return []
@@ -27,7 +29,17 @@ const isAuto = computed(() => settings.theme === 'system')
 <template>
   <header data-tauri-drag-region class="flex items-center justify-between h-13 px-5 border-b border-border-subtle shrink-0">
     <div class="flex items-center gap-3">
-      <template v-if="sessions.activeSession">
+      <!-- Chat mode -->
+      <template v-if="settings.mode === 'chat'">
+        <div v-if="chat.activeConversation" class="flex items-center gap-2 px-3 py-1.5 rounded-lg bg-bg/50">
+          <MessageSquare class="w-3 h-3 text-text-muted" />
+          <span class="text-xs font-medium text-text-secondary truncate max-w-60">{{ chat.activeConversation.title ?? 'New conversation' }}</span>
+        </div>
+        <span v-else class="text-sm text-text-muted pointer-events-none">New conversation</span>
+      </template>
+
+      <!-- Code mode -->
+      <template v-else-if="sessions.activeSession">
         <div v-if="sessions.activeSession.branch" class="flex items-center gap-2 px-3 py-1.5 rounded-lg bg-bg/50">
           <Zap class="w-3 h-3 text-text-muted" />
           <span class="text-xs font-mono font-medium text-text-secondary">{{ sessions.activeSession.branch }}</span>

@@ -20,7 +20,11 @@ const scrollEl = ref<HTMLDivElement>()
 const editingMessageId = ref<number | null>(null)
 const forkMenuMessageId = ref<number | null>(null)
 
-const hasModel = computed(() => settings.chatModelEntry !== null)
+const activeModel = computed((): ModelEntry | null =>
+  chat.activeConversation?.model ?? settings.chatModelEntry,
+)
+
+const hasModel = computed(() => activeModel.value !== null)
 
 const phaseLabels: Record<string, string> = {
   sending: 'Sending…',
@@ -49,6 +53,9 @@ onMounted(async () => {
   if (chat.activeConversationId) {
     await chat.selectConversation(chat.activeConversationId)
   }
+  if (!settings.chatModelEntry && chat.activeConversation) {
+    settings.setChatModel(chat.activeConversation.model)
+  }
 })
 
 watch(() => chat.activeConversationId, (id) => {
@@ -70,6 +77,10 @@ watch(() => chat.activeMessages.length, scrollToBottom)
 
 function onModelSelect(entry: ModelEntry) {
   settings.setChatModel(entry)
+  const current = chat.activeConversation?.model
+  if (current && (current.external_id !== entry.external_id || current.provider_id !== entry.provider_id)) {
+    chat.activeConversationId = null
+  }
 }
 
 async function send() {
@@ -80,7 +91,7 @@ async function send() {
   autoResize()
 
   if (!chat.activeConversation) {
-    await chat.create(settings.chatModelEntry!)
+    await chat.create(activeModel.value!)
   }
 
   chat.send(text)
@@ -197,8 +208,7 @@ function onForkNewThread(messageId: number, opts: { background?: boolean }) {
                 />
                 <ForkMenu
                   :open="forkMenuMessageId === msg.id"
-                  :current-provider-id="chat.activeConversation?.model.provider_id ?? ''"
-                  :current-external-id="chat.activeConversation?.model.external_id ?? ''"
+                  :current-model="chat.activeConversation?.model"
                   @close="forkMenuMessageId = null"
                   @duplicate="(opts) => onForkDuplicate(msg.id, opts)"
                   @switch-model="(entry, opts) => onForkSwitchModel(msg.id, entry, opts)"
@@ -248,8 +258,7 @@ function onForkNewThread(messageId: number, opts: { background?: boolean }) {
       <!-- Model picker -->
       <div class="mb-2">
         <ModelPicker
-          :selected-provider-id="settings.chatModelEntry?.provider_id"
-          :selected-external-id="settings.chatModelEntry?.external_id"
+          :selected="activeModel"
           @select="onModelSelect"
         />
       </div>

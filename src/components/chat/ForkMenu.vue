@@ -7,8 +7,7 @@ import ActionButton from '@/components/shared/ActionButton.vue'
 
 const props = defineProps<{
   open: boolean
-  currentProviderId: string
-  currentExternalId: string
+  currentModel?: ModelEntry | null
 }>()
 
 const emit = defineEmits<{
@@ -156,8 +155,7 @@ onBeforeUnmount(() => {
         <div class="px-2 pb-1">
           <ModelPicker
             inline
-            :selected-provider-id="currentProviderId"
-            :selected-external-id="currentExternalId"
+            :selected="currentModel"
             @select="onModelSelect"
           />
         </div>

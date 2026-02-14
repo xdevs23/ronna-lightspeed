@@ -32,19 +32,38 @@ const isChat = computed(() => settings.mode === 'chat')
 
 const conversationTree = computed(() => {
   const roots: Conversation[] = []
+  const byId = new Map<number, Conversation>()
   const childMap = new Map<number, Conversation[]>()
+
+  for (const conv of chat.conversations) byId.set(conv.id, conv)
+
+  const depthMap = new Map<number, number>()
+
+  function findRoot(conv: Conversation): { rootId: number; depth: number } {
+    let current = conv
+    let depth = 0
+    while (current.parent_id !== null) {
+      depth++
+      const parent = byId.get(current.parent_id)
+      if (!parent) break
+      current = parent
+    }
+    return { rootId: current.id, depth }
+  }
 
   for (const conv of chat.conversations) {
     if (conv.parent_id === null) {
       roots.push(conv)
     } else {
-      const siblings = childMap.get(conv.parent_id) ?? []
+      const { rootId, depth } = findRoot(conv)
+      depthMap.set(conv.id, depth)
+      const siblings = childMap.get(rootId) ?? []
       siblings.push(conv)
-      childMap.set(conv.parent_id, siblings)
+      childMap.set(rootId, siblings)
     }
   }
 
-  return { roots, childMap }
+  return { roots, childMap, depthMap }
 })
 
 onMounted(() => {
@@ -115,6 +134,11 @@ async function unlinkConv(conv: Conversation) {
 
 function convTitle(conv: Conversation) {
   return conv.title ?? 'New conversation'
+}
+
+function depthColor(depth: number): string {
+  const hue = 330 - 70 * Math.exp(-0.4 * (depth - 2))
+  return `oklch(0.72 0.14 ${hue})`
 }
 </script>
 
@@ -295,6 +319,11 @@ function convTitle(conv: Conversation) {
                 <span class="text-[13px] truncate" :class="!child.title && 'italic text-text-muted'">
                   {{ convTitle(child) }}
                 </span>
+                <span
+                  v-if="(conversationTree.depthMap.get(child.id) ?? 0) >= 2"
+                  class="shrink-0 ml-auto inline-flex items-center justify-center w-4 h-4 rounded-full text-[9px] font-medium leading-none border border-(--depth-color) text-(--depth-color) bg-(--depth-color)/10"
+                  :style="{ '--depth-color': depthColor(conversationTree.depthMap.get(child.id)!) }"
+                >{{ conversationTree.depthMap.get(child.id) }}</span>
               </ActionButton>
               <ContextMenu
                 :open="convMenuId === child.id"

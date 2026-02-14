@@ -7,8 +7,7 @@ import ActionButton from '@/components/shared/ActionButton.vue'
 import VirtualList from '@/components/shared/VirtualList.vue'
 
 const props = defineProps<{
-  selectedProviderId?: string
-  selectedExternalId?: string
+  selected?: ModelEntry | null
   inline?: boolean
 }>()
 
@@ -28,18 +27,10 @@ const frequents = ref<ModelEntry[]>([])
 const loadingAll = ref(false)
 const loadedOnce = ref(false)
 
-const selectedEntry = computed(() =>
-  allModels.value.find(
-    (m) => m.external_id === props.selectedExternalId && m.provider_id === props.selectedProviderId,
-  ) ?? recents.value.find(
-    (m) => m.external_id === props.selectedExternalId && m.provider_id === props.selectedProviderId,
-  ),
-)
-
 const triggerLabel = computed(() => {
-  const entry = selectedEntry.value
+  const entry = props.selected
   if (!entry) {
-    return { vendor: '', name: props.selectedExternalId || 'Select model', provider: '' }
+    return { vendor: '', name: 'Select model', provider: '' }
   }
   return {
     vendor: entry.vendor,
@@ -49,7 +40,7 @@ const triggerLabel = computed(() => {
 })
 
 const isSelected = (m: ModelEntry) =>
-  m.external_id === props.selectedExternalId && m.provider_id === props.selectedProviderId
+  m.external_id === props.selected?.external_id && m.provider_id === props.selected?.provider_id
 
 const hasSearch = computed(() => search.value.trim().length > 0)
 
