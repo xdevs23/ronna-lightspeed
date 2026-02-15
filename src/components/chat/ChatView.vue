@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { ref, computed, watch, nextTick, onMounted } from 'vue'
+import { ref, computed, watch, onMounted } from 'vue'
 import { useChatStore } from '@/stores/chat'
 import { useSettingsStore } from '@/stores/settings'
 import { renderMarkdown } from '@/lib/markdown'
 import type { ModelEntry } from '@/lib/types'
 import { useAutoResize } from '@/composables/useAutoResize'
-import { SendHorizontal, Loader2, AlertCircle, Sparkles, GitBranch } from 'lucide-vue-next'
+import { useFollowScroll } from '@/composables/useFollowScroll'
+import { SendHorizontal, Loader2, AlertCircle, Sparkles, GitBranch, ArrowDown, ChevronsDown, Equal } from 'lucide-vue-next'
 import ActionButton from '@/components/shared/ActionButton.vue'
 import ModelPicker from './ModelPicker.vue'
 import MessageActions from './MessageActions.vue'
@@ -19,6 +20,7 @@ const input = ref('')
 const inputEl = ref<HTMLTextAreaElement>()
 const autoResize = useAutoResize(inputEl, 200)
 const scrollEl = ref<HTMLDivElement>()
+const { following, isAtBottom, onScroll, scrollToBottom, resume, activate, toggle } = useFollowScroll(scrollEl)
 const editingMessageId = ref<number | null>(null)
 const forkMenuMessageId = ref<number | null>(null)
 
@@ -64,15 +66,8 @@ watch(() => chat.activeConversationId, (id) => {
   if (id) chat.loadBranchPoints(id)
   editingMessageId.value = null
   forkMenuMessageId.value = null
+  activate()
 })
-
-function scrollToBottom() {
-  nextTick(() => {
-    if (scrollEl.value) {
-      scrollEl.value.scrollTop = scrollEl.value.scrollHeight
-    }
-  })
-}
 
 watch(() => chat.activeStreamText, scrollToBottom)
 watch(() => chat.activeMessages.length, scrollToBottom)
@@ -87,6 +82,8 @@ function onModelSelect(entry: ModelEntry) {
 
 async function send() {
   if (!canSend.value) return
+
+  activate()
 
   const text = input.value.trim()
   input.value = ''
@@ -142,7 +139,8 @@ function onForkNewThread(messageId: number, opts: { background?: boolean }) {
 <template>
   <div class="flex flex-col h-full">
     <!-- Messages -->
-    <div ref="scrollEl" class="flex-1 overflow-y-auto select-text">
+    <div class="relative flex-1 min-h-0">
+    <div ref="scrollEl" @scroll="onScroll" class="h-full overflow-y-auto select-text">
       <!-- Empty state -->
       <div
         v-if="chat.activeMessages.length === 0 && !chat.isStreaming"
@@ -242,6 +240,25 @@ function onForkNewThread(messageId: number, opts: { background?: boolean }) {
       </div>
     </div>
 
+    <!-- Scroll to bottom -->
+    <Transition
+      enter-active-class="transition duration-150 ease-out"
+      enter-from-class="opacity-0 scale-75"
+      enter-to-class="opacity-100 scale-100"
+      leave-active-class="transition duration-100 ease-in"
+      leave-from-class="opacity-100 scale-100"
+      leave-to-class="opacity-0 scale-75"
+    >
+      <button
+        v-if="!isAtBottom"
+        @click="resume"
+        class="absolute bottom-3 left-1/2 -translate-x-1/2 z-10 w-8 h-8 rounded-full bg-surface-raised ring-1 ring-border shadow-lg flex items-center justify-center text-text-secondary hover:text-text-primary hover:bg-surface-hover transition-colors duration-150 cursor-pointer"
+      >
+        <ArrowDown class="w-4 h-4" />
+      </button>
+    </Transition>
+    </div>
+
     <!-- Error -->
     <div v-if="activeError" class="mx-6 mb-2 flex items-center gap-2 px-3 py-2 rounded-xl bg-red-500/10 text-red-500 text-xs">
       <AlertCircle class="w-3.5 h-3.5 shrink-0" />
@@ -250,12 +267,22 @@ function onForkNewThread(messageId: number, opts: { background?: boolean }) {
 
     <!-- Input area -->
     <div class="shrink-0 px-6 pb-5 pt-2">
-      <!-- Model picker -->
-      <div class="mb-2">
+      <!-- Model picker + follow toggle -->
+      <div class="mb-2 flex items-center justify-between">
         <ModelPicker
           :selected="activeModel"
           @select="onModelSelect"
         />
+        <button
+          @click="toggle"
+          class="shrink-0 flex items-center justify-center w-7 h-7 rounded-lg transition-all duration-150 cursor-pointer"
+          :class="following
+            ? 'text-ronna-600 bg-ronna-500/10 hover:bg-ronna-500/15'
+            : 'text-text-muted hover:text-text-secondary hover:bg-surface-hover'"
+        >
+          <ChevronsDown v-if="following" class="w-3.5 h-3.5" />
+          <Equal v-else class="w-3.5 h-3.5" />
+        </button>
       </div>
 
       <!-- Composer -->
