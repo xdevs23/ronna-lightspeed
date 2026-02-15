@@ -131,7 +131,7 @@ async function executeDelete() {
             </ActionButton>
             <ActionButton
               @click.stop="pendingDelete = session"
-              class="shrink-0 flex items-center justify-center w-5 h-5 rounded-md opacity-0 group-hover/session:opacity-100 text-text-muted hover:text-red-500 transition-all duration-150 mr-1"
+              class="shrink-0 flex items-center justify-center w-5 h-5 rounded-md opacity-0 group-hover/session:opacity-100 text-text-muted hover:text-danger transition-all duration-150 mr-1"
               title="Delete session"
             >
               <Trash2 class="w-2.5 h-2.5" />

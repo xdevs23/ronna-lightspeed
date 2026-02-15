@@ -2,6 +2,7 @@
 import { ref } from 'vue'
 import { GitBranch, ChevronDown } from 'lucide-vue-next'
 import ActionButton from '@/components/shared/ActionButton.vue'
+import PopoverTransition from '@/components/shared/PopoverTransition.vue'
 import { useDismiss } from '@/composables/useDismiss'
 
 const props = defineProps<{
@@ -35,26 +36,28 @@ function select(branch: string) {
       <ChevronDown class="w-3 h-3 text-text-muted ml-1" />
     </ActionButton>
 
-    <div
-      v-if="open"
-      class="absolute top-full left-0 mt-1 w-48 max-h-48 overflow-y-auto rounded-xl border border-border bg-surface-raised shadow-lg z-10"
-    >
-      <ActionButton
-        v-for="branch in props.branches"
-        :key="branch"
-        @click="select(branch)"
-        class="w-full px-3 py-1.5 text-left text-xs font-mono transition-colors duration-100"
-        :class="[
-          branch === props.modelValue
-            ? 'bg-ronna-500/10 text-ronna-600'
-            : 'text-text-secondary hover:bg-bg'
-        ]"
+    <PopoverTransition origin="bottom">
+      <div
+        v-if="open"
+        class="absolute top-full left-0 mt-1 w-48 max-h-48 overflow-y-auto rounded-xl ring-1 ring-border bg-surface-raised shadow-lg z-10"
       >
-        {{ branch }}
-      </ActionButton>
-      <div v-if="props.branches.length === 0" class="px-3 py-3 text-xs text-text-muted text-center">
-        No branches found
+        <ActionButton
+          v-for="branch in props.branches"
+          :key="branch"
+          @click="select(branch)"
+          class="w-full px-3 py-1.5 text-left text-xs font-mono transition-colors duration-100"
+          :class="[
+            branch === props.modelValue
+              ? 'bg-ronna-500/10 text-ronna-600'
+              : 'text-text-secondary hover:bg-bg'
+          ]"
+        >
+          {{ branch }}
+        </ActionButton>
+        <div v-if="props.branches.length === 0" class="px-3 py-3 text-xs text-text-muted text-center">
+          No branches found
+        </div>
       </div>
-    </div>
+    </PopoverTransition>
   </div>
 </template>

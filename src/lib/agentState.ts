@@ -3,9 +3,9 @@ import type { AgentState } from './types'
 export const STATE_COLORS: Record<AgentState, string> = {
   idle: 'bg-text-muted',
   processing: 'bg-ronna-500 animate-pulse',
-  waiting_for_llm: 'bg-amber-400 animate-pulse',
-  executing_action: 'bg-emerald-400 animate-pulse',
-  shutting_down: 'bg-red-400',
+  waiting_for_llm: 'bg-warning animate-pulse',
+  executing_action: 'bg-success animate-pulse',
+  shutting_down: 'bg-danger',
 }
 
 export const STATE_LABELS: Record<AgentState, string> = {

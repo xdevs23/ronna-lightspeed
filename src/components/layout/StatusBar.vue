@@ -24,7 +24,7 @@ const activeCount = computed(() => {
 <template>
   <footer class="flex items-center justify-between h-7 px-4 border-t border-border-subtle shrink-0">
     <div class="flex items-center gap-1.5">
-      <div class="h-1.5 w-1.5 rounded-full" :class="sessions.activeSession ? 'bg-emerald-500' : 'bg-text-muted'" />
+      <div class="h-1.5 w-1.5 rounded-full" :class="sessions.activeSession ? 'bg-success' : 'bg-text-muted'" />
       <span class="text-[10px] font-mono text-text-muted">
         {{ sessions.activeSession ? sessions.activeSession.state : 'disconnected' }}
       </span>

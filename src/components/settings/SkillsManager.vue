@@ -41,7 +41,7 @@ onMounted(async () => {
     </div>
 
     <div v-else-if="error" class="py-8 text-center">
-      <p class="text-xs text-red-500">{{ error }}</p>
+      <p class="text-xs text-danger">{{ error }}</p>
     </div>
 
     <div v-else-if="!sessions.activeSession" class="py-8 text-center">

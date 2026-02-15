@@ -2,8 +2,10 @@
 import type { EscalationRequest } from '@/lib/types'
 import * as tauri from '@/lib/tauri'
 import ActionButton from '@/components/shared/ActionButton.vue'
+import ModalTransition from '@/components/shared/ModalTransition.vue'
 
 const props = defineProps<{
+  open: boolean
   request: EscalationRequest
 }>()
 
@@ -25,11 +27,11 @@ function kindLabel(kind: EscalationRequest['kind']): string {
 </script>
 
 <template>
-  <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/30 backdrop-blur-sm">
+  <ModalTransition :open="open" @close="respond(false)">
     <div class="bg-surface-raised rounded-3xl shadow-2xl ring-1 ring-border w-[26rem] overflow-hidden">
       <div class="px-6 pt-6 pb-4">
         <div class="flex items-center gap-2.5 mb-4">
-          <div class="h-2.5 w-2.5 rounded-full bg-amber-400 animate-pulse" />
+          <div class="h-2.5 w-2.5 rounded-full bg-warning animate-pulse" />
           <h3 class="text-base font-semibold text-text-primary">Escalation Request</h3>
         </div>
         <div class="space-y-3">
@@ -39,7 +41,7 @@ function kindLabel(kind: EscalationRequest['kind']): string {
           </div>
           <div class="flex items-center gap-3">
             <span class="text-[11px] font-medium uppercase tracking-wider text-text-muted w-14">Access</span>
-            <span class="text-sm font-mono text-amber-600">{{ kindLabel(request.kind) }}</span>
+            <span class="text-sm font-mono text-warning">{{ kindLabel(request.kind) }}</span>
           </div>
           <div class="flex gap-3">
             <span class="text-[11px] font-medium uppercase tracking-wider text-text-muted w-14 pt-0.5">Reason</span>
@@ -62,5 +64,5 @@ function kindLabel(kind: EscalationRequest['kind']): string {
         </ActionButton>
       </div>
     </div>
-  </div>
+  </ModalTransition>
 </template>

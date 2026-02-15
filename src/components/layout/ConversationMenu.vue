@@ -39,7 +39,7 @@ defineEmits<{
       </ActionButton>
       <ActionButton
         @click="$emit('delete')"
-        class="w-full flex items-center gap-2 px-2.5 py-2 rounded-xl text-[13px] text-red-500 hover:bg-red-500/10 transition-colors duration-150"
+        class="w-full flex items-center gap-2 px-2.5 py-2 rounded-xl text-[13px] text-danger hover:bg-danger-subtle transition-colors duration-150"
       >
         <Trash2 class="w-3 h-3" />
         Delete

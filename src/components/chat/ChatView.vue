@@ -4,21 +4,16 @@ import { useChatStore } from '@/stores/chat'
 import { useSettingsStore } from '@/stores/settings'
 import { renderMarkdown } from '@/lib/markdown'
 import type { ModelEntry } from '@/lib/types'
-import { useAutoResize } from '@/composables/useAutoResize'
 import { useFollowScroll } from '@/composables/useFollowScroll'
-import { SendHorizontal, Loader2, AlertCircle, Sparkles, GitBranch, ArrowDown, ChevronsDown, Equal } from 'lucide-vue-next'
-import ActionButton from '@/components/shared/ActionButton.vue'
-import ModelPicker from './ModelPicker.vue'
+import { Loader2, AlertCircle, Sparkles, GitBranch, ArrowDown } from 'lucide-vue-next'
 import MessageActions from './MessageActions.vue'
 import InlineEdit from './InlineEdit.vue'
 import ForkMenu from './ForkMenu.vue'
+import ChatComposer from './ChatComposer.vue'
 
 const chat = useChatStore()
 const settings = useSettingsStore()
 
-const input = ref('')
-const inputEl = ref<HTMLTextAreaElement>()
-const autoResize = useAutoResize(inputEl, 200)
 const scrollEl = ref<HTMLDivElement>()
 const { following, isAtBottom, onScroll, scrollToBottom, resume, activate, toggle } = useFollowScroll(scrollEl)
 const editingMessageId = ref<number | null>(null)
@@ -42,9 +37,7 @@ const activeError = computed(() =>
     : '',
 )
 
-const canSend = computed(() =>
-  input.value.trim().length > 0 && !chat.isStreaming && hasModel.value,
-)
+const canSend = computed(() => !chat.isStreaming && hasModel.value)
 
 const activeBranchPoints = computed(() => {
   if (!chat.activeConversationId) return new Map<number, number>()
@@ -80,28 +73,12 @@ function onModelSelect(entry: ModelEntry) {
   }
 }
 
-async function send() {
-  if (!canSend.value) return
-
+async function onSend(text: string) {
   activate()
-
-  const text = input.value.trim()
-  input.value = ''
-  autoResize()
-
   if (!chat.activeConversation) {
     await chat.create(activeModel.value!)
   }
-
   chat.send(text)
-  inputEl.value?.focus()
-}
-
-function onKeydown(e: KeyboardEvent) {
-  if (e.key === 'Enter' && !e.shiftKey) {
-    e.preventDefault()
-    send()
-  }
 }
 
 function startEdit(messageId: number) {
@@ -260,56 +237,20 @@ function onForkNewThread(messageId: number, opts: { background?: boolean }) {
     </div>
 
     <!-- Error -->
-    <div v-if="activeError" class="mx-6 mb-2 flex items-center gap-2 px-3 py-2 rounded-xl bg-red-500/10 text-red-500 text-xs">
+    <div v-if="activeError" class="mx-6 mb-2 flex items-center gap-2 px-3 py-2 rounded-xl bg-danger-subtle text-danger text-xs">
       <AlertCircle class="w-3.5 h-3.5 shrink-0" />
       <span class="truncate">{{ activeError }}</span>
     </div>
 
-    <!-- Input area -->
-    <div class="shrink-0 px-6 pb-5 pt-2">
-      <!-- Model picker + follow toggle -->
-      <div class="mb-2 flex items-center justify-between">
-        <ModelPicker
-          :selected="activeModel"
-          @select="onModelSelect"
-        />
-        <button
-          @click="toggle"
-          class="shrink-0 flex items-center justify-center w-7 h-7 rounded-lg transition-all duration-150 cursor-pointer"
-          :class="following
-            ? 'text-ronna-600 bg-ronna-500/10 hover:bg-ronna-500/15'
-            : 'text-text-muted hover:text-text-secondary hover:bg-surface-hover'"
-        >
-          <ChevronsDown v-if="following" class="w-3.5 h-3.5" />
-          <Equal v-else class="w-3.5 h-3.5" />
-        </button>
-      </div>
-
-      <!-- Composer -->
-      <div class="relative flex items-end rounded-2xl bg-bg ring-1 ring-border-subtle focus-within:ring-border transition-shadow duration-150">
-        <textarea
-          ref="inputEl"
-          v-model="input"
-          @keydown="onKeydown"
-          @input="autoResize"
-          rows="1"
-          placeholder="Send a message..."
-          class="flex-1 resize-none bg-transparent px-4 py-3 text-sm text-text-primary placeholder-text-muted outline-none max-h-[200px] leading-relaxed"
-        />
-        <ActionButton
-          @click="send"
-          :disabled="!canSend"
-          class="shrink-0 flex items-center justify-center w-9 h-9 m-1.5 rounded-xl transition-all duration-150"
-          :class="[
-            canSend
-              ? 'bg-ronna-600 text-white hover:bg-ronna-700'
-              : 'text-text-muted opacity-30'
-          ]"
-        >
-          <Loader2 v-if="chat.isStreaming" class="w-4 h-4 animate-spin" />
-          <SendHorizontal v-else class="w-4 h-4" />
-        </ActionButton>
-      </div>
-    </div>
+    <!-- Composer -->
+    <ChatComposer
+      :active-model="activeModel"
+      :can-send="canSend"
+      :is-streaming="chat.isStreaming"
+      :following="following"
+      @send="onSend"
+      @model-select="onModelSelect"
+      @toggle-follow="toggle"
+    />
   </div>
 </template>

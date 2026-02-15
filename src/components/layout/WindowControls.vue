@@ -40,7 +40,7 @@ onMounted(async () => {
     </ActionButton>
     <ActionButton
       @click="appWindow.close()"
-      class="flex items-center justify-center w-7 h-7 rounded-lg text-text-muted hover:text-red-500 hover:bg-red-500/10 transition-colors duration-150"
+      class="flex items-center justify-center w-7 h-7 rounded-lg text-text-muted hover:text-danger hover:bg-danger-subtle transition-colors duration-150"
     >
       <X class="w-3.5 h-3.5" />
     </ActionButton>

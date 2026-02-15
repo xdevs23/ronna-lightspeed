@@ -13,8 +13,8 @@ defineEmits<{
 }>()
 
 const badgeClass: Record<string, string> = {
-  Recent: 'bg-sky-500/10 text-sky-600',
-  Frequent: 'bg-amber-500/10 text-amber-600',
+  Recent: 'bg-info-subtle text-info',
+  Frequent: 'bg-warning-subtle text-warning',
 }
 </script>
 

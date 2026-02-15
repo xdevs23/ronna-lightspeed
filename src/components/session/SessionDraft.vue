@@ -178,7 +178,7 @@ async function submit() {
       </div>
 
       <!-- Error -->
-      <p v-if="error" class="text-xs text-red-500 px-1">{{ error }}</p>
+      <p v-if="error" class="text-xs text-danger px-1">{{ error }}</p>
     </div>
   </div>
 </template>

@@ -61,7 +61,7 @@ function formatTime(timestamp: string): string {
 
         <div v-else-if="isAction(entry)" class="min-w-0">
           <div class="flex items-center gap-2">
-            <span class="text-xs font-mono font-medium text-emerald-600">{{ entry.data.agent_id }}</span>
+            <span class="text-xs font-mono font-medium text-success">{{ entry.data.agent_id }}</span>
             <span class="px-2 py-0.5 rounded-lg text-[10px] font-mono font-medium bg-bg text-text-secondary">
               {{ entry.data.action }}
             </span>

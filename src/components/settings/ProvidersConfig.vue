@@ -112,7 +112,7 @@ function mask(key: string): string {
         </div>
         <ActionButton
           @click.stop="removeProvider(provider.id)"
-          class="shrink-0 flex items-center justify-center w-7 h-7 rounded-lg opacity-0 group-hover:opacity-100 text-text-muted hover:text-red-500 transition-all duration-150"
+          class="shrink-0 flex items-center justify-center w-7 h-7 rounded-lg opacity-0 group-hover:opacity-100 text-text-muted hover:text-danger transition-all duration-150"
         >
           <Trash2 class="w-4 h-4" />
         </ActionButton>

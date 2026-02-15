@@ -36,7 +36,7 @@ const emit = defineEmits<{
           @click="emit('confirm')"
           class="px-5 py-2 rounded-xl text-sm font-medium transition-all duration-150"
           :class="variant === 'danger'
-            ? 'bg-red-600 text-white hover:bg-red-700'
+            ? 'bg-danger text-white hover:bg-danger-hover'
             : 'bg-ronna-600 text-white hover:bg-ronna-700'"
         >
           {{ confirmLabel }}

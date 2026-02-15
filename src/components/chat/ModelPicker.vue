@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, onMounted, nextTick } from 'vue'
+import { ref, shallowRef, computed, onMounted, nextTick } from 'vue'
 import type { ModelEntry } from '@/lib/types'
 import { listAllModels, recentModels, frequentModels } from '@/lib/tauri'
 import { useDismiss } from '@/composables/useDismiss'
@@ -87,19 +87,19 @@ const topPicks = computed(() => {
   ]
 })
 
-let cachedModels: ModelEntry[] | null = null
+const cachedModels = shallowRef<ModelEntry[] | null>(null)
 
 async function loadData() {
   recents.value = await recentModels(5)
 
-  if (cachedModels) {
-    allModels.value = cachedModels
+  if (cachedModels.value) {
+    allModels.value = cachedModels.value
   } else {
     loadingAll.value = true
     try {
       const models = await listAllModels()
       allModels.value = models
-      cachedModels = models
+      cachedModels.value = models
     } finally {
       loadingAll.value = false
     }
