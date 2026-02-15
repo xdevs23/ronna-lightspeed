@@ -29,7 +29,7 @@ const badgeClass: Record<string, string> = {
     ]"
   >
     <div class="flex-1 min-w-0 flex items-center gap-2">
-      <span class="text-[10px] font-semibold text-text-muted uppercase tracking-tight shrink-0">{{ model.vendor }}</span>
+      <span v-if="model.vendor" class="text-[10px] font-semibold text-text-muted uppercase tracking-tight shrink-0">{{ model.vendor }}</span>
       <span class="text-[12px] font-medium truncate">{{ model.display_name }}</span>
       <span
         v-if="badge"

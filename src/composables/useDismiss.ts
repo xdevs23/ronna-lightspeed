@@ -11,6 +11,7 @@ export function useDismiss(
   const handleEscape = options?.escape !== false
 
   function onClickOutside(e: MouseEvent) {
+    if (!targets.some((t) => t.value)) return
     const inside = targets.some((t) => t.value?.contains(e.target as Node))
     if (!inside) onClose()
   }
