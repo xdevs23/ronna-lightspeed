@@ -87,8 +87,11 @@ function insertQuote(quotedText: string) {
 
     const quote = quoteBlock(quotedText)
     const afterBlock = textBlock(after)
+    const replacement: ComposerBlock[] = []
+    if (before) replacement.push(textBlock(before))
+    replacement.push(quote, afterBlock)
 
-    blocks.value.splice(targetIdx, 1, textBlock(before), quote, afterBlock)
+    blocks.value.splice(targetIdx, 1, ...replacement)
     focusedId.value = afterBlock.id
     nextTick(() => textRefs.get(afterBlock.id)?.focus('start'))
   } else {
@@ -117,7 +120,7 @@ function mergeAdjacentText() {
     const a = blocks.value[i]!
     const b = blocks.value[i + 1]!
     if (a.type === 'text' && b.type === 'text') {
-      const merged = textBlock(a.content + '\n' + b.content)
+      const merged = textBlock([a.content, b.content].filter(Boolean).join('\n'))
       blocks.value.splice(i, 2, merged)
       nextTick(() => textRefs.get(merged.id)?.focus('end'))
       break
@@ -132,33 +135,21 @@ function ensureTrailingText() {
   }
 }
 
-function onBackspaceEmpty(index: number) {
-  const textCount = blocks.value.filter(b => b.type === 'text').length
-  if (textCount <= 1) return
-
-  blocks.value.splice(index, 1)
-
-  const target = findTextBlock(index, 'up') ?? findTextBlock(index, 'down')
-  if (target) nextTick(() => textRefs.get(target.id)?.focus('end'))
+function onBackspaceEmpty(_index: number) {
+  // No-op: plain backspace on empty text block does nothing.
+  // Ctrl+Backspace (mergeBack) is required to merge/remove blocks.
 }
 
 function onMergeBack(index: number) {
   const current = blocks.value[index]
-  if (index <= 0 || !current || current.type !== 'text') return
+  if (!current || current.type !== 'text') return
+  if (blocks.value.filter(b => b.type === 'text').length <= 1) return
 
-  let prevIdx = -1
-  for (let i = index - 1; i >= 0; i--) {
-    if (blocks.value[i]!.type === 'text') { prevIdx = i; break }
-  }
-  if (prevIdx < 0) return
+  blocks.value.splice(index, 1)
+  mergeAdjacentText()
 
-  const prev = blocks.value[prevIdx] as TextBlock
-  const joinPos = prev.content.length
-
-  const merged = textBlock(prev.content + '\n' + current.content)
-  blocks.value.splice(prevIdx, index - prevIdx + 1, merged)
-
-  nextTick(() => textRefs.get(merged.id)?.focusAt(joinPos + 1))
+  const target = findTextBlock(index, 'up') ?? findTextBlock(0, 'down')
+  if (target) nextTick(() => textRefs.get(target.id)?.focus('end'))
 }
 
 function onNavigateUp(index: number) {
