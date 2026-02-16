@@ -147,7 +147,7 @@ function mask(key: string): string {
 
     <!-- Modal -->
     <ModalTransition :open="!!editing" @close="cancelEdit">
-      <div class="relative w-full max-w-md rounded-3xl bg-surface-raised shadow-2xl ring-1 ring-border p-6 space-y-5">
+      <div v-if="editing" class="relative w-full max-w-md rounded-3xl bg-surface-raised shadow-2xl ring-1 ring-border p-6 space-y-5">
               <!-- Header -->
               <div class="flex items-center justify-between">
                 <h2 class="text-lg font-semibold text-text-primary">
@@ -171,8 +171,8 @@ function mask(key: string): string {
                     class="w-full flex items-center justify-between px-4 py-3 rounded-xl bg-bg hover:bg-surface-hover transition-all duration-150"
                   >
                     <div class="text-left">
-                      <span class="block text-sm font-medium text-text-primary">{{ vendorLabel(editing!.type) }}</span>
-                      <span class="block text-xs text-text-muted mt-0.5">{{ PROVIDER_VENDORS.find(p => p.id === editing!.type)?.description }}</span>
+                      <span class="block text-sm font-medium text-text-primary">{{ vendorLabel(editing.type) }}</span>
+                      <span class="block text-xs text-text-muted mt-0.5">{{ PROVIDER_VENDORS.find(p => p.id === editing?.type)?.description }}</span>
                     </div>
                     <ChevronDown
                       class="w-4 h-4 shrink-0 text-text-muted transition-transform duration-150"
@@ -188,7 +188,7 @@ function mask(key: string): string {
                         @click="selectVendor(pt.id)"
                         class="w-full flex items-center gap-3 px-4 py-3 text-left transition-colors duration-100"
                         :class="[
-                          editing!.type === pt.id
+                          editing.type === pt.id
                             ? 'bg-bg'
                             : 'hover:bg-bg/50'
                         ]"
@@ -198,7 +198,7 @@ function mask(key: string): string {
                           <span class="block text-xs text-text-muted mt-0.5">{{ pt.description }}</span>
                         </div>
                         <Check
-                          v-if="editing!.type === pt.id"
+                          v-if="editing.type === pt.id"
                           class="w-4 h-4 shrink-0 text-ronna-500"
                         />
                       </ActionButton>

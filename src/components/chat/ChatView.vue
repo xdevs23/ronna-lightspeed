@@ -5,17 +5,21 @@ import { useSettingsStore } from '@/stores/settings'
 import { renderMarkdown } from '@/lib/markdown'
 import type { ModelEntry } from '@/lib/types'
 import { useFollowScroll } from '@/composables/useFollowScroll'
+import { useTextSelection } from '@/composables/useTextSelection'
 import { Loader2, AlertCircle, Sparkles, GitBranch, ArrowDown } from 'lucide-vue-next'
 import MessageActions from './MessageActions.vue'
 import InlineEdit from './InlineEdit.vue'
 import ForkMenu from './ForkMenu.vue'
 import ChatComposer from './ChatComposer.vue'
+import SelectionPopover from './SelectionPopover.vue'
 
 const chat = useChatStore()
 const settings = useSettingsStore()
 
 const scrollEl = ref<HTMLDivElement>()
+const composerRef = ref<InstanceType<typeof ChatComposer>>()
 const { following, isAtBottom, onScroll, scrollToBottom, resume, activate, toggle } = useFollowScroll(scrollEl)
+const { selection, clear: clearSelection } = useTextSelection(scrollEl)
 const editingMessageId = ref<number | null>(null)
 const forkMenuMessageId = ref<number | null>(null)
 
@@ -189,7 +193,7 @@ function onForkNewThread(messageId: number, opts: { background?: boolean }) {
           </div>
 
           <!-- Assistant message -->
-          <div v-else class="flex flex-col items-start gap-1">
+          <div v-else class="flex flex-col items-start gap-1" data-role="assistant">
             <div
               class="max-w-[85%] prose text-sm"
               v-html="renderMarkdown(msg.content)"
@@ -207,7 +211,7 @@ function onForkNewThread(messageId: number, opts: { background?: boolean }) {
         </div>
 
         <!-- Streaming response -->
-        <div v-if="chat.activePhase === 'responding'" class="flex justify-start">
+        <div v-if="chat.activePhase === 'responding'" class="flex justify-start" data-role="assistant">
           <div class="max-w-[85%] prose text-sm" v-html="renderMarkdown(chat.activeStreamText)" />
         </div>
         <div v-else-if="chat.activePhase" class="flex items-center gap-2 text-text-muted">
@@ -242,8 +246,15 @@ function onForkNewThread(messageId: number, opts: { background?: boolean }) {
       <span class="truncate">{{ activeError }}</span>
     </div>
 
+    <!-- Selection popover -->
+    <SelectionPopover
+      :selection="selection"
+      @quote="(text) => { composerRef?.insertQuote(text); clearSelection() }"
+    />
+
     <!-- Composer -->
     <ChatComposer
+      ref="composerRef"
       :active-model="activeModel"
       :can-send="canSend"
       :is-streaming="chat.isStreaming"
