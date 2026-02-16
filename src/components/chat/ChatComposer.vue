@@ -190,16 +190,31 @@ defineExpose({ insertQuote })
         :selected="activeModel"
         @select="emit('model-select', $event)"
       />
-      <button
-        @click="emit('toggle-follow')"
-        class="shrink-0 flex items-center justify-center w-7 h-7 rounded-lg transition-all duration-150 cursor-pointer"
-        :class="following
-          ? 'text-ronna-600 bg-ronna-500/10 hover:bg-ronna-500/15'
-          : 'text-text-muted hover:text-text-secondary hover:bg-surface-hover'"
-      >
-        <ChevronsDown v-if="following" class="w-3.5 h-3.5" />
-        <Equal v-else class="w-3.5 h-3.5" />
-      </button>
+      <div class="flex items-center gap-1">
+        <ActionButton
+          @click="send"
+          :disabled="!canSubmit"
+          class="shrink-0 flex items-center justify-center w-7 h-7 rounded-lg transition-all duration-150"
+          :class="[
+            canSubmit
+              ? 'bg-ronna-600 text-white hover:bg-ronna-700'
+              : 'text-text-muted opacity-30'
+          ]"
+        >
+          <Loader2 v-if="isStreaming" class="w-3.5 h-3.5 animate-spin" />
+          <SendHorizontal v-else class="w-3.5 h-3.5" />
+        </ActionButton>
+        <button
+          @click="emit('toggle-follow')"
+          class="shrink-0 flex items-center justify-center w-7 h-7 rounded-lg transition-all duration-150 cursor-pointer"
+          :class="following
+            ? 'text-ronna-600 bg-ronna-500/10 hover:bg-ronna-500/15'
+            : 'text-text-muted hover:text-text-secondary hover:bg-surface-hover'"
+        >
+          <ChevronsDown v-if="following" class="w-3.5 h-3.5" />
+          <Equal v-else class="w-3.5 h-3.5" />
+        </button>
+      </div>
     </div>
 
     <!-- Composer -->
@@ -235,27 +250,27 @@ defineExpose({ insertQuote })
             :placeholder="blocks.length === 1 ? 'Send a message...' : ''"
           />
 
-          <!-- Left gutter: drag handle -->
+          <!-- Left gutter: drag handle (outside ring) -->
           <div
             v-if="showGutters"
-            class="absolute left-0 inset-y-0 w-6 flex items-center justify-center opacity-0 group-hover/block:opacity-100 transition-opacity duration-100"
+            class="absolute -left-[34px] inset-y-0 w-4 flex items-center justify-center opacity-0 group-hover/block:opacity-100 transition-opacity duration-100"
           >
             <button
               @pointerdown="drag.start(block.id, $event)"
-              class="p-0.5 cursor-grab text-text-muted hover:text-text-secondary"
+              class="cursor-grab text-text-muted hover:text-text-secondary"
             >
               <GripVertical class="w-3.5 h-3.5" />
             </button>
           </div>
 
-          <!-- Right gutter: dismiss -->
+          <!-- Right gutter: dismiss (outside ring) -->
           <div
             v-if="showGutters"
-            class="absolute right-0 inset-y-0 w-6 flex items-center justify-center opacity-0 group-hover/block:opacity-100 transition-opacity duration-100"
+            class="absolute -right-[20px] inset-y-0 w-4 flex items-center justify-center opacity-0 group-hover/block:opacity-100 transition-opacity duration-100"
           >
             <button
               @click="removeBlock(index)"
-              class="p-0.5 text-text-muted hover:text-danger transition-colors cursor-pointer"
+              class="text-text-muted hover:text-danger transition-colors cursor-pointer"
             >
               <X class="w-3 h-3" />
             </button>
@@ -270,20 +285,6 @@ defineExpose({ insertQuote })
         <div class="h-3" aria-hidden="true" />
       </div>
 
-      <!-- Send button -->
-      <ActionButton
-        @click="send"
-        :disabled="!canSubmit"
-        class="shrink-0 self-end flex items-center justify-center w-9 h-9 m-1.5 rounded-xl transition-all duration-150"
-        :class="[
-          canSubmit
-            ? 'bg-ronna-600 text-white hover:bg-ronna-700'
-            : 'text-text-muted opacity-30'
-        ]"
-      >
-        <Loader2 v-if="isStreaming" class="w-4 h-4 animate-spin" />
-        <SendHorizontal v-else class="w-4 h-4" />
-      </ActionButton>
     </div>
   </div>
 </template>
