@@ -12,7 +12,7 @@ The goal is a desktop app where users can start a session on a branch, define ag
 |-----------|--------|------------|
 | Desktop framework | Tauri v2 | Commands, events, channels for Rust↔JS communication |
 | Frontend | Vue 3 + Tailwind 4 + Pinia | `<script setup>`, CSS-first `@import "tailwindcss"`, `@tailwindcss/vite` plugin |
-| Components | shadcn-vue or Radix Vue | Unstyled primitives with Tailwind styling |
+| Components | Custom (no library) | Hand-built components with Tailwind styling |
 | Rust async | Tokio | Actor model per agent, mpsc channels, TaskTracker + CancellationToken |
 | HTTP | reqwest | Connection pooling, reqwest-eventsource for SSE streaming |
 | Git | git2-rs | Worktree operations via libgit2 bindings |
@@ -23,7 +23,7 @@ The goal is a desktop app where users can start a session on a branch, define ag
 
 ---
 
-## Phase 1: Foundation
+## Phase 1: Foundation ✓ COMPLETE
 
 Scaffold the project, establish the build system, and get a window on screen.
 
@@ -31,7 +31,7 @@ Scaffold the project, establish the build system, and get a window on screen.
 
 Create `flake.nix` with a devShell providing:
 - Rust toolchain (stable, with `cargo`, `rustc`, `rustfmt`, `clippy`)
-- Node.js (LTS) + pnpm
+- Node.js (LTS) + Bun
 - Tauri v2 system dependencies (webkit2gtk, libappindicator, etc.)
 - Bubblewrap (`bwrap`)
 - Git
@@ -68,8 +68,98 @@ Ensure all directories are created on first launch.
 ### 1.4 Verify
 
 - `nix develop` drops into shell with all deps
-- `pnpm tauri dev` opens a window with Vue + Tailwind rendering
+- `bun tauri dev` opens a window with Vue + Tailwind rendering
 - Platform directories are created on launch
+
+---
+
+## Frontend: Chat Interface ✓ COMPLETE (built ahead of Phase 6)
+
+The chat UI was built early to validate the interaction model before building the backend engine.
+
+### Current Architecture
+
+```
+src/
+├── App.vue                         # Root layout with sidebar + main area
+├── main.ts                         # Vue + Pinia + Tailwind entry
+├── style.css                       # @import "tailwindcss" + @theme with semantic tokens
+├── router.ts                       # Vue Router (chat, settings)
+├── stores/
+│   ├── chat.ts                     # Chat state (messages, streaming, conversations)
+│   ├── settings.ts                 # Provider config, model preferences
+│   ├── sessions.ts                 # Session state
+│   ├── projects.ts                 # Project state
+│   └── agents.ts                   # Agent state
+├── components/
+│   ├── chat/
+│   │   ├── ChatView.vue            # Main chat view with messages + selection popover
+│   │   ├── ChatComposer.vue        # Block-based rich composer (text + quote blocks)
+│   │   ├── ComposerTextBlock.vue   # Auto-resizing textarea (CSS hidden div trick)
+│   │   ├── ComposerQuoteBlock.vue  # Quote card with ronna-500 stripe
+│   │   ├── SelectionPopover.vue    # Floating "Quote" button on text selection
+│   │   ├── ModelPicker.vue         # Model selector dropdown
+│   │   ├── ModelRow.vue            # Individual model row in picker
+│   │   ├── MessageActions.vue      # Edit/fork/copy actions on messages
+│   │   ├── InlineEdit.vue          # Inline message editing
+│   │   └── ForkMenu.vue            # Conversation fork menu
+│   ├── settings/
+│   │   ├── SettingsView.vue        # Settings layout
+│   │   ├── ProvidersConfig.vue     # API provider/key management
+│   │   ├── RolesEditor.vue         # Role definition editor
+│   │   └── SkillsManager.vue       # Skills configuration
+│   ├── layout/
+│   │   ├── Sidebar.vue             # Main sidebar
+│   │   ├── TopBar.vue              # Window title bar
+│   │   ├── ChatNav.vue             # Conversation list
+│   │   ├── CodeNav.vue             # Code navigation
+│   │   ├── ConversationMenu.vue    # Conversation context menu
+│   │   ├── WindowControls.vue      # Window min/max/close
+│   │   └── StatusBar.vue           # Bottom status bar
+│   └── shared/
+│       ├── ActionButton.vue        # Reusable button primitive
+│       ├── ModalTransition.vue     # Modal enter/leave animation
+│       ├── PopoverTransition.vue   # Popover animation
+│       ├── ContextMenu.vue         # Right-click context menu
+│       ├── ConfirmDialog.vue       # Confirmation modal
+│       ├── BranchPicker.vue        # Git branch selector
+│       └── VirtualList.vue         # Virtualized scroll list
+├── composables/
+│   ├── useFollowScroll.ts          # Auto-scroll with resume button
+│   ├── useTextSelection.ts         # Track text selection in assistant messages
+│   ├── useBlockDrag.ts             # Pointer-event drag reordering for blocks
+│   ├── useAutoResize.ts            # JS textarea auto-resize (used by InlineEdit)
+│   ├── useDismiss.ts               # Click-outside + Escape dismissal
+│   ├── useShiftKey.ts              # Track shift key state
+│   └── useLazyLoad.ts             # Lazy loading utility
+└── lib/
+    ├── composerBlocks.ts           # Block types, factories, serialization
+    ├── markdown.ts                 # Markdown rendering
+    ├── agentState.ts               # Agent state types
+    ├── tauri.ts                    # Typed Tauri invoke/listen wrappers
+    └── types.ts                    # Shared TypeScript types
+```
+
+### Key Features Built
+
+- **Block-based rich composer**: Notion/Gutenberg-style editor with text blocks, quote blocks, drag reordering, keyboard navigation
+- **Quote-reply flow**: Select assistant text → floating "Quote" popover → quote card inserted at cursor → serialized as `> quoted text` on send
+- **Follow mode**: Auto-scroll with floating resume button and toggle
+- **Inline editing**: Edit sent messages in-place
+- **Conversation forking**: Fork conversations from any message
+- **Model picker**: Multi-provider model selection with OpenRouter support
+- **Provider management**: Add/configure API providers with modal editor
+- **Markdown rendering**: Assistant messages rendered as markdown
+- **Semantic color system**: Design tokens in `@theme` block with light/dark support
+
+### Design Tokens
+
+Defined in `src/style.css` `@theme` block:
+- Background: `--color-bg`, `--color-surface-*`
+- Text: `--color-text-primary`, `--color-text-secondary`, `--color-text-muted`
+- Border: `--color-border`, `--color-border-subtle`
+- Brand: `--color-ronna-*` palette
+- Light/dark mode via `.dark` class overrides
 
 ---
 
@@ -321,116 +411,52 @@ src-tauri/src/skills/
 
 ---
 
-## Phase 6: Frontend
+## Phase 6: Frontend ✓ LARGELY COMPLETE (built ahead of schedule)
 
-**Important**: Load the `frontend-design` skill before implementing any UI components. This skill provides design guidance for creating distinctive, production-grade interfaces. All UI work must go through the skill to ensure high design quality and avoid generic AI aesthetics.
+See "Frontend: Chat Interface" section above for the full current architecture. The frontend was built early to validate the interaction model. Remaining frontend work will happen alongside backend phases as new capabilities land (agent mesh panel, diff view, escalation prompts).
 
-Build the UI that ties everything together.
+**Important**: Load the `frontend-design` skill before implementing any new UI components.
 
-### 6.1 Layout & Navigation
+### Remaining Frontend Work (to be built alongside backend phases)
 
-```
-src/
-├── App.vue                 # Root layout
-├── main.ts                 # Vue + Pinia + Tailwind entry
-├── style.css               # @import "tailwindcss" + @theme
-├── stores/
-│   ├── sessions.ts         # Session state (Pinia)
-│   ├── agents.ts           # Agent state per session
-│   └── settings.ts         # User preferences, keys
-├── components/
-│   ├── layout/
-│   │   ├── Sidebar.vue     # Project/session navigation
-│   │   ├── TopBar.vue      # Session controls, branch picker
-│   │   └── StatusBar.vue   # Connection status, active agents
-│   ├── session/
-│   │   ├── SessionView.vue     # Main session view
-│   │   ├── AgentPanel.vue      # Agent activity feed
-│   │   ├── MessageThread.vue   # Agent-to-agent conversation
-│   │   ├── DiffView.vue        # Code diff review
-│   │   └── EscalationModal.vue # Sandbox escalation prompts
-│   ├── settings/
-│   │   ├── KeysConfig.vue      # API key management
-│   │   ├── RolesEditor.vue     # Role definition editor
-│   │   └── SkillsManager.vue   # Skills configuration
-│   └── shared/
-│       ├── BranchPicker.vue    # Git branch selector
-│       └── ModelSelector.vue   # Model picker per role
-└── lib/
-    ├── tauri.ts            # Typed invoke/listen wrappers
-    └── types.ts            # Shared TypeScript types
-```
+- **Agent mesh panel**: Visualize agent communication (Phase 2 dependency)
+- **Diff view**: Review agent code changes inline (Phase 4 dependency)
+- **Escalation modal**: Sandbox escalation prompts (Phase 4 dependency)
+- **Session management**: Create sessions from UI with branch/role selection (Phase 2+4 dependency)
+- **Real-time agent activity feed**: Stream agent actions via Tauri events (Phase 2+3 dependency)
+- **Multi-window support**: Different sessions in different windows
 
-### 6.2 Core Views
+### Tauri Bridge
 
-**Sidebar**: List of projects (detected from recent directories). Under each project, list of active sessions with branch name and agent count.
+Typed TypeScript wrappers in `src/lib/tauri.ts`. Will expand as backend commands are added.
 
-**Session View**: The main workspace. Shows:
-- Agent activity feed (real-time, streaming via Tauri events)
-- Agent mesh visualization (who's talking to whom)
-- File changes (diff view)
-- User input area (send instructions to team lead)
+### Real-Time Updates
 
-**Settings**: API keys, global preferences. Accessible from sidebar.
-
-### 6.3 Tauri Bridge
-
-Typed TypeScript wrappers around `invoke()` and `listen()`:
-
-```typescript
-// lib/tauri.ts
-export const createSession = (config: SessionConfig) =>
-  invoke<SessionId>('create_session', { config })
-
-export const onAgentMessage = (cb: (msg: AgentMessage) => void) =>
-  listen<AgentMessage>('agent-message', (e) => cb(e.payload))
-
-export const onStreamChunk = (cb: (chunk: StreamChunk) => void) =>
-  listen<StreamChunk>('stream-chunk', (e) => cb(e.payload))
-```
-
-### 6.4 Real-Time Updates
-
-Use Tauri events (emitted from Rust) to push to frontend:
+Planned Tauri events (to be emitted from Rust):
 - `agent-message` → agent sent/received a message
 - `agent-action` → agent executed a tool call
 - `stream-chunk` → LLM streaming token
 - `escalation-request` → sandbox escalation prompt
 - `session-state` → session lifecycle changes
 
-Frontend listens via Pinia stores that subscribe to Tauri events on mount.
-
-### 6.5 Multi-Window
-
-Support multiple windows via Tauri's `WebviewWindow`:
-- Each window can show a different project/session
-- All windows share the same Tauri backend state
-- Single-instance ensures only one app process
-
-### 6.6 Verify
-
-- Can create a session from the UI (pick branch, select roles)
-- Agent activity streams in real-time
-- Can send a task to the team lead and watch agents collaborate
-- Escalation prompts appear and approval/denial works
-- Multiple windows show different sessions
+Frontend will listen via Pinia stores that subscribe to Tauri events on mount.
 
 ---
 
 ## Implementation Order
 
-Start with Phase 1 (foundation), then Phase 2 (core engine), as everything else depends on these. Phases 3-5 can be partially parallelized. Phase 6 (frontend) builds incrementally alongside backend work - start with a basic shell in Phase 1 and flesh it out as backend capabilities land.
+Phase 1 and the frontend chat interface are complete. Next: Phase 2 (core engine), then Phases 3-5 can be partially parallelized. Remaining frontend work builds incrementally as backend capabilities land.
 
-**Milestone 1** (Phases 1-2): App launches, agents can message each other in-memory.
-**Milestone 2** (Phase 3): Agents can call LLMs and execute structured tool calls.
-**Milestone 3** (Phase 4): Sessions create worktrees, commands run sandboxed.
-**Milestone 4** (Phase 5): Project context and roles are loaded from `.ronna/` config.
-**Milestone 5** (Phase 6): Full UI with real-time agent activity, diff review, session management.
+**Milestone 1** (Phase 1 + Frontend): ✓ App launches, chat interface works with streaming LLM responses.
+**Milestone 2** (Phase 2): Agents can message each other in-memory via Ronna Lattice.
+**Milestone 3** (Phase 3): Agents can call LLMs and execute structured tool calls.
+**Milestone 4** (Phase 4): Sessions create worktrees, commands run sandboxed.
+**Milestone 5** (Phase 5): Project context and roles are loaded from `.ronna/` config.
 
 ## Verification Strategy
 
 Each phase has a "Verify" section. We test incrementally:
 - **Rust unit tests**: Core logic (Lattice routing, schema validation, role parsing)
 - **Rust integration tests**: Session lifecycle, agent communication, LLM calls (with mock server)
-- **Manual testing**: `pnpm tauri dev` for frontend integration
+- **Manual testing**: `bun tauri dev` for frontend integration
 - **End-to-end**: Create a session, assign a task, watch agents collaborate, review the diff

@@ -183,14 +183,31 @@ Sessions are temporary by design. The valuable knowledge gets distilled into pro
 
 ## 8. UI/UX Concepts
 
-- **Session-based layout**: sessions organized by project, each representing a branch/feature
-- **Multi-session view**: see and switch between parallel sessions without losing context
-- **Real-time agent activity**: see what each agent is doing, their messages, their tool calls
-- **Diff review**: review agent changes inline, comment on diffs, open in editor
-- **Agent mesh panel**: visualize the mesh of agents, their roles, communication flow, and hierarchy
-- **Escalation prompts**: clean UI for granting/denying sandbox escalation requests
-- **Context editor**: manage and edit project context files directly in the app
-- **Branch picker**: select or create branches to start new sessions
+### Implemented
+
+- **Chat-first interface**: Primary interaction is a chat view with streaming markdown responses
+- **Block-based rich composer**: Notion/Gutenberg-style text input with pluggable block types (text, quote, future: images, speech)
+- **Quote-reply**: Select assistant text → floating popover → quote card inserted in composer → serialized as `> quoted text`
+- **Drag reordering**: Blocks reorderable via grip handles (outside the composer box, hover-only)
+- **Follow mode**: Auto-scroll with floating resume button and header toggle
+- **Model picker**: Dropdown with multi-provider model selection
+- **Provider management**: Modal editor for API providers (OpenAI-compatible, Anthropic-compatible, OpenRouter)
+- **Inline message editing**: Edit sent messages in-place
+- **Conversation forking**: Fork conversations from any message point
+- **Semantic color system**: Design tokens in `@theme` block with light/dark mode
+- **Tailwind exclusively**: No CSS anywhere except the theme config block
+- **Custom components only**: No component library — hand-built with Tailwind
+
+### Planned
+
+- **Session-based layout**: Sessions organized by project, each representing a branch/feature
+- **Multi-session view**: See and switch between parallel sessions without losing context
+- **Real-time agent activity**: See what each agent is doing, their messages, their tool calls
+- **Diff review**: Review agent changes inline, comment on diffs, open in editor
+- **Agent mesh panel**: Visualize the mesh of agents, their roles, communication flow, and hierarchy
+- **Escalation prompts**: Clean UI for granting/denying sandbox escalation requests
+- **Context editor**: Manage and edit project context files directly in the app
+- **Branch picker**: Select or create branches to start new sessions
 
 ## 9. Skills System
 
