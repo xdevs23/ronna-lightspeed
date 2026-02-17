@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, nextTick } from 'vue'
+import { ref, nextTick, onMounted } from 'vue'
 
 const props = defineProps<{
   modelValue: string
@@ -79,8 +79,8 @@ defineExpose({ focus, focusAt, cursorPosition })
 </script>
 
 <template>
-  <div class="relative max-h-[200px] overflow-hidden">
-    <div class="whitespace-pre-wrap break-words invisible text-sm leading-relaxed" aria-hidden="true">{{ modelValue }}&nbsp;</div>
+  <div class="relative">
+    <div class="whitespace-pre-wrap break-words invisible text-sm leading-relaxed max-h-[200px]" aria-hidden="true">{{ modelValue }}&nbsp;</div>
     <textarea
       ref="el"
       :value="modelValue"
@@ -88,7 +88,7 @@ defineExpose({ focus, focusAt, cursorPosition })
       @keydown="onKeydown"
       @focus="emit('focus')"
       :placeholder="placeholder"
-      class="absolute inset-0 w-full h-full resize-none overflow-y-auto bg-transparent p-0 text-sm text-text-primary placeholder-text-muted outline-none leading-relaxed"
+      class="absolute inset-0 w-full h-full resize-none overflow-y-auto bg-transparent p-0 text-sm text-text-primary caret-current placeholder-text-muted outline-none leading-relaxed cursor-text"
     />
   </div>
 </template>
