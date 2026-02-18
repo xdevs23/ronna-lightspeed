@@ -209,7 +209,19 @@ Sessions are temporary by design. The valuable knowledge gets distilled into pro
 - **Context editor**: Manage and edit project context files directly in the app
 - **Branch picker**: Select or create branches to start new sessions
 
-## 9. Skills System
+## 9. Provider Module Architecture
+
+Each LLM provider (Anthropic, OpenAI, OpenRouter, Claude Code, etc.) implements the `ProviderModule` trait and registers into a shared `ProviderRegistry`. This enforces strict isolation: common code (lib.rs, store, registry) never imports or references provider-specific types or logic. The registry dispatches generically — providers own their specifics.
+
+- The `ProviderModule` trait is the boundary between generic and specific code
+- All Tauri commands in lib.rs are generic — they take a type/instance ID and dispatch through the registry
+- Provider-specific logic (config schema, streaming, probing, preflight) lives exclusively in provider module files
+- lib.rs registers modules on startup via `build_registry()` — no provider-specific imports beyond the module path
+- Adding a new provider means: implement `ProviderModule` in a new file, register in `build_registry()`
+
+**Considered and rejected**: Tauri v2 inline plugins would give each provider its own command namespace, but inline plugins require painful permission/ACL manifest boilerplate (`build.rs` modifications, capabilities allowlisting per command) for no real gain — since every command already dispatches generically through the trait.
+
+## 10. Skills System
 
 - **v1 - lightweight**: Skills are TOML files with instructions and optional shell scripts
 - Roles are **linked to skills** in config - a frontend developer automatically gets the frontend design skill
@@ -225,7 +237,7 @@ model = "claude-sonnet-4-5-20250929"
 skills = ["frontend-design", "accessibility-audit"]
 ```
 
-## 10. Resolved Design Questions
+## 11. Resolved Design Questions
 
 ### Personality/Tone System
 

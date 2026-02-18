@@ -34,6 +34,8 @@ sha2 = "0.10"
 hex = "0.4"
 wayland-client = "0.31.12"
 rusqlite = { version = "0.33", features = ["bundled"] }
+which = "7"
+tokio-stream = { version = "0.1", features = ["io-util"] }
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

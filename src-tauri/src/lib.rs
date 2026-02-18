@@ -26,6 +26,10 @@ use tracing_subscriber::{fmt, EnvFilter};
 
 const EVENT_AGENT_STATUS: &str = "agent-status";
 
+const SYSTEM_PROMPT: &str = "\
+You are a helpful assistant inside Ronna Lightspeed, a desktop AI application. \
+Respond concisely and directly.";
+
 #[tauri::command]
 fn log_frontend(tag: String, msg: String) {
     tracing::info!(tag, msg, "frontend");
@@ -65,20 +69,21 @@ fn list_provider_instances(
     registry: tauri::State<'_, ProviderRegistry>,
 ) -> Result<Vec<ProviderInstanceRow>, String> {
     let instances = store.list_provider_instances().map_err(|e| e.to_string())?;
-    let conn = store.connection().map_err(|e| e.to_string())?;
 
-    let rows = instances
-        .into_iter()
-        .map(|inst| {
-            let subtitle = registry
-                .get(&inst.provider_type)
-                .and_then(|m| m.summary(&conn, &inst.id).ok().flatten());
-            ProviderInstanceRow {
-                instance: inst,
-                subtitle,
-            }
-        })
-        .collect();
+    let rows = store.with_conn(|conn| {
+        Ok(instances
+            .into_iter()
+            .map(|inst| {
+                let subtitle = registry
+                    .get(&inst.provider_type)
+                    .and_then(|m| m.summary(conn, &inst.id).ok().flatten());
+                ProviderInstanceRow {
+                    instance: inst,
+                    subtitle,
+                }
+            })
+            .collect())
+    }).map_err(|e: store::StoreError| e.to_string())?;
 
     Ok(rows)
 }
@@ -98,8 +103,8 @@ fn get_provider_config(
         .get(&instance.provider_type)
         .ok_or_else(|| format!("unknown provider type: {}", instance.provider_type))?;
 
-    let conn = store.connection().map_err(|e| e.to_string())?;
-    module.get_config(&conn, &provider_id).map_err(|e| e.to_string())
+    store.with_conn(|conn| module.get_config(conn, &provider_id))
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -123,9 +128,7 @@ fn save_provider_instance(
         })
         .map_err(|e| e.to_string())?;
 
-    let conn = store.connection().map_err(|e| e.to_string())?;
-    module
-        .save_config(&conn, &id, config)
+    store.with_conn(|conn| module.save_config(conn, &id, config))
         .map_err(|e| e.to_string())
 }
 
@@ -141,8 +144,7 @@ fn delete_provider_instance(
         .ok_or_else(|| format!("provider {provider_id} not found"))?;
 
     if let Some(module) = registry.get(&instance.provider_type) {
-        let conn = store.connection().map_err(|e| e.to_string())?;
-        let _ = module.delete_config(&conn, &provider_id);
+        let _ = store.with_conn(|conn| module.delete_config(conn, &provider_id));
     }
 
     store
@@ -165,10 +167,8 @@ async fn list_models(
         .get(&instance.provider_type)
         .ok_or_else(|| format!("unknown provider type: {}", instance.provider_type))?;
 
-    let config = {
-        let conn = store.connection().map_err(|e| e.to_string())?;
-        module.get_config(&conn, &provider_id).map_err(|e| e.to_string())?
-    };
+    let config = store.with_conn(|conn| module.get_config(conn, &provider_id))
+        .map_err(|e| e.to_string())?;
 
     module.list_models(config).await.map_err(|e| e.to_string())
 }
@@ -188,12 +188,9 @@ async fn list_all_models(
             None => continue,
         };
 
-        let config = {
-            let conn = store.connection().map_err(|e| e.to_string())?;
-            match module.get_config(&conn, &inst.id) {
-                Ok(c) => c,
-                Err(_) => continue,
-            }
+        let config = match store.with_conn(|conn| module.get_config(conn, &inst.id)) {
+            Ok(c) => c,
+            Err(_) => continue,
         };
 
         match module.list_models(config).await {
@@ -238,10 +235,8 @@ async fn provider_preflight(
         .get(&instance.provider_type)
         .ok_or_else(|| format!("unknown provider type: {}", instance.provider_type))?;
 
-    let config = {
-        let conn = store.connection().map_err(|e| e.to_string())?;
-        module.get_config(&conn, &provider_id).map_err(|e| e.to_string())?
-    };
+    let config = store.with_conn(|conn| module.get_config(conn, &provider_id))
+        .map_err(|e| e.to_string())?;
 
     let channel = on_progress.clone();
     let progress: Box<dyn Fn(String) + Send> = Box::new(move |msg| {
@@ -253,10 +248,7 @@ async fn provider_preflight(
         .await
         .map_err(|e| e.to_string())?;
 
-    // Persist updated config (e.g., resolved binary_path from nix build)
-    let conn = store.connection().map_err(|e| e.to_string())?;
-    module
-        .save_config(&conn, &provider_id, updated_config)
+    store.with_conn(|conn| module.save_config(conn, &provider_id, updated_config))
         .map_err(|e| e.to_string())?;
 
     Ok(())
@@ -462,6 +454,7 @@ async fn send_chat_message(
     app: tauri::AppHandle,
     conversation_id: i64,
     content: String,
+    on_delta: tauri::ipc::Channel<serde_json::Value>,
     store: tauri::State<'_, Store>,
 ) -> Result<i64, String> {
     tracing::info!(conversation_id, content_len = content.len(), "chat message received");
@@ -472,15 +465,13 @@ async fn send_chat_message(
         .map_err(|e| e.to_string())?;
     tracing::debug!(conversation_id, user_msg_id, "user message persisted");
 
-    // Push the persisted message to the frontend via event
+    // Push the persisted message to the frontend via channel
     match store.find_message(user_msg_id) {
         Ok(Some(msg)) => {
-            let payload = serde_json::json!({
+            let _ = on_delta.send(serde_json::json!({
                 "conversation_id": conversation_id,
                 "message": msg,
-            });
-            tracing::debug!(conversation_id, user_msg_id, %payload, "emitting user message delta");
-            let _ = app.emit("chat-delta", payload);
+            }));
         }
         Ok(None) => tracing::error!(conversation_id, user_msg_id, "find_message returned None after insert"),
         Err(e) => tracing::error!(conversation_id, user_msg_id, error = %e, "find_message failed after insert"),
@@ -491,8 +482,7 @@ async fn send_chat_message(
         let title: String = content.chars().take(60).collect();
         let trimmed = title.trim();
         let _ = store.update_conversation_title(conversation_id, trimmed);
-        tracing::debug!(conversation_id, title = trimmed, "emitting title delta");
-        let _ = app.emit("chat-delta", serde_json::json!({
+        let _ = on_delta.send(serde_json::json!({
             "conversation_id": conversation_id,
             "title": trimmed,
         }));
@@ -501,23 +491,25 @@ async fn send_chat_message(
     // Return immediately. The entire stream lifecycle (provider resolution,
     // connection setup, event consumption, response persistence) runs in a
     // background task, fully decoupled from the IPC call.
-    tracing::debug!(conversation_id, "spawning stream task, returning user_msg_id");
-    tokio::spawn(run_chat_stream(app, conversation_id));
+    tokio::spawn(run_chat_stream(app, conversation_id, on_delta));
 
     Ok(user_msg_id)
 }
 
 /// Error-handling wrapper for the background stream task.
-async fn run_chat_stream(app: tauri::AppHandle, conversation_id: i64) {
+async fn run_chat_stream(
+    app: tauri::AppHandle,
+    conversation_id: i64,
+    on_delta: tauri::ipc::Channel<serde_json::Value>,
+) {
     tracing::debug!(conversation_id, "stream task started");
-    if let Err(e) = run_chat_stream_inner(&app, conversation_id).await {
+    if let Err(e) = run_chat_stream_inner(&app, conversation_id, &on_delta).await {
         tracing::error!(conversation_id, error = %e, "stream task failed");
-        let _ = app.emit("chat-delta", serde_json::json!({
+        let _ = on_delta.send(serde_json::json!({
             "conversation_id": conversation_id,
             "error": e,
         }));
     }
-    tracing::debug!(conversation_id, "stream task finished");
 }
 
 /// Resolves the provider, sets up the stream, consumes events, and persists
@@ -525,60 +517,73 @@ async fn run_chat_stream(app: tauri::AppHandle, conversation_id: i64) {
 async fn run_chat_stream_inner(
     app: &tauri::AppHandle,
     conversation_id: i64,
+    on_delta: &tauri::ipc::Channel<serde_json::Value>,
 ) -> Result<(), String> {
     let store = app.state::<Store>();
     let registry = app.state::<ProviderRegistry>();
 
+    tracing::debug!(conversation_id, "stream: finding conversation");
     let conv = store
         .find_conversation(conversation_id)
         .map_err(|e| e.to_string())?
         .ok_or("conversation not found")?;
 
+    tracing::debug!(conversation_id, provider_id = %conv.model.provider_id, "stream: finding provider instance");
     let instance = store
         .find_provider_instance(&conv.model.provider_id)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("provider {} not found", conv.model.provider_id))?;
 
+    tracing::debug!(conversation_id, provider_type = %instance.provider_type, "stream: resolving module");
     let module = registry
         .get(&instance.provider_type)
         .ok_or_else(|| format!("unknown provider type: {}", instance.provider_type))?;
 
-    let (config, session_id) = {
-        let conn = store.connection().map_err(|e| e.to_string())?;
-        let cfg = module
-            .get_config(&conn, &conv.model.provider_id)
-            .map_err(|e| e.to_string())?;
-        let sid = store
-            .get_claude_code_session(conversation_id)
-            .map_err(|e| e.to_string())?;
-        (cfg, sid)
-    };
+    tracing::debug!(conversation_id, "stream: loading config");
+    let mut config = store.with_conn(|conn| module.get_config(conn, &conv.model.provider_id))
+        .map_err(|e| e.to_string())?;
+
+    // Inject a temp workspace dir for providers that spawn subprocesses
+    let work_dir = std::env::temp_dir()
+        .join("ronna-lightspeed")
+        .join("providers")
+        .join(&instance.name)
+        .join(&instance.id)
+        .join("workspace");
+    std::fs::create_dir_all(&work_dir).map_err(|e| e.to_string())?;
+    config["work_dir"] = serde_json::Value::String(work_dir.to_string_lossy().into_owned());
+    let session_id = store
+        .get_claude_code_session(conversation_id)
+        .map_err(|e| e.to_string())?;
 
     let db_messages = store
         .list_messages(conversation_id)
         .map_err(|e| e.to_string())?;
 
-    let llm_messages: Vec<llm::types::Message> = db_messages
-        .iter()
-        .map(|m| llm::types::Message {
-            role: match m.role.as_str() {
-                "system" => llm::types::Role::System,
-                "assistant" => llm::types::Role::Assistant,
-                _ => llm::types::Role::User,
-            },
-            content: llm::types::MessageContent::Text(m.content.clone()),
-        })
-        .collect();
+    let mut llm_messages: Vec<llm::types::Message> = Vec::with_capacity(db_messages.len() + 1);
 
-    tracing::debug!(conversation_id, msg_count = db_messages.len(), "resolved provider, built message history");
+    llm_messages.push(llm::types::Message {
+        role: llm::types::Role::System,
+        content: llm::types::MessageContent::Text(SYSTEM_PROMPT.into()),
+    });
+
+    llm_messages.extend(db_messages.iter().map(|m| llm::types::Message {
+        role: match m.role.as_str() {
+            "system" => llm::types::Role::System,
+            "assistant" => llm::types::Role::Assistant,
+            _ => llm::types::Role::User,
+        },
+        content: llm::types::MessageContent::Text(m.content.clone()),
+    }));
+
+    tracing::debug!(conversation_id, msg_count = db_messages.len(), "stream: invoking provider");
 
     // Signal the frontend that we're setting up the connection
-    let _ = app.emit("chat-delta", serde_json::json!({
+    let _ = on_delta.send(serde_json::json!({
         "conversation_id": conversation_id,
         "status": "waiting",
     }));
 
-    // Set up stream — may involve HTTP handshake or subprocess spawn
     let stream_output = module
         .stream(llm::StreamContext {
             config,
@@ -608,7 +613,7 @@ async fn run_chat_stream_inner(
             Ok(llm::types::StreamEvent::Connected) => {}
             Ok(llm::types::StreamEvent::TextDelta { text }) => {
                 full_text.push_str(&text);
-                let _ = app.emit("chat-delta", serde_json::json!({
+                let _ = on_delta.send(serde_json::json!({
                     "conversation_id": conversation_id,
                     "text": text,
                 }));
@@ -618,7 +623,7 @@ async fn run_chat_stream_inner(
             }
             Err(e) => {
                 tracing::warn!(error = %e, conversation_id, "chat stream error");
-                let _ = app.emit("chat-delta", serde_json::json!({
+                let _ = on_delta.send(serde_json::json!({
                     "conversation_id": conversation_id,
                     "error": e.to_string(),
                 }));
@@ -629,11 +634,10 @@ async fn run_chat_stream_inner(
     }
 
     // Persist assistant message — happens regardless of frontend state
-    tracing::debug!(conversation_id, len = full_text.len(), "stream ended, persisting response");
-    persist_response(app, conversation_id, &full_text);
+    tracing::info!(conversation_id, response_len = full_text.len(), "stream consumption complete");
+    persist_response(app, conversation_id, &full_text, on_delta);
 
-    tracing::debug!(conversation_id, "emitting done delta");
-    let _ = app.emit("chat-delta", serde_json::json!({
+    let _ = on_delta.send(serde_json::json!({
         "conversation_id": conversation_id,
         "done": true,
         "usage": final_usage.map(|u| serde_json::json!({
@@ -645,7 +649,12 @@ async fn run_chat_stream_inner(
     Ok(())
 }
 
-fn persist_response(app: &tauri::AppHandle, conversation_id: i64, text: &str) {
+fn persist_response(
+    app: &tauri::AppHandle,
+    conversation_id: i64,
+    text: &str,
+    on_delta: &tauri::ipc::Channel<serde_json::Value>,
+) {
     if text.is_empty() {
         return;
     }
@@ -654,7 +663,7 @@ fn persist_response(app: &tauri::AppHandle, conversation_id: i64, text: &str) {
         Ok(msg_id) => {
             tracing::info!(conversation_id, len = text.len(), "chat response stored");
             if let Ok(Some(msg)) = store.find_message(msg_id) {
-                let _ = app.emit("chat-delta", serde_json::json!({
+                let _ = on_delta.send(serde_json::json!({
                     "conversation_id": conversation_id,
                     "message": msg,
                 }));
@@ -720,12 +729,10 @@ pub fn run() {
 
             // Initialize provider registry and create per-provider tables
             let registry = build_registry();
-            {
-                let conn = store.connection().expect("failed to acquire db connection");
-                registry
-                    .initialize_all(&conn)
-                    .expect("failed to initialize provider storage");
-            }
+            store.with_conn(|conn| {
+                registry.initialize_all(conn)?;
+                Ok(())
+            }).expect("failed to initialize provider storage");
 
             let manager = SessionManager::load(&store);
 

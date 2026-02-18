@@ -234,10 +234,14 @@ impl Store {
         Ok(())
     }
 
-    /// Expose the raw connection for provider modules that need direct DB access.
-    /// The caller must hold the MutexGuard for the duration of their sync operations.
-    pub fn connection(&self) -> Result<MutexGuard<'_, Connection>, StoreError> {
-        self.conn()
+    /// Run a closure with exclusive DB access. The mutex is acquired once,
+    /// the closure runs, and the lock is released — callers never see the guard.
+    pub fn with_conn<F, R>(&self, f: F) -> Result<R, StoreError>
+    where
+        F: FnOnce(&Connection) -> Result<R, StoreError>,
+    {
+        let conn = self.conn()?;
+        f(&conn)
     }
 
     // --- Sessions ---

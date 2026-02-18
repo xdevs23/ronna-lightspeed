@@ -109,6 +109,69 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE conversations_v4 RENAME TO conversations;
 
     PRAGMA foreign_keys = ON;",
+    // v5: provider module architecture — isolated per-provider config tables,
+    // shared registry, and Claude Code session management.
+    "PRAGMA foreign_keys = OFF;
+
+    -- Shared registry: identity only, no config
+    CREATE TABLE provider_instances (
+        id         TEXT PRIMARY KEY,
+        type       TEXT NOT NULL,
+        name       TEXT NOT NULL,
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    -- Per-provider config tables
+    CREATE TABLE provider_anthropic (
+        provider_id TEXT PRIMARY KEY REFERENCES provider_instances(id) ON DELETE CASCADE,
+        api_key     TEXT NOT NULL,
+        base_url    TEXT
+    );
+
+    CREATE TABLE provider_openai (
+        provider_id TEXT PRIMARY KEY REFERENCES provider_instances(id) ON DELETE CASCADE,
+        api_key     TEXT NOT NULL,
+        base_url    TEXT
+    );
+
+    CREATE TABLE provider_openrouter (
+        provider_id TEXT PRIMARY KEY REFERENCES provider_instances(id) ON DELETE CASCADE,
+        api_key     TEXT NOT NULL,
+        base_url    TEXT
+    );
+
+    CREATE TABLE provider_claude_code (
+        provider_id      TEXT PRIMARY KEY REFERENCES provider_instances(id) ON DELETE CASCADE,
+        source           TEXT NOT NULL DEFAULT 'auto_detect',
+        flake_url        TEXT,
+        binary_path      TEXT,
+        use_subscription INTEGER NOT NULL DEFAULT 1,
+        api_key          TEXT
+    );
+
+    CREATE TABLE provider_claude_code_sessions (
+        conversation_id INTEGER PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE,
+        provider_id     TEXT NOT NULL REFERENCES provider_instances(id) ON DELETE CASCADE,
+        session_id      TEXT NOT NULL,
+        created_at      TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    -- Migrate existing providers → registry + per-type config tables
+    INSERT INTO provider_instances (id, type, name)
+    SELECT id, provider_type, name FROM providers;
+
+    INSERT INTO provider_anthropic (provider_id, api_key, base_url)
+    SELECT id, api_key, base_url FROM providers WHERE provider_type = 'anthropic';
+
+    INSERT INTO provider_openai (provider_id, api_key, base_url)
+    SELECT id, api_key, base_url FROM providers WHERE provider_type = 'openai';
+
+    INSERT INTO provider_openrouter (provider_id, api_key, base_url)
+    SELECT id, api_key, base_url FROM providers WHERE provider_type = 'openrouter';
+
+    DROP TABLE providers;
+
+    PRAGMA foreign_keys = ON;",
 ];
 
 pub fn run(conn: &Connection) -> rusqlite::Result<()> {

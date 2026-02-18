@@ -1,11 +1,18 @@
+use std::future::Future;
+use std::pin::Pin;
+
 use eventsource_stream::Eventsource;
 use futures::stream::{self, StreamExt};
 use reqwest::Client;
+use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::{debug, info, warn};
 
+use crate::store::StoreError;
+
 use super::LlmProvider;
+use super::provider_module::{mask_secret, ProviderModule, StreamContext, StreamOutput};
 use super::types::*;
 
 const API_VERSION: &str = "2023-06-01";
@@ -439,3 +446,135 @@ struct WireModel {
     id: String,
     display_name: Option<String>,
 }
+
+// --- ProviderModule implementation ---
+
+pub struct AnthropicModule;
+
+impl ProviderModule for AnthropicModule {
+    fn type_id(&self) -> &'static str {
+        "anthropic"
+    }
+
+    fn display_name(&self) -> &'static str {
+        "Anthropic"
+    }
+
+    fn description(&self) -> &'static str {
+        "Claude models via Messages API"
+    }
+
+    fn initialize_storage(&self, conn: &Connection) -> Result<(), StoreError> {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS provider_anthropic (
+                provider_id TEXT PRIMARY KEY REFERENCES provider_instances(id) ON DELETE CASCADE,
+                api_key     TEXT NOT NULL,
+                base_url    TEXT
+            )",
+        )?;
+        Ok(())
+    }
+
+    fn get_config(&self, conn: &Connection, provider_id: &str) -> Result<Value, StoreError> {
+        let result = conn
+            .prepare("SELECT api_key, base_url FROM provider_anthropic WHERE provider_id = ?1")?
+            .query_row([provider_id], |row| {
+                Ok(serde_json::json!({
+                    "api_key": row.get::<_, String>(0)?,
+                    "base_url": row.get::<_, Option<String>>(1)?,
+                }))
+            })
+            .optional()?;
+        Ok(result.unwrap_or(Value::Null))
+    }
+
+    fn save_config(
+        &self,
+        conn: &Connection,
+        provider_id: &str,
+        config: Value,
+    ) -> Result<(), StoreError> {
+        let api_key = config["api_key"].as_str().unwrap_or("");
+        let base_url = config["base_url"].as_str();
+        conn.execute(
+            "INSERT INTO provider_anthropic (provider_id, api_key, base_url)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(provider_id) DO UPDATE SET
+                 api_key = excluded.api_key,
+                 base_url = excluded.base_url",
+            (provider_id, api_key, base_url),
+        )?;
+        Ok(())
+    }
+
+    fn delete_config(&self, conn: &Connection, provider_id: &str) -> Result<(), StoreError> {
+        conn.execute(
+            "DELETE FROM provider_anthropic WHERE provider_id = ?1",
+            [provider_id],
+        )?;
+        Ok(())
+    }
+
+    fn summary(&self, conn: &Connection, provider_id: &str) -> Result<Option<String>, StoreError> {
+        let config = self.get_config(conn, provider_id)?;
+        if config.is_null() {
+            return Ok(None);
+        }
+
+        let mut parts = Vec::new();
+        if let Some(key) = config["api_key"].as_str().filter(|k| !k.is_empty()) {
+            parts.push(mask_secret(key));
+        }
+        if let Some(url) = config["base_url"].as_str() {
+            parts.push(url.to_string());
+        }
+        Ok(if parts.is_empty() { None } else { Some(parts.join(" · ")) })
+    }
+
+    fn stream(
+        &self,
+        ctx: StreamContext,
+    ) -> Pin<Box<dyn Future<Output = Result<StreamOutput, LlmError>> + Send + '_>> {
+        Box::pin(async move {
+            let api_key = ctx.config["api_key"]
+                .as_str()
+                .ok_or_else(|| LlmError::MissingKey("anthropic".into()))?
+                .to_string();
+            let base_url = ctx.config["base_url"].as_str().map(String::from);
+
+            let provider = AnthropicProvider::new(api_key, base_url);
+            let request = CompletionRequest {
+                model: ctx.model,
+                messages: ctx.messages,
+                tools: vec![],
+                max_tokens: 4096,
+                temperature: None,
+                stream: true,
+            };
+
+            let events = provider.stream(request).await?;
+            Ok(StreamOutput {
+                events,
+                session_id: None,
+            })
+        })
+    }
+
+    fn list_models(
+        &self,
+        config: Value,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<ModelInfo>, LlmError>> + Send + '_>> {
+        Box::pin(async move {
+            let api_key = config["api_key"]
+                .as_str()
+                .ok_or_else(|| LlmError::MissingKey("anthropic".into()))?
+                .to_string();
+            let base_url = config["base_url"].as_str().map(String::from);
+
+            let provider = AnthropicProvider::new(api_key, base_url);
+            provider.list_models().await
+        })
+    }
+}
+
+use rusqlite::OptionalExtension;

@@ -19,6 +19,7 @@ You are the co-architect and lead engineer of **Ronna Lightspeed** - a multi-age
 - Linux-first, platform-abstracted where it matters
 - JSON-based structured communication everywhere - no text parsing hacks
 - Every architectural decision should be intentional and documented
+- Common code must never be tainted with module-specific logic — modules own their specifics, shared code stays generic
 
 ## Project documentation
 

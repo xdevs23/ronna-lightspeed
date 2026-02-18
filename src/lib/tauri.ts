@@ -131,8 +131,15 @@ export const deleteConversation = (conversationId: number) =>
 export const listMessages = (conversationId: number) =>
   invoke<ChatMessage[]>('list_messages', { conversationId })
 
-export const sendChatMessage = (conversationId: number, content: string) =>
-  invoke<number>('send_chat_message', { conversationId, content })
+export function sendChatMessage(
+  conversationId: number,
+  content: string,
+  onDelta: (delta: ChatDelta) => void,
+): Promise<number> {
+  const channel = new Channel<ChatDelta>()
+  channel.onmessage = onDelta
+  return invoke<number>('send_chat_message', { conversationId, content, onDelta: channel })
+}
 
 export const forkConversation = (
   conversationId: number,
@@ -173,9 +180,6 @@ export interface AgentStatusEvent {
 }
 
 // --- Event listeners ---
-
-export const onChatDelta = (cb: (delta: ChatDelta) => void): Promise<UnlistenFn> =>
-  listen<ChatDelta>('chat-delta', (e) => cb(e.payload))
 
 export const onAgentMessage = (cb: (msg: AgentMessage) => void): Promise<UnlistenFn> =>
   listen<AgentMessage>('agent-message', (e) => cb(e.payload))
