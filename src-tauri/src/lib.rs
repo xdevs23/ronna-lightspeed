@@ -470,13 +470,20 @@ async fn send_chat_message(
     let user_msg_id = store
         .insert_message(conversation_id, "user", &content)
         .map_err(|e| e.to_string())?;
+    tracing::debug!(conversation_id, user_msg_id, "user message persisted");
 
     // Push the persisted message to the frontend via event
-    if let Ok(Some(msg)) = store.find_message(user_msg_id) {
-        let _ = app.emit("chat-delta", serde_json::json!({
-            "conversation_id": conversation_id,
-            "message": msg,
-        }));
+    match store.find_message(user_msg_id) {
+        Ok(Some(msg)) => {
+            let payload = serde_json::json!({
+                "conversation_id": conversation_id,
+                "message": msg,
+            });
+            tracing::debug!(conversation_id, user_msg_id, %payload, "emitting user message delta");
+            let _ = app.emit("chat-delta", payload);
+        }
+        Ok(None) => tracing::error!(conversation_id, user_msg_id, "find_message returned None after insert"),
+        Err(e) => tracing::error!(conversation_id, user_msg_id, error = %e, "find_message failed after insert"),
     }
 
     // Auto-title from first message
@@ -484,6 +491,7 @@ async fn send_chat_message(
         let title: String = content.chars().take(60).collect();
         let trimmed = title.trim();
         let _ = store.update_conversation_title(conversation_id, trimmed);
+        tracing::debug!(conversation_id, title = trimmed, "emitting title delta");
         let _ = app.emit("chat-delta", serde_json::json!({
             "conversation_id": conversation_id,
             "title": trimmed,
@@ -493,6 +501,7 @@ async fn send_chat_message(
     // Return immediately. The entire stream lifecycle (provider resolution,
     // connection setup, event consumption, response persistence) runs in a
     // background task, fully decoupled from the IPC call.
+    tracing::debug!(conversation_id, "spawning stream task, returning user_msg_id");
     tokio::spawn(run_chat_stream(app, conversation_id));
 
     Ok(user_msg_id)
@@ -500,12 +509,15 @@ async fn send_chat_message(
 
 /// Error-handling wrapper for the background stream task.
 async fn run_chat_stream(app: tauri::AppHandle, conversation_id: i64) {
+    tracing::debug!(conversation_id, "stream task started");
     if let Err(e) = run_chat_stream_inner(&app, conversation_id).await {
+        tracing::error!(conversation_id, error = %e, "stream task failed");
         let _ = app.emit("chat-delta", serde_json::json!({
             "conversation_id": conversation_id,
             "error": e,
         }));
     }
+    tracing::debug!(conversation_id, "stream task finished");
 }
 
 /// Resolves the provider, sets up the stream, consumes events, and persists
@@ -557,6 +569,8 @@ async fn run_chat_stream_inner(
             content: llm::types::MessageContent::Text(m.content.clone()),
         })
         .collect();
+
+    tracing::debug!(conversation_id, msg_count = db_messages.len(), "resolved provider, built message history");
 
     // Signal the frontend that we're setting up the connection
     let _ = app.emit("chat-delta", serde_json::json!({
@@ -615,8 +629,10 @@ async fn run_chat_stream_inner(
     }
 
     // Persist assistant message — happens regardless of frontend state
+    tracing::debug!(conversation_id, len = full_text.len(), "stream ended, persisting response");
     persist_response(app, conversation_id, &full_text);
 
+    tracing::debug!(conversation_id, "emitting done delta");
     let _ = app.emit("chat-delta", serde_json::json!({
         "conversation_id": conversation_id,
         "done": true,

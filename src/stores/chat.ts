@@ -104,12 +104,18 @@ export const useChatStore = defineStore('chat', () => {
     const targetId = convId ?? activeConversationId.value
     if (!targetId) return
 
+    tauri.logFrontend('chat-send', `conv=${targetId} content.len=${content.length} activeConv=${activeConversationId.value} cacheHas=${messageCache.has(targetId)}`)
+
     pending.set(targetId, '')
     streamBuffer.set(targetId, '')
     streamPhases.set(targetId, 'sending')
 
     tauri.sendChatMessage(targetId, content)
+      .then((msgId) => {
+        tauri.logFrontend('chat-send', `conv=${targetId} sendChatMessage resolved, user_msg_id=${msgId}`)
+      })
       .catch((e) => {
+        tauri.logFrontend('chat-send', `conv=${targetId} sendChatMessage REJECTED: ${e}`)
         streamErrors.set(targetId, String(e))
         clearStream(targetId)
       })
@@ -209,10 +215,15 @@ export const useChatStore = defineStore('chat', () => {
   function handleDelta(delta: ChatDelta) {
     const id = delta.conversation_id
 
+    // Log every delta for debugging (visible in backend logs via log_frontend)
+    const fields = Object.keys(delta).filter((k) => k !== 'conversation_id' && delta[k as keyof ChatDelta] != null)
+    tauri.logFrontend('chat-delta', `conv=${id} fields=[${fields.join(',')}]${delta.message ? ` msg.id=${delta.message.id} msg.role=${delta.message.role}` : ''}${delta.text ? ` text.len=${delta.text.length}` : ''}${delta.error ? ` error=${delta.error}` : ''}`)
+
     // Backend-persisted message (user or assistant) — append to cache
     if (delta.message) {
       const msgs = messageCache.get(id) ?? []
       messageCache.set(id, [...msgs, delta.message])
+      tauri.logFrontend('chat-delta', `conv=${id} appended ${delta.message.role} message, cache now has ${msgs.length + 1} messages`)
     }
 
     // Conversation title updated by the backend
