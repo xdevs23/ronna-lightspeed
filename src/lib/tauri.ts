@@ -8,7 +8,7 @@ import type {
   StreamChunk,
   EscalationRequest,
   EscalationResponse,
-  ModelProvider,
+  ProviderInstance,
   TrackedProject,
   RoleDefinition,
   SkillDefinition,
@@ -68,19 +68,38 @@ export const loadSkills = (projectPath: string) =>
 export const showWindowControls = () =>
   invoke<boolean>('show_window_controls')
 
-// --- Provider commands ---
+// --- Provider commands (module architecture) ---
 
-export const listProviders = () =>
-  invoke<ModelProvider[]>('list_providers')
+export const probeProvider = <T = Record<string, unknown>>(typeId: string) =>
+  invoke<T>('probe_provider', { typeId })
 
-export const saveProvider = (provider: ModelProvider) =>
-  invoke<void>('save_provider', { provider })
+export const listProviderInstances = () =>
+  invoke<ProviderInstance[]>('list_provider_instances')
+
+export const getProviderConfig = (providerId: string) =>
+  invoke<unknown>('get_provider_config', { providerId })
+
+export const saveProviderInstance = (
+  id: string,
+  typeId: string,
+  name: string,
+  config: unknown,
+) => invoke<void>('save_provider_instance', { id, typeId, name, config })
+
+export const deleteProviderInstance = (providerId: string) =>
+  invoke<void>('delete_provider_instance', { providerId })
 
 export const listModels = (providerId: string) =>
   invoke<ModelInfo[]>('list_models', { providerId })
 
-export const deleteProvider = (providerId: string) =>
-  invoke<void>('delete_provider', { providerId })
+export function providerPreflight(
+  providerId: string,
+  onProgress: (msg: string) => void,
+): Promise<void> {
+  const channel = new Channel<string>()
+  channel.onmessage = onProgress
+  return invoke<void>('provider_preflight', { providerId, onProgress: channel })
+}
 
 // --- Model commands ---
 
@@ -112,15 +131,8 @@ export const deleteConversation = (conversationId: number) =>
 export const listMessages = (conversationId: number) =>
   invoke<ChatMessage[]>('list_messages', { conversationId })
 
-export function sendChatMessage(
-  conversationId: number,
-  content: string,
-  onDelta: (delta: ChatDelta) => void,
-): Promise<number> {
-  const channel = new Channel<ChatDelta>()
-  channel.onmessage = onDelta
-  return invoke<number>('send_chat_message', { conversationId, content, onDelta: channel })
-}
+export const sendChatMessage = (conversationId: number, content: string) =>
+  invoke<number>('send_chat_message', { conversationId, content })
 
 export const forkConversation = (
   conversationId: number,
@@ -161,6 +173,9 @@ export interface AgentStatusEvent {
 }
 
 // --- Event listeners ---
+
+export const onChatDelta = (cb: (delta: ChatDelta) => void): Promise<UnlistenFn> =>
+  listen<ChatDelta>('chat-delta', (e) => cb(e.payload))
 
 export const onAgentMessage = (cb: (msg: AgentMessage) => void): Promise<UnlistenFn> =>
   listen<AgentMessage>('agent-message', (e) => cb(e.payload))

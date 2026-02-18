@@ -45,6 +45,10 @@ export const useChatStore = defineStore('chat', () => {
   const isStreaming = computed(() => activePhase.value !== null)
   const streamingConversations = computed(() => new Set(streamPhases.keys()))
 
+  // Global delta listener — receives all chat-delta events from the backend.
+  // Set up once at store creation, never torn down.
+  tauri.onChatDelta(handleDelta)
+
   const { ensureLoaded } = useLazyLoad(async () => {
     conversations.value = await tauri.listConversations()
   })
@@ -93,24 +97,19 @@ export const useChatStore = defineStore('chat', () => {
     const targetId = convId ?? activeConversationId.value
     if (!targetId) return
 
-    const userMsg: ChatMessage = {
-      id: -Date.now(),
-      role: 'user',
-      content,
-      created_at: new Date().toISOString(),
-    }
-
-    const cached = messageCache.get(targetId) ?? []
-    messageCache.set(targetId, [...cached, userMsg])
-
     pending.set(targetId, '')
     streamBuffer.set(targetId, '')
     streamPhases.set(targetId, 'sending')
 
-    tauri.sendChatMessage(targetId, content, handleDelta)
+    // Fire-and-forget: backend persists the user message, spawns the
+    // stream in a background task, and emits deltas via Tauri events.
+    // We reload from DB to pick up the persisted user message + title.
+    tauri.sendChatMessage(targetId, content)
       .then(() => reload(targetId))
-      .catch((e) => streamErrors.set(targetId, String(e)))
-      .finally(() => clearStream(targetId))
+      .catch((e) => {
+        streamErrors.set(targetId, String(e))
+        clearStream(targetId)
+      })
   }
 
   async function reload(convId: number) {
@@ -227,8 +226,17 @@ export const useChatStore = defineStore('chat', () => {
       scheduleFlush(id)
     }
 
-    if (delta.done || delta.error) {
+    if (delta.error) {
       flush(id)
+      streamErrors.set(id, delta.error)
+      clearStream(id)
+    }
+
+    if (delta.done) {
+      flush(id)
+      // Reload from DB to get the persisted assistant message,
+      // then clear stream state so the UI transitions seamlessly.
+      reload(id).finally(() => clearStream(id))
     }
   }
 
@@ -256,6 +264,5 @@ export const useChatStore = defineStore('chat', () => {
     forkSwitchModel,
     forkNewThread,
     unlinkFromParent,
-    handleDelta,
   }
 })

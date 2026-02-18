@@ -15,12 +15,12 @@ mod platform;
 use futures::StreamExt;
 
 use chat::{BranchPoint, ChatMessage, Conversation, ModelEntry};
-use llm::providers::ModelProvider;
+use llm::ProviderRegistry;
 use platform::Platform;
 use project::tracked::TrackedProject;
 use session::manager::SessionManager;
 use session::types::SessionInfo;
-use store::Store;
+use store::{ProviderInstance, Store};
 use tauri::{Emitter, Manager};
 use tracing_subscriber::{fmt, EnvFilter};
 
@@ -38,76 +38,228 @@ fn show_window_controls() -> bool {
     !platform::wayland::compositor_supports_ssd()
 }
 
-// --- Provider commands ---
+// --- Provider commands (new module architecture) ---
 
 #[tauri::command]
-fn list_providers(store: tauri::State<'_, Store>) -> Result<Vec<ModelProvider>, String> {
-    store.list_providers().map_err(|e| e.to_string())
+async fn probe_provider(
+    type_id: String,
+    registry: tauri::State<'_, ProviderRegistry>,
+) -> Result<serde_json::Value, String> {
+    let module = registry
+        .get(&type_id)
+        .ok_or_else(|| format!("unknown provider type: {type_id}"))?;
+
+    module.probe().await.map_err(|e| e.to_string())
+}
+
+#[derive(serde::Serialize)]
+struct ProviderInstanceRow {
+    #[serde(flatten)]
+    instance: ProviderInstance,
+    subtitle: Option<String>,
 }
 
 #[tauri::command]
-fn save_provider(provider: ModelProvider, store: tauri::State<'_, Store>) -> Result<(), String> {
-    store.save_provider(&provider).map_err(|e| e.to_string())
+fn list_provider_instances(
+    store: tauri::State<'_, Store>,
+    registry: tauri::State<'_, ProviderRegistry>,
+) -> Result<Vec<ProviderInstanceRow>, String> {
+    let instances = store.list_provider_instances().map_err(|e| e.to_string())?;
+    let conn = store.connection().map_err(|e| e.to_string())?;
+
+    let rows = instances
+        .into_iter()
+        .map(|inst| {
+            let subtitle = registry
+                .get(&inst.provider_type)
+                .and_then(|m| m.summary(&conn, &inst.id).ok().flatten());
+            ProviderInstanceRow {
+                instance: inst,
+                subtitle,
+            }
+        })
+        .collect();
+
+    Ok(rows)
 }
 
 #[tauri::command]
-fn delete_provider(provider_id: String, store: tauri::State<'_, Store>) -> Result<(), String> {
-    store.delete_provider(&provider_id).map_err(|e| e.to_string())
+fn get_provider_config(
+    provider_id: String,
+    store: tauri::State<'_, Store>,
+    registry: tauri::State<'_, ProviderRegistry>,
+) -> Result<serde_json::Value, String> {
+    let instance = store
+        .find_provider_instance(&provider_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("provider {provider_id} not found"))?;
+
+    let module = registry
+        .get(&instance.provider_type)
+        .ok_or_else(|| format!("unknown provider type: {}", instance.provider_type))?;
+
+    let conn = store.connection().map_err(|e| e.to_string())?;
+    module.get_config(&conn, &provider_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn save_provider_instance(
+    id: String,
+    type_id: String,
+    name: String,
+    config: serde_json::Value,
+    store: tauri::State<'_, Store>,
+    registry: tauri::State<'_, ProviderRegistry>,
+) -> Result<(), String> {
+    let module = registry
+        .get(&type_id)
+        .ok_or_else(|| format!("unknown provider type: {type_id}"))?;
+
+    store
+        .save_provider_instance(&ProviderInstance {
+            id: id.clone(),
+            provider_type: type_id,
+            name,
+        })
+        .map_err(|e| e.to_string())?;
+
+    let conn = store.connection().map_err(|e| e.to_string())?;
+    module
+        .save_config(&conn, &id, config)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn delete_provider_instance(
+    provider_id: String,
+    store: tauri::State<'_, Store>,
+    registry: tauri::State<'_, ProviderRegistry>,
+) -> Result<(), String> {
+    let instance = store
+        .find_provider_instance(&provider_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("provider {provider_id} not found"))?;
+
+    if let Some(module) = registry.get(&instance.provider_type) {
+        let conn = store.connection().map_err(|e| e.to_string())?;
+        let _ = module.delete_config(&conn, &provider_id);
+    }
+
+    store
+        .delete_provider_instance(&provider_id)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 async fn list_models(
     provider_id: String,
     store: tauri::State<'_, Store>,
+    registry: tauri::State<'_, ProviderRegistry>,
 ) -> Result<Vec<llm::types::ModelInfo>, String> {
-    let provider_config = store
-        .find_provider(&provider_id)
+    let instance = store
+        .find_provider_instance(&provider_id)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("provider {provider_id} not found"))?;
-    let provider = llm::AnyProvider::from_config(&provider_config);
-    provider.list_models().await.map_err(|e| e.to_string())
+
+    let module = registry
+        .get(&instance.provider_type)
+        .ok_or_else(|| format!("unknown provider type: {}", instance.provider_type))?;
+
+    let config = {
+        let conn = store.connection().map_err(|e| e.to_string())?;
+        module.get_config(&conn, &provider_id).map_err(|e| e.to_string())?
+    };
+
+    module.list_models(config).await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 async fn list_all_models(
     store: tauri::State<'_, Store>,
+    registry: tauri::State<'_, ProviderRegistry>,
 ) -> Result<Vec<ModelEntry>, String> {
-    let providers = store.list_providers().map_err(|e| e.to_string())?;
+    let instances = store.list_provider_instances().map_err(|e| e.to_string())?;
 
-    let futures: Vec<_> = providers
-        .iter()
-        .map(|p| {
-            let provider = llm::AnyProvider::from_config(p);
-            let provider_id = p.id.clone();
-            let provider_name = p.name.clone();
-            async move {
-                match provider.list_models().await {
-                    Ok(models) => models
-                        .into_iter()
-                        .map(|m| ModelEntry {
-                            id: None,
-                            external_id: m.id,
-                            display_name: m.name,
-                            vendor: m.vendor,
-                            provider_id: provider_id.clone(),
-                            provider_name: provider_name.clone(),
-                        })
-                        .collect::<Vec<_>>(),
-                    Err(e) => {
-                        tracing::warn!(
-                            provider_id,
-                            error = %e,
-                            "failed to list models, skipping"
-                        );
-                        vec![]
-                    }
+    let mut all_models = Vec::new();
+
+    for inst in &instances {
+        let module = match registry.get(&inst.provider_type) {
+            Some(m) => m,
+            None => continue,
+        };
+
+        let config = {
+            let conn = store.connection().map_err(|e| e.to_string())?;
+            match module.get_config(&conn, &inst.id) {
+                Ok(c) => c,
+                Err(_) => continue,
+            }
+        };
+
+        match module.list_models(config).await {
+            Ok(models) => {
+                for m in models {
+                    all_models.push(ModelEntry {
+                        id: None,
+                        external_id: m.id,
+                        display_name: m.name,
+                        vendor: m.vendor,
+                        provider_id: inst.id.clone(),
+                        provider_name: inst.name.clone(),
+                    });
                 }
             }
-        })
-        .collect();
+            Err(e) => {
+                tracing::warn!(
+                    provider_id = inst.id,
+                    error = %e,
+                    "failed to list models, skipping"
+                );
+            }
+        }
+    }
 
-    let results = futures::future::join_all(futures).await;
-    Ok(results.into_iter().flatten().collect())
+    Ok(all_models)
+}
+
+#[tauri::command]
+async fn provider_preflight(
+    provider_id: String,
+    on_progress: tauri::ipc::Channel<String>,
+    store: tauri::State<'_, Store>,
+    registry: tauri::State<'_, ProviderRegistry>,
+) -> Result<(), String> {
+    let instance = store
+        .find_provider_instance(&provider_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("provider {provider_id} not found"))?;
+
+    let module = registry
+        .get(&instance.provider_type)
+        .ok_or_else(|| format!("unknown provider type: {}", instance.provider_type))?;
+
+    let config = {
+        let conn = store.connection().map_err(|e| e.to_string())?;
+        module.get_config(&conn, &provider_id).map_err(|e| e.to_string())?
+    };
+
+    let channel = on_progress.clone();
+    let progress: Box<dyn Fn(String) + Send> = Box::new(move |msg| {
+        let _ = channel.send(msg);
+    });
+
+    let updated_config = module
+        .preflight(config, progress)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    // Persist updated config (e.g., resolved binary_path from nix build)
+    let conn = store.connection().map_err(|e| e.to_string())?;
+    module
+        .save_config(&conn, &provider_id, updated_config)
+        .map_err(|e| e.to_string())?;
+
+    Ok(())
 }
 
 #[tauri::command]
@@ -307,42 +459,76 @@ fn list_branch_points(
 
 #[tauri::command]
 async fn send_chat_message(
+    app: tauri::AppHandle,
     conversation_id: i64,
     content: String,
-    on_delta: tauri::ipc::Channel<serde_json::Value>,
     store: tauri::State<'_, Store>,
 ) -> Result<i64, String> {
     tracing::info!(conversation_id, content_len = content.len(), "chat message received");
 
-    // Auto-title from first user message (check before inserting)
-    let is_first = store
-        .message_count(conversation_id)
-        .map_err(|e| e.to_string())? == 0;
-
-    // Insert user message
-    store
+    // Persist user message immediately — survives any frontend disruption
+    let user_msg_id = store
         .insert_message(conversation_id, "user", &content)
         .map_err(|e| e.to_string())?;
 
-    if is_first {
+    // Auto-title from first message
+    if store.message_count(conversation_id).unwrap_or(1) == 1 {
         let title: String = content.chars().take(60).collect();
         let _ = store.update_conversation_title(conversation_id, title.trim());
     }
 
-    // Load conversation config
+    // Return immediately. The entire stream lifecycle (provider resolution,
+    // connection setup, event consumption, response persistence) runs in a
+    // background task, fully decoupled from the IPC call.
+    tokio::spawn(run_chat_stream(app, conversation_id));
+
+    Ok(user_msg_id)
+}
+
+/// Error-handling wrapper for the background stream task.
+async fn run_chat_stream(app: tauri::AppHandle, conversation_id: i64) {
+    if let Err(e) = run_chat_stream_inner(&app, conversation_id).await {
+        let _ = app.emit("chat-delta", serde_json::json!({
+            "conversation_id": conversation_id,
+            "error": e,
+        }));
+    }
+}
+
+/// Resolves the provider, sets up the stream, consumes events, and persists
+/// the assistant response. Runs independently of the frontend.
+async fn run_chat_stream_inner(
+    app: &tauri::AppHandle,
+    conversation_id: i64,
+) -> Result<(), String> {
+    let store = app.state::<Store>();
+    let registry = app.state::<ProviderRegistry>();
+
     let conv = store
         .find_conversation(conversation_id)
         .map_err(|e| e.to_string())?
         .ok_or("conversation not found")?;
 
-    // Resolve LLM provider
-    let provider_config = store
-        .find_provider(&conv.model.provider_id)
+    let instance = store
+        .find_provider_instance(&conv.model.provider_id)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("provider {} not found", conv.model.provider_id))?;
-    let provider = llm::AnyProvider::from_config(&provider_config);
 
-    // Build message history
+    let module = registry
+        .get(&instance.provider_type)
+        .ok_or_else(|| format!("unknown provider type: {}", instance.provider_type))?;
+
+    let (config, session_id) = {
+        let conn = store.connection().map_err(|e| e.to_string())?;
+        let cfg = module
+            .get_config(&conn, &conv.model.provider_id)
+            .map_err(|e| e.to_string())?;
+        let sid = store
+            .get_claude_code_session(conversation_id)
+            .map_err(|e| e.to_string())?;
+        (cfg, sid)
+    };
+
     let db_messages = store
         .list_messages(conversation_id)
         .map_err(|e| e.to_string())?;
@@ -359,53 +545,53 @@ async fn send_chat_message(
         })
         .collect();
 
-    let request = llm::types::CompletionRequest {
-        model: conv.model.external_id,
-        messages: llm_messages,
-        tools: vec![],
-        max_tokens: 4096,
-        temperature: None,
-        stream: true,
-    };
-
-    // Stream returns immediately — HTTP request happens lazily on first poll
-    let mut event_stream = provider
-        .stream(request)
-        .await
-        .map_err(|e| e.to_string())?;
-
-    // Request is built, stream is ready — transition to waiting before polling
-    // (first poll sends the HTTP request and blocks until response)
-    let _ = on_delta.send(serde_json::json!({
+    // Signal the frontend that we're setting up the connection
+    let _ = app.emit("chat-delta", serde_json::json!({
         "conversation_id": conversation_id,
         "status": "waiting",
     }));
 
-    let mut full_text = String::new();
+    // Set up stream — may involve HTTP handshake or subprocess spawn
+    let stream_output = module
+        .stream(llm::StreamContext {
+            config,
+            conversation_id,
+            messages: llm_messages,
+            model: conv.model.external_id,
+            session_id,
+        })
+        .await
+        .map_err(|e| e.to_string())?;
 
-    while let Some(event) = event_stream.next().await {
+    if let Some(ref sid) = stream_output.session_id {
+        let _ = store.save_claude_code_session(
+            conversation_id,
+            &conv.model.provider_id,
+            sid,
+        );
+    }
+
+    // Consume the event stream
+    let mut events = stream_output.events;
+    let mut full_text = String::new();
+    let mut final_usage = None;
+
+    while let Some(event) = events.next().await {
         match event {
             Ok(llm::types::StreamEvent::Connected) => {}
             Ok(llm::types::StreamEvent::TextDelta { text }) => {
                 full_text.push_str(&text);
-                let _ = on_delta.send(serde_json::json!({
+                let _ = app.emit("chat-delta", serde_json::json!({
                     "conversation_id": conversation_id,
                     "text": text,
                 }));
             }
             Ok(llm::types::StreamEvent::MessageEnd { usage, .. }) => {
-                let _ = on_delta.send(serde_json::json!({
-                    "conversation_id": conversation_id,
-                    "done": true,
-                    "usage": {
-                        "input_tokens": usage.input_tokens,
-                        "output_tokens": usage.output_tokens,
-                    },
-                }));
+                final_usage = Some(usage);
             }
             Err(e) => {
-                tracing::warn!(error = %e, "chat stream error");
-                let _ = on_delta.send(serde_json::json!({
+                tracing::warn!(error = %e, conversation_id, "chat stream error");
+                let _ = app.emit("chat-delta", serde_json::json!({
                     "conversation_id": conversation_id,
                     "error": e.to_string(),
                 }));
@@ -415,21 +601,30 @@ async fn send_chat_message(
         }
     }
 
-    // Store assistant response (even partial on error)
-    let assistant_msg_id = if !full_text.is_empty() {
-        tracing::info!(
-            conversation_id,
-            response_len = full_text.len(),
-            "chat response stored"
-        );
-        store
-            .insert_message(conversation_id, "assistant", &full_text)
-            .map_err(|e| e.to_string())?
-    } else {
-        0
-    };
+    // Persist assistant message — happens regardless of frontend state
+    persist_response(app, conversation_id, &full_text);
 
-    Ok(assistant_msg_id)
+    let _ = app.emit("chat-delta", serde_json::json!({
+        "conversation_id": conversation_id,
+        "done": true,
+        "usage": final_usage.map(|u| serde_json::json!({
+            "input_tokens": u.input_tokens,
+            "output_tokens": u.output_tokens,
+        })),
+    }));
+
+    Ok(())
+}
+
+fn persist_response(app: &tauri::AppHandle, conversation_id: i64, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    let store = app.state::<Store>();
+    match store.insert_message(conversation_id, "assistant", text) {
+        Ok(_) => tracing::info!(conversation_id, len = text.len(), "chat response stored"),
+        Err(e) => tracing::error!(conversation_id, error = %e, "failed to store chat response"),
+    }
 }
 
 // --- Git commands ---
@@ -449,6 +644,15 @@ fn list_branches(project_path: String) -> Result<Vec<String>, String> {
     }
     branches.sort();
     Ok(branches)
+}
+
+fn build_registry() -> ProviderRegistry {
+    let mut registry = ProviderRegistry::new();
+    registry.register(Box::new(llm::anthropic::AnthropicModule));
+    registry.register(Box::new(llm::openai::OpenAiModule));
+    registry.register(Box::new(llm::openai::OpenRouterModule));
+    registry.register(Box::new(llm::claude_code::ClaudeCodeModule));
+    registry
 }
 
 pub fn run() {
@@ -477,20 +681,33 @@ pub fn run() {
             let store =
                 Store::open(&db_path, &config_dir).expect("failed to open database");
 
+            // Initialize provider registry and create per-provider tables
+            let registry = build_registry();
+            {
+                let conn = store.connection().expect("failed to acquire db connection");
+                registry
+                    .initialize_all(&conn)
+                    .expect("failed to initialize provider storage");
+            }
+
             let manager = SessionManager::load(&store);
 
             app.manage(store);
+            app.manage(registry);
             app.manage(manager);
 
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             show_window_controls,
-            list_providers,
-            save_provider,
-            delete_provider,
+            probe_provider,
+            list_provider_instances,
+            get_provider_config,
+            save_provider_instance,
+            delete_provider_instance,
             list_models,
             list_all_models,
+            provider_preflight,
             recent_models,
             frequent_models,
             list_projects,
