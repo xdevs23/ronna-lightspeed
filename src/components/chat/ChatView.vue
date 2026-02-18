@@ -2,6 +2,7 @@
 import { ref, computed, watch, onMounted } from 'vue'
 import { useChatStore } from '@/stores/chat'
 import { useSettingsStore } from '@/stores/settings'
+import { useModelCatalog } from '@/stores/models'
 import { renderMarkdown } from '@/lib/markdown'
 import type { ModelEntry } from '@/lib/types'
 import { useFollowScroll } from '@/composables/useFollowScroll'
@@ -15,6 +16,7 @@ import SelectionPopover from './SelectionPopover.vue'
 
 const chat = useChatStore()
 const settings = useSettingsStore()
+const catalog = useModelCatalog()
 
 const scrollEl = ref<HTMLDivElement>()
 const composerRef = ref<InstanceType<typeof ChatComposer>>()
@@ -41,7 +43,12 @@ const activeError = computed(() =>
     : '',
 )
 
-const canSend = computed(() => !chat.isStreaming && hasModel.value)
+const modelReady = computed(() => {
+  if (!activeModel.value) return false
+  return catalog.isProviderReady(activeModel.value.provider_id)
+})
+
+const canSend = computed(() => !chat.isStreaming && hasModel.value && modelReady.value)
 
 const activeBranchPoints = computed(() => {
   if (!chat.activeConversationId) return new Map<number, number>()
@@ -50,6 +57,7 @@ const activeBranchPoints = computed(() => {
 })
 
 onMounted(async () => {
+  catalog.load()
   await chat.ensureLoaded()
   if (chat.activeConversationId) {
     await chat.selectConversation(chat.activeConversationId)

@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { ref, shallowRef, computed, onMounted, nextTick } from 'vue'
+import { ref, computed, onMounted, nextTick } from 'vue'
 import type { ModelEntry } from '@/lib/types'
-import { listAllModels, recentModels, frequentModels } from '@/lib/tauri'
+import { recentModels, frequentModels } from '@/lib/tauri'
+import { useModelCatalog } from '@/stores/models'
 import { useDismiss } from '@/composables/useDismiss'
 import { ChevronDown, Search, Loader2, Clock, TrendingUp, Layers } from 'lucide-vue-next'
 import ModelRow from './ModelRow.vue'
@@ -23,10 +24,11 @@ const popoverEl = ref<HTMLElement>()
 const searchEl = ref<HTMLInputElement>()
 const search = ref('')
 
+const catalog = useModelCatalog()
+const allModels = computed(() => catalog.models)
+
 const recents = ref<ModelEntry[]>([])
-const allModels = ref<ModelEntry[]>([])
 const frequents = ref<ModelEntry[]>([])
-const loadingAll = ref(false)
 const loadedOnce = ref(false)
 
 const triggerLabel = computed(() => {
@@ -87,23 +89,9 @@ const topPicks = computed(() => {
   ]
 })
 
-const cachedModels = shallowRef<ModelEntry[] | null>(null)
-
 async function loadData() {
   recents.value = await recentModels(5)
-
-  if (cachedModels.value) {
-    allModels.value = cachedModels.value
-  } else {
-    loadingAll.value = true
-    try {
-      const models = await listAllModels()
-      allModels.value = models
-      cachedModels.value = models
-    } finally {
-      loadingAll.value = false
-    }
-  }
+  catalog.load()
 
   if (!loadedOnce.value) {
     const recentIds = recents.value
@@ -169,7 +157,12 @@ onMounted(() => {
         class="text-[10px] text-text-muted truncate hidden sm:inline"
       >{{ triggerLabel.provider }}</span>
 
+      <Loader2
+        v-if="selected && !catalog.isProviderReady(selected.provider_id)"
+        class="w-3 h-3 text-text-muted animate-spin ml-0.5 shrink-0"
+      />
       <ChevronDown
+        v-else
         class="w-3 h-3 text-text-muted transition-transform duration-200 ml-0.5 shrink-0"
         :class="open && 'rotate-180'"
       />
@@ -272,10 +265,12 @@ onMounted(() => {
                 <Layers class="w-3 h-3 inline-block mr-1 -mt-px" />All Models
               </p>
 
-              <!-- Loading -->
-              <div v-if="loadingAll" class="flex items-center justify-center gap-2 py-6">
-                <Loader2 class="w-3.5 h-3.5 animate-spin text-text-muted" />
-                <span class="text-[11px] text-text-muted">Loading models...</span>
+              <!-- Loading badge -->
+              <div v-if="catalog.loadingCount > 0" class="flex items-center gap-1.5 px-2 py-1.5">
+                <Loader2 class="w-3 h-3 animate-spin text-text-muted" />
+                <span class="text-[10px] text-text-muted">
+                  Loading {{ catalog.loadingCount }} provider{{ catalog.loadingCount > 1 ? 's' : '' }}…
+                </span>
               </div>
 
               <!-- Model list (virtualized) -->
@@ -285,7 +280,7 @@ onMounted(() => {
                 </template>
               </VirtualList>
 
-              <div v-else-if="!loadingAll" class="py-6 text-center">
+              <div v-else-if="catalog.loadingCount === 0" class="py-6 text-center">
                 <p class="text-[11px] text-text-muted">No providers configured</p>
                 <p class="text-[10px] text-text-muted mt-0.5">Add one in Settings</p>
               </div>

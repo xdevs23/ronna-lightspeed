@@ -1,117 +1,192 @@
 <script setup lang="ts">
-import { ref, computed, onMounted } from 'vue'
-import type { ModelProvider, ProviderType } from '@/lib/types'
-import { listProviders, saveProvider, deleteProvider } from '@/lib/tauri'
+import { ref, computed, onMounted, watch, nextTick } from 'vue'
+import type { ProviderInstance, ProviderType, HttpProviderConfig, ClaudeCodeConfig } from '@/lib/types'
+import {
+  listProviderInstances,
+  saveProviderInstance,
+  deleteProviderInstance,
+  getProviderConfig,
+  providerPreflight,
+} from '@/lib/tauri'
+import { useModelCatalog } from '@/stores/models'
 import { X, Plus, Trash2, Server, ChevronDown, Check } from 'lucide-vue-next'
 import ActionButton from '@/components/shared/ActionButton.vue'
 import PopoverTransition from '@/components/shared/PopoverTransition.vue'
 import ModalTransition from '@/components/shared/ModalTransition.vue'
+import HttpProviderForm from '@/components/providers/HttpProviderForm.vue'
+import ClaudeCodeForm from '@/components/providers/ClaudeCodeForm.vue'
 
-const providers = ref<ModelProvider[]>([])
-const editing = ref<ModelProvider | null>(null)
+const catalog = useModelCatalog()
+const instances = ref<ProviderInstance[]>([])
+
+interface EditingState {
+  id: string
+  type: ProviderType
+  name: string
+  config: unknown
+}
+
+const editing = ref<EditingState | null>(null)
 const isNew = ref(false)
+const vendorOpen = ref(false)
+const preflightRunning = ref(false)
+const preflightLog = ref<string[]>([])
+const preflightDone = ref<'success' | 'error' | null>(null)
+const logContainer = ref<HTMLElement | null>(null)
+
+watch(preflightLog, () => {
+  nextTick(() => {
+    if (logContainer.value) {
+      logContainer.value.scrollTop = logContainer.value.scrollHeight
+    }
+  })
+})
 
 onMounted(async () => {
-  providers.value = await listProviders()
+  instances.value = await listProviderInstances()
 })
 
 const PROVIDER_VENDORS: { id: ProviderType; label: string; description: string }[] = [
   { id: 'anthropic', label: 'Anthropic', description: 'Claude models via Messages API' },
   { id: 'openai', label: 'OpenAI', description: 'GPT, o-series, or any compatible API' },
   { id: 'openrouter', label: 'OpenRouter', description: 'Unified access to hundreds of models' },
+  { id: 'claude_code', label: 'Claude Code', description: 'Claude CLI with tool use and agentic coding' },
 ]
 
 const vendorLabel = (type: ProviderType) =>
   PROVIDER_VENDORS.find((v) => v.id === type)?.label ?? type
 
-const vendorOpen = ref(false)
+function defaultConfig(type: ProviderType): HttpProviderConfig | ClaudeCodeConfig {
+  if (type === 'claude_code') {
+    return {
+      source: 'auto_detect',
+      flake_url: null,
+      binary_path: null,
+      use_subscription: true,
+      api_key: null,
+    }
+  }
+  return { api_key: '', base_url: null }
+}
+
+const canSave = computed(() => {
+  if (!editing.value || !editing.value.name.trim() || preflightRunning.value || preflightDone.value) return false
+  const { type, config } = editing.value
+
+  if (type === 'claude_code') {
+    const cc = config as ClaudeCodeConfig
+    if (cc.source === 'nix_flake' && !cc.flake_url?.trim()) return false
+    if (cc.source === 'absolute_path' && !cc.binary_path?.trim()) return false
+    if (!cc.use_subscription && !cc.api_key?.trim()) return false
+    return true
+  }
+
+  const http = config as HttpProviderConfig
+  return !!http.api_key?.trim()
+})
 
 function selectVendor(id: ProviderType) {
   if (!editing.value) return
   editing.value.type = id
+  editing.value.config = defaultConfig(id)
   vendorOpen.value = false
 }
-
-const canSave = computed(() => {
-  if (!editing.value) return false
-  return editing.value.name.trim() !== '' && editing.value.api_key.trim() !== ''
-})
 
 function addProvider() {
   editing.value = {
     id: crypto.randomUUID(),
-    name: '',
     type: 'anthropic',
-    api_key: '',
-    base_url: undefined,
+    name: '',
+    config: defaultConfig('anthropic'),
   }
   isNew.value = true
 }
 
-function editProvider(provider: ModelProvider) {
-  editing.value = { ...provider }
+async function editProvider(instance: ProviderInstance) {
+  const config = await getProviderConfig(instance.id)
+  editing.value = {
+    id: instance.id,
+    type: instance.type,
+    name: instance.name,
+    config,
+  }
   isNew.value = false
 }
 
-function cancelEdit() {
+function closeModal() {
   editing.value = null
   isNew.value = false
   vendorOpen.value = false
+  preflightLog.value = []
+  preflightDone.value = null
+}
+
+function cancelEdit() {
+  if (preflightRunning.value) return
+  closeModal()
 }
 
 async function saveEdit() {
   if (!editing.value || !canSave.value) return
+  const { id, type, name, config } = editing.value
 
-  await saveProvider(editing.value)
+  await saveProviderInstance(id, type, name, config)
 
-  const idx = providers.value.findIndex((p) => p.id === editing.value!.id)
-  if (idx >= 0) {
-    providers.value[idx] = { ...editing.value }
-  } else {
-    providers.value.push({ ...editing.value })
+  if (type === 'claude_code') {
+    preflightRunning.value = true
+    preflightLog.value = ['Initializing...']
+    try {
+      await providerPreflight(id, (msg) => {
+        preflightLog.value = [...preflightLog.value, msg]
+      })
+      preflightDone.value = 'success'
+      preflightLog.value = [...preflightLog.value, 'Done.']
+    } catch (err) {
+      preflightDone.value = 'error'
+      preflightLog.value = [...preflightLog.value, `Error: ${err}`]
+    }
+    preflightRunning.value = false
+    instances.value = await listProviderInstances()
+    catalog.invalidate()
+    return
   }
 
-  editing.value = null
-  isNew.value = false
-  vendorOpen.value = false
+  instances.value = await listProviderInstances()
+  catalog.invalidate()
+  closeModal()
 }
 
 async function removeProvider(id: string) {
-  await deleteProvider(id)
-  providers.value = providers.value.filter((p) => p.id !== id)
-  if (editing.value?.id === id) {
-    editing.value = null
-    isNew.value = false
-  }
-}
-
-function mask(key: string): string {
-  if (!key || key.length < 12) return '••••••••'
-  return key.slice(0, 7) + '•••' + key.slice(-4)
+  await deleteProviderInstance(id)
+  instances.value = instances.value.filter((p) => p.id !== id)
+  catalog.invalidate()
+  if (editing.value?.id === id) closeModal()
 }
 </script>
 
 <template>
   <div class="space-y-4">
     <!-- Provider list -->
-    <div v-if="providers.length > 0" class="space-y-2">
+    <div v-if="instances.length > 0" class="space-y-2">
       <div
-        v-for="provider in providers"
-        :key="provider.id"
-        @click="editProvider(provider)"
+        v-for="instance in instances"
+        :key="instance.id"
+        @click="editProvider(instance)"
         class="group flex items-center gap-4 px-4 py-3.5 rounded-2xl cursor-pointer transition-all duration-150 bg-bg hover:bg-surface-hover"
       >
         <div class="flex-1 min-w-0">
           <div class="flex items-center gap-2.5">
-            <span class="text-sm font-medium text-text-primary">{{ provider.name }}</span>
+            <span class="text-sm font-medium text-text-primary">{{ instance.name }}</span>
             <span class="px-2 py-0.5 rounded-lg text-[11px] font-medium text-text-muted bg-border-subtle">
-              {{ vendorLabel(provider.type) }}
+              {{ vendorLabel(instance.type) }}
             </span>
           </div>
-          <span class="text-xs font-mono text-text-muted mt-0.5 block">{{ mask(provider.api_key) }}</span>
+          <p v-if="instance.subtitle" class="text-xs text-text-muted mt-0.5 truncate font-mono">
+            {{ instance.subtitle }}
+          </p>
         </div>
         <ActionButton
-          @click.stop="removeProvider(provider.id)"
+          @click.stop="removeProvider(instance.id)"
           class="shrink-0 flex items-center justify-center w-7 h-7 rounded-lg opacity-0 group-hover:opacity-100 text-text-muted hover:text-danger transition-all duration-150"
         >
           <Trash2 class="w-4 h-4" />
@@ -120,7 +195,7 @@ function mask(key: string): string {
     </div>
 
     <!-- Empty state -->
-    <div v-if="providers.length === 0 && !editing" class="flex flex-col items-center py-16">
+    <div v-if="instances.length === 0 && !editing" class="flex flex-col items-center py-16">
       <div class="w-12 h-12 rounded-2xl bg-bg flex items-center justify-center mb-4">
         <Server class="w-6 h-6 text-text-muted" />
       </div>
@@ -137,7 +212,7 @@ function mask(key: string): string {
 
     <!-- Add button (when providers exist) -->
     <ActionButton
-      v-if="providers.length > 0 && !editing"
+      v-if="instances.length > 0 && !editing"
       @click="addProvider"
       class="flex items-center gap-2 px-4 py-2.5 rounded-xl text-sm font-medium text-text-muted hover:text-text-secondary hover:bg-bg transition-all duration-150"
     >
@@ -148,114 +223,145 @@ function mask(key: string): string {
     <!-- Modal -->
     <ModalTransition :open="!!editing" @close="cancelEdit">
       <div v-if="editing" class="relative w-full max-w-md rounded-3xl bg-surface-raised shadow-2xl ring-1 ring-border p-6 space-y-5">
-              <!-- Header -->
-              <div class="flex items-center justify-between">
-                <h2 class="text-lg font-semibold text-text-primary">
-                  {{ isNew ? 'New Provider' : 'Edit Provider' }}
-                </h2>
+        <!-- Header -->
+        <div class="flex items-center justify-between">
+          <h2 class="text-lg font-semibold text-text-primary">
+            {{ isNew ? 'New Provider' : 'Edit Provider' }}
+          </h2>
+          <ActionButton
+            @click="cancelEdit"
+            class="flex items-center justify-center w-7 h-7 rounded-[10px] text-text-muted hover:text-text-secondary bg-bg hover:bg-surface-hover transition-all duration-150"
+          >
+            <X class="w-3.5 h-3.5" />
+          </ActionButton>
+        </div>
+
+        <div class="space-y-4">
+          <!-- Vendor selector (new mode) -->
+          <div v-if="isNew" class="relative">
+            <label class="block text-[11px] font-medium text-text-muted uppercase tracking-wider mb-1.5">Vendor</label>
+            <ActionButton
+              @click="vendorOpen = !vendorOpen"
+              class="w-full flex items-center justify-between px-4 py-3 rounded-xl bg-bg hover:bg-surface-hover transition-all duration-150"
+            >
+              <div class="text-left">
+                <span class="block text-sm font-medium text-text-primary">{{ vendorLabel(editing.type) }}</span>
+                <span class="block text-xs text-text-muted mt-0.5">
+                  {{ PROVIDER_VENDORS.find(p => p.id === editing?.type)?.description }}
+                </span>
+              </div>
+              <ChevronDown
+                class="w-4 h-4 shrink-0 text-text-muted transition-transform duration-150"
+                :class="vendorOpen ? 'rotate-180' : ''"
+              />
+            </ActionButton>
+
+            <PopoverTransition origin="bottom">
+              <div v-if="vendorOpen" class="absolute z-10 left-0 right-0 mt-1.5 rounded-xl bg-surface-raised shadow-xl ring-1 ring-border overflow-hidden">
                 <ActionButton
-                  @click="cancelEdit"
-                  class="flex items-center justify-center w-7 h-7 rounded-[10px] text-text-muted hover:text-text-secondary bg-bg hover:bg-surface-hover transition-all duration-150"
+                  v-for="pt in PROVIDER_VENDORS"
+                  :key="pt.id"
+                  @click="selectVendor(pt.id)"
+                  class="w-full flex items-center gap-3 px-4 py-3 text-left transition-colors duration-100"
+                  :class="editing.type === pt.id ? 'bg-bg' : 'hover:bg-bg/50'"
                 >
-                  <X class="w-3.5 h-3.5" />
+                  <div class="flex-1 min-w-0">
+                    <span class="block text-sm font-medium text-text-primary">{{ pt.label }}</span>
+                    <span class="block text-xs text-text-muted mt-0.5">{{ pt.description }}</span>
+                  </div>
+                  <Check v-if="editing.type === pt.id" class="w-4 h-4 shrink-0 text-ronna-500" />
                 </ActionButton>
               </div>
+            </PopoverTransition>
+          </div>
 
-              <!-- Form -->
-              <div class="space-y-4">
-                <!-- Vendor selector -->
-                <div class="relative">
-                  <label class="block text-[11px] font-medium text-text-muted uppercase tracking-wider mb-1.5">Vendor</label>
-                  <ActionButton
-                    @click="vendorOpen = !vendorOpen"
-                    class="w-full flex items-center justify-between px-4 py-3 rounded-xl bg-bg hover:bg-surface-hover transition-all duration-150"
-                  >
-                    <div class="text-left">
-                      <span class="block text-sm font-medium text-text-primary">{{ vendorLabel(editing.type) }}</span>
-                      <span class="block text-xs text-text-muted mt-0.5">{{ PROVIDER_VENDORS.find(p => p.id === editing?.type)?.description }}</span>
-                    </div>
-                    <ChevronDown
-                      class="w-4 h-4 shrink-0 text-text-muted transition-transform duration-150"
-                      :class="vendorOpen ? 'rotate-180' : ''"
-                    />
-                  </ActionButton>
+          <!-- Vendor badge (edit mode — type is fixed) -->
+          <div v-else>
+            <label class="block text-[11px] font-medium text-text-muted uppercase tracking-wider mb-1.5">Vendor</label>
+            <div class="px-4 py-3 rounded-xl bg-bg">
+              <span class="text-sm font-medium text-text-primary">{{ vendorLabel(editing.type) }}</span>
+            </div>
+          </div>
 
-                  <PopoverTransition origin="bottom">
-                    <div v-if="vendorOpen" class="absolute z-10 left-0 right-0 mt-1.5 rounded-xl bg-surface-raised shadow-xl ring-1 ring-border overflow-hidden">
-                      <ActionButton
-                        v-for="pt in PROVIDER_VENDORS"
-                        :key="pt.id"
-                        @click="selectVendor(pt.id)"
-                        class="w-full flex items-center gap-3 px-4 py-3 text-left transition-colors duration-100"
-                        :class="[
-                          editing.type === pt.id
-                            ? 'bg-bg'
-                            : 'hover:bg-bg/50'
-                        ]"
-                      >
-                        <div class="flex-1 min-w-0">
-                          <span class="block text-sm font-medium text-text-primary">{{ pt.label }}</span>
-                          <span class="block text-xs text-text-muted mt-0.5">{{ pt.description }}</span>
-                        </div>
-                        <Check
-                          v-if="editing.type === pt.id"
-                          class="w-4 h-4 shrink-0 text-ronna-500"
-                        />
-                      </ActionButton>
-                    </div>
-                  </PopoverTransition>
-                </div>
+          <!-- Name -->
+          <div>
+            <label class="block text-[11px] font-medium text-text-muted uppercase tracking-wider mb-1.5">Name</label>
+            <input
+              v-model="editing.name"
+              type="text"
+              :placeholder="vendorLabel(editing.type) + ' Production'"
+              class="w-full px-3.5 py-2.5 rounded-xl text-sm bg-bg text-text-primary placeholder-text-muted outline-none focus:ring-2 focus:ring-ronna-500/30 transition-shadow duration-150"
+            />
+          </div>
 
-                <div>
-                  <label class="block text-[11px] font-medium text-text-muted uppercase tracking-wider mb-1.5">Name</label>
-                  <input
-                    v-model="editing.name"
-                    type="text"
-                    placeholder="e.g. Anthropic Production"
-                    class="w-full px-3.5 py-2.5 rounded-xl text-sm bg-bg text-text-primary placeholder-text-muted outline-none focus:ring-2 focus:ring-ronna-500/30 transition-shadow duration-150"
-                  />
-                </div>
+          <!-- Dynamic config form -->
+          <HttpProviderForm
+            v-if="editing.type !== 'claude_code'"
+            :model-value="(editing.config as HttpProviderConfig)"
+            @update:model-value="editing.config = $event"
+            :vendor="(editing.type as 'anthropic' | 'openai' | 'openrouter')"
+          />
+          <ClaudeCodeForm
+            v-else
+            :model-value="(editing.config as ClaudeCodeConfig)"
+            @update:model-value="editing.config = $event"
+          />
 
-                <div>
-                  <label class="block text-[11px] font-medium text-text-muted uppercase tracking-wider mb-1.5">API Key</label>
-                  <input
-                    v-model="editing.api_key"
-                    type="password"
-                    placeholder="sk-..."
-                    class="w-full px-3.5 py-2.5 rounded-xl text-sm font-mono bg-bg text-text-primary placeholder-text-muted outline-none focus:ring-2 focus:ring-ronna-500/30 transition-shadow duration-150"
-                  />
-                </div>
+          <!-- Preflight log -->
+          <div v-if="preflightLog.length > 0" class="space-y-2">
+            <div class="flex items-center gap-2">
+              <div
+                v-if="preflightRunning"
+                class="w-3.5 h-3.5 border-2 border-ronna-500 border-t-transparent rounded-full animate-spin shrink-0"
+              />
+              <span
+                v-if="preflightDone === 'success'"
+                class="w-2 h-2 rounded-full bg-success shrink-0"
+              />
+              <span
+                v-if="preflightDone === 'error'"
+                class="w-2 h-2 rounded-full bg-danger shrink-0"
+              />
+              <span class="text-[11px] font-medium text-text-muted uppercase tracking-wider">
+                {{ preflightRunning ? 'Building' : preflightDone === 'success' ? 'Complete' : 'Failed' }}
+              </span>
+            </div>
+            <div
+              ref="logContainer"
+              class="max-h-40 overflow-y-auto rounded-xl bg-bg px-4 py-3 font-mono text-[11px] leading-relaxed text-text-secondary"
+            >
+              <div v-for="(line, i) in preflightLog" :key="i">{{ line }}</div>
+            </div>
+          </div>
+        </div>
 
-                <div>
-                  <label class="block text-[11px] font-medium text-text-muted uppercase tracking-wider mb-1.5">
-                    Base URL
-                    <span class="normal-case tracking-normal text-border ml-1">optional</span>
-                  </label>
-                  <input
-                    v-model="editing.base_url"
-                    type="text"
-                    placeholder="https://api.anthropic.com"
-                    class="w-full px-3.5 py-2.5 rounded-xl text-sm font-mono bg-bg text-text-primary placeholder-text-muted outline-none focus:ring-2 focus:ring-ronna-500/30 transition-shadow duration-150"
-                  />
-                </div>
-              </div>
-
-              <!-- Actions -->
-              <div class="flex items-center justify-end gap-2 pt-1">
-                <ActionButton
-                  @click="cancelEdit"
-                  class="px-4 py-2 rounded-xl text-sm font-medium text-text-muted hover:text-text-secondary transition-colors duration-150"
-                >
-                  Cancel
-                </ActionButton>
-                <ActionButton
-                  @click="saveEdit"
-                  :disabled="!canSave"
-                  class="px-5 py-2 rounded-xl text-sm font-medium bg-ronna-600 text-white hover:bg-ronna-700 disabled:opacity-30 transition-all duration-150"
-                >
-                  {{ isNew ? 'Add' : 'Save' }}
-                </ActionButton>
-              </div>
+        <!-- Actions -->
+        <div class="flex items-center justify-end gap-2 pt-1">
+          <template v-if="preflightDone">
+            <ActionButton
+              @click="closeModal"
+              class="px-5 py-2 rounded-xl text-sm font-medium bg-ronna-600 text-white hover:bg-ronna-700 transition-all duration-150"
+            >
+              {{ preflightDone === 'success' ? 'Done' : 'Close' }}
+            </ActionButton>
+          </template>
+          <template v-else>
+            <ActionButton
+              @click="cancelEdit"
+              :disabled="preflightRunning"
+              class="px-4 py-2 rounded-xl text-sm font-medium text-text-muted hover:text-text-secondary disabled:opacity-30 transition-colors duration-150"
+            >
+              Cancel
+            </ActionButton>
+            <ActionButton
+              @click="saveEdit"
+              :disabled="!canSave"
+              class="px-5 py-2 rounded-xl text-sm font-medium bg-ronna-600 text-white hover:bg-ronna-700 disabled:opacity-30 transition-all duration-150"
+            >
+              {{ preflightRunning ? 'Building...' : isNew ? 'Add' : 'Save' }}
+            </ActionButton>
+          </template>
+        </div>
       </div>
     </ModalTransition>
   </div>
