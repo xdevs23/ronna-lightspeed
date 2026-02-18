@@ -93,15 +93,41 @@ export interface EscalationResponse {
   approved: boolean
 }
 
-export type ProviderType = 'openai' | 'anthropic' | 'openrouter'
+export type ProviderType = 'anthropic' | 'openai' | 'openrouter' | 'claude_code'
 
-export interface ModelProvider {
+// Minimal shared registry row — just identity, no config
+export interface ProviderInstance {
   id: string
-  name: string
   type: ProviderType
-  api_key: string
-  base_url?: string
+  name: string
+  subtitle?: string | null
 }
+
+// HTTP provider config (Anthropic, OpenAI, OpenRouter)
+export interface HttpProviderConfig {
+  api_key: string
+  base_url?: string | null
+}
+
+// Claude Code provider config
+export type ClaudeCodeSource = 'auto_detect' | 'nix_flake' | 'absolute_path'
+export type ClaudeCodeAuthStatus = 'authenticated' | 'not_authenticated' | 'cli_not_found'
+
+export interface ClaudeCodeConfig {
+  source: ClaudeCodeSource
+  flake_url?: string | null
+  binary_path?: string | null
+  use_subscription: boolean
+  api_key?: string | null
+  auth_status?: ClaudeCodeAuthStatus
+}
+
+export interface ClaudeCodeProbe {
+  cli_path: string | null
+  nix_available: boolean
+  auth_status: ClaudeCodeAuthStatus
+}
+
 
 export interface SkillDefinition {
   name: string
@@ -174,6 +200,8 @@ export interface ChatDelta {
   error?: string
   status?: ChatStreamPhase
   usage?: { input_tokens: number; output_tokens: number }
+  message?: ChatMessage
+  title?: string
 }
 
 export interface BranchPoint {

@@ -471,10 +471,23 @@ async fn send_chat_message(
         .insert_message(conversation_id, "user", &content)
         .map_err(|e| e.to_string())?;
 
+    // Push the persisted message to the frontend via event
+    if let Ok(Some(msg)) = store.find_message(user_msg_id) {
+        let _ = app.emit("chat-delta", serde_json::json!({
+            "conversation_id": conversation_id,
+            "message": msg,
+        }));
+    }
+
     // Auto-title from first message
     if store.message_count(conversation_id).unwrap_or(1) == 1 {
         let title: String = content.chars().take(60).collect();
-        let _ = store.update_conversation_title(conversation_id, title.trim());
+        let trimmed = title.trim();
+        let _ = store.update_conversation_title(conversation_id, trimmed);
+        let _ = app.emit("chat-delta", serde_json::json!({
+            "conversation_id": conversation_id,
+            "title": trimmed,
+        }));
     }
 
     // Return immediately. The entire stream lifecycle (provider resolution,
@@ -622,7 +635,15 @@ fn persist_response(app: &tauri::AppHandle, conversation_id: i64, text: &str) {
     }
     let store = app.state::<Store>();
     match store.insert_message(conversation_id, "assistant", text) {
-        Ok(_) => tracing::info!(conversation_id, len = text.len(), "chat response stored"),
+        Ok(msg_id) => {
+            tracing::info!(conversation_id, len = text.len(), "chat response stored");
+            if let Ok(Some(msg)) = store.find_message(msg_id) {
+                let _ = app.emit("chat-delta", serde_json::json!({
+                    "conversation_id": conversation_id,
+                    "message": msg,
+                }));
+            }
+        }
         Err(e) => tracing::error!(conversation_id, error = %e, "failed to store chat response"),
     }
 }

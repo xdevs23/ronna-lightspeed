@@ -46,7 +46,10 @@ export const useChatStore = defineStore('chat', () => {
   const streamingConversations = computed(() => new Set(streamPhases.keys()))
 
   // Global delta listener — receives all chat-delta events from the backend.
-  // Set up once at store creation, never torn down.
+  // Set up once at store creation, never torn down. The backend pushes
+  // persisted messages, title updates, stream text, errors, and completion
+  // signals through this single channel. The frontend never polls the DB
+  // during active chat — it only renders what the backend pushes.
   tauri.onChatDelta(handleDelta)
 
   const { ensureLoaded } = useLazyLoad(async () => {
@@ -93,6 +96,10 @@ export const useChatStore = defineStore('chat', () => {
     return forked
   }
 
+  // Pure intent — fires off the send command and returns. The backend
+  // persists the user message and pushes it back via chat-delta event.
+  // No DB polling, no optimistic rendering. The handleDelta listener
+  // appends the message when the backend confirms it.
   function send(content: string, convId?: number) {
     const targetId = convId ?? activeConversationId.value
     if (!targetId) return
@@ -101,24 +108,11 @@ export const useChatStore = defineStore('chat', () => {
     streamBuffer.set(targetId, '')
     streamPhases.set(targetId, 'sending')
 
-    // Fire-and-forget: backend persists the user message, spawns the
-    // stream in a background task, and emits deltas via Tauri events.
-    // We reload from DB to pick up the persisted user message + title.
     tauri.sendChatMessage(targetId, content)
-      .then(() => reload(targetId))
       .catch((e) => {
         streamErrors.set(targetId, String(e))
         clearStream(targetId)
       })
-  }
-
-  async function reload(convId: number) {
-    const [msgs, convs] = await Promise.all([
-      tauri.listMessages(convId),
-      tauri.listConversations(),
-    ])
-    messageCache.set(convId, msgs)
-    conversations.value = convs
   }
 
   async function loadBranchPoints(convId: number) {
@@ -215,6 +209,19 @@ export const useChatStore = defineStore('chat', () => {
   function handleDelta(delta: ChatDelta) {
     const id = delta.conversation_id
 
+    // Backend-persisted message (user or assistant) — append to cache
+    if (delta.message) {
+      const msgs = messageCache.get(id) ?? []
+      messageCache.set(id, [...msgs, delta.message])
+    }
+
+    // Conversation title updated by the backend
+    if (delta.title) {
+      conversations.value = conversations.value.map((c) =>
+        c.id === id ? { ...c, title: delta.title! } : c,
+      )
+    }
+
     if (delta.status) {
       streamPhases.set(id, delta.status)
     }
@@ -234,9 +241,7 @@ export const useChatStore = defineStore('chat', () => {
 
     if (delta.done) {
       flush(id)
-      // Reload from DB to get the persisted assistant message,
-      // then clear stream state so the UI transitions seamlessly.
-      reload(id).finally(() => clearStream(id))
+      clearStream(id)
     }
   }
 
@@ -257,7 +262,6 @@ export const useChatStore = defineStore('chat', () => {
     remove,
     fork,
     send,
-    reload,
     loadBranchPoints,
     editAndFork,
     forkDuplicate,

@@ -8,9 +8,17 @@ use serde::Deserialize;
 use tracing::{info, warn};
 
 use crate::chat::{BranchPoint, ChatMessage, Conversation, ConversationModel, ModelEntry};
-use crate::llm::providers::{ModelProvider, ProviderType};
 use crate::project::tracked::TrackedProject;
 use crate::session::types::{SessionConfig, SessionId, SessionRow};
+
+/// Minimal shared registry row — just identity, no config.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ProviderInstance {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub provider_type: String,
+    pub name: String,
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -61,7 +69,6 @@ impl Store {
 
     fn migrate_json(&self, config_dir: &Path) {
         self.migrate_json_projects(&config_dir.join("projects.json"));
-        self.migrate_json_providers(&config_dir.join("providers.json"));
     }
 
     fn migrate_json_projects(&self, path: &Path) {
@@ -77,19 +84,6 @@ impl Store {
         }
     }
 
-    fn migrate_json_providers(&self, path: &Path) {
-        let items = match Self::read_json_file::<ModelProvider>(path) {
-            Some(items) => items,
-            None => return,
-        };
-
-        let count = items.len();
-        match self.import_providers(&items) {
-            Ok(()) => Self::rename_migrated(path, count),
-            Err(e) => warn!(file = %path.display(), error = %e, "failed to import providers"),
-        }
-    }
-
     fn import_projects(&self, items: &[TrackedProject]) -> Result<(), StoreError> {
         let mut conn = self.conn()?;
         let tx = conn.transaction()?;
@@ -98,26 +92,6 @@ impl Store {
             tx.execute(
                 "INSERT OR IGNORE INTO projects (id, name, path) VALUES (?1, ?2, ?3)",
                 (&p.id, &p.name, path_str),
-            )?;
-        }
-        tx.commit()?;
-        Ok(())
-    }
-
-    fn import_providers(&self, items: &[ModelProvider]) -> Result<(), StoreError> {
-        let mut conn = self.conn()?;
-        let tx = conn.transaction()?;
-        for p in items {
-            let type_str = provider_type_str(p.provider_type);
-            tx.execute(
-                "INSERT INTO providers (id, name, provider_type, api_key, base_url)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT(id) DO UPDATE SET
-                     name = excluded.name,
-                     provider_type = excluded.provider_type,
-                     api_key = excluded.api_key,
-                     base_url = excluded.base_url",
-                (&p.id, &p.name, type_str, &p.api_key, &p.base_url),
             )?;
         }
         tx.commit()?;
@@ -201,27 +175,24 @@ impl Store {
         Ok(())
     }
 
-    // --- Providers ---
+    // --- Provider instances (shared registry) ---
 
-    pub fn list_providers(&self) -> Result<Vec<ModelProvider>, StoreError> {
+    pub fn list_provider_instances(&self) -> Result<Vec<ProviderInstance>, StoreError> {
         let conn = self.conn()?;
         let mut stmt = conn.prepare(
-            "SELECT id, name, provider_type, api_key, base_url FROM providers ORDER BY name",
+            "SELECT id, type, name FROM provider_instances ORDER BY name",
         )?;
 
         let rows = stmt
             .query_map([], |row| {
-                let type_str: String = row.get(2)?;
-                Ok(ModelProvider {
+                Ok(ProviderInstance {
                     id: row.get(0)?,
-                    name: row.get(1)?,
-                    provider_type: parse_provider_type(&type_str),
-                    api_key: row.get(3)?,
-                    base_url: row.get(4)?,
+                    provider_type: row.get(1)?,
+                    name: row.get(2)?,
                 })
             })?
             .filter_map(|r| {
-                r.map_err(|e| warn!(error = %e, "skipping corrupted provider row"))
+                r.map_err(|e| warn!(error = %e, "skipping corrupted provider_instance row"))
                     .ok()
             })
             .collect();
@@ -229,32 +200,44 @@ impl Store {
         Ok(rows)
     }
 
-    pub fn save_provider(&self, provider: &ModelProvider) -> Result<(), StoreError> {
+    pub fn find_provider_instance(&self, id: &str) -> Result<Option<ProviderInstance>, StoreError> {
         let conn = self.conn()?;
-        let type_str = provider_type_str(provider.provider_type);
+        let result = conn
+            .prepare("SELECT id, type, name FROM provider_instances WHERE id = ?1")?
+            .query_row([id], |row| {
+                Ok(ProviderInstance {
+                    id: row.get(0)?,
+                    provider_type: row.get(1)?,
+                    name: row.get(2)?,
+                })
+            })
+            .optional()?;
+        Ok(result)
+    }
+
+    pub fn save_provider_instance(&self, instance: &ProviderInstance) -> Result<(), StoreError> {
+        let conn = self.conn()?;
         conn.execute(
-            "INSERT INTO providers (id, name, provider_type, api_key, base_url)
-             VALUES (?1, ?2, ?3, ?4, ?5)
+            "INSERT INTO provider_instances (id, type, name)
+             VALUES (?1, ?2, ?3)
              ON CONFLICT(id) DO UPDATE SET
-                 name = excluded.name,
-                 provider_type = excluded.provider_type,
-                 api_key = excluded.api_key,
-                 base_url = excluded.base_url",
-            (
-                &provider.id,
-                &provider.name,
-                type_str,
-                &provider.api_key,
-                &provider.base_url,
-            ),
+                 type = excluded.type,
+                 name = excluded.name",
+            (&instance.id, &instance.provider_type, &instance.name),
         )?;
         Ok(())
     }
 
-    pub fn delete_provider(&self, id: &str) -> Result<(), StoreError> {
+    pub fn delete_provider_instance(&self, id: &str) -> Result<(), StoreError> {
         let conn = self.conn()?;
-        conn.execute("DELETE FROM providers WHERE id = ?1", [id])?;
+        conn.execute("DELETE FROM provider_instances WHERE id = ?1", [id])?;
         Ok(())
+    }
+
+    /// Expose the raw connection for provider modules that need direct DB access.
+    /// The caller must hold the MutexGuard for the duration of their sync operations.
+    pub fn connection(&self) -> Result<MutexGuard<'_, Connection>, StoreError> {
+        self.conn()
     }
 
     // --- Sessions ---
@@ -309,28 +292,38 @@ impl Store {
         Ok(())
     }
 
-    // --- Providers (lookup) ---
+    // --- Claude Code sessions ---
 
-    pub fn find_provider(&self, id: &str) -> Result<Option<ModelProvider>, StoreError> {
+    pub fn get_claude_code_session(
+        &self,
+        conversation_id: i64,
+    ) -> Result<Option<String>, StoreError> {
         let conn = self.conn()?;
-        let mut stmt = conn.prepare(
-            "SELECT id, name, provider_type, api_key, base_url FROM providers WHERE id = ?1",
-        )?;
-
-        let result = stmt
-            .query_row([id], |row| {
-                let type_str: String = row.get(2)?;
-                Ok(ModelProvider {
-                    id: row.get(0)?,
-                    name: row.get(1)?,
-                    provider_type: parse_provider_type(&type_str),
-                    api_key: row.get(3)?,
-                    base_url: row.get(4)?,
-                })
-            })
+        let result = conn
+            .prepare(
+                "SELECT session_id FROM provider_claude_code_sessions
+                 WHERE conversation_id = ?1",
+            )?
+            .query_row([conversation_id], |row| row.get(0))
             .optional()?;
-
         Ok(result)
+    }
+
+    pub fn save_claude_code_session(
+        &self,
+        conversation_id: i64,
+        provider_id: &str,
+        session_id: &str,
+    ) -> Result<(), StoreError> {
+        let conn = self.conn()?;
+        conn.execute(
+            "INSERT INTO provider_claude_code_sessions (conversation_id, provider_id, session_id)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(conversation_id) DO UPDATE SET
+                 session_id = excluded.session_id",
+            (conversation_id, provider_id, session_id),
+        )?;
+        Ok(())
     }
 
     // --- Models ---
@@ -363,7 +356,7 @@ impl Store {
                     COALESCE(p.name, m.provider_id) as provider_name
              FROM models m
              JOIN conversations c ON c.model_id = m.id
-             LEFT JOIN providers p ON p.id = m.provider_id
+             LEFT JOIN provider_instances p ON p.id = m.provider_id
              GROUP BY m.id
              ORDER BY MAX(c.created_at) DESC
              LIMIT ?1",
@@ -409,7 +402,7 @@ impl Store {
              FROM models m
              JOIN conversations c ON c.model_id = m.id
              JOIN chat_messages cm ON cm.chat_id = c.id
-             LEFT JOIN providers p ON p.id = m.provider_id
+             LEFT JOIN provider_instances p ON p.id = m.provider_id
              WHERE m.id NOT IN ({placeholders})
              GROUP BY m.id
              ORDER BY COUNT(cm.id) DESC
@@ -461,7 +454,7 @@ impl Store {
                         COALESCE(p.name, m.provider_id)
                  FROM conversations c
                  JOIN models m ON m.id = c.model_id
-                 LEFT JOIN providers p ON p.id = m.provider_id
+                 LEFT JOIN provider_instances p ON p.id = m.provider_id
                  WHERE c.id = ?1",
             )?
             .query_row([id], |row| {
@@ -493,7 +486,7 @@ impl Store {
                     COALESCE(p.name, m.provider_id)
              FROM conversations c
              JOIN models m ON m.id = c.model_id
-             LEFT JOIN providers p ON p.id = m.provider_id
+             LEFT JOIN provider_instances p ON p.id = m.provider_id
              ORDER BY c.created_at DESC",
         )?;
 
@@ -516,7 +509,7 @@ impl Store {
                     COALESCE(p.name, m.provider_id)
              FROM conversations c
              JOIN models m ON m.id = c.model_id
-             LEFT JOIN providers p ON p.id = m.provider_id
+             LEFT JOIN provider_instances p ON p.id = m.provider_id
              WHERE c.parent_id = ?1
              ORDER BY c.created_at",
         )?;
@@ -548,6 +541,22 @@ impl Store {
     }
 
     // --- Messages ---
+
+    pub fn find_message(&self, id: i64) -> Result<Option<ChatMessage>, StoreError> {
+        let conn = self.conn()?;
+        let result = conn
+            .prepare("SELECT id, role, content, created_at FROM messages WHERE id = ?1")?
+            .query_row([id], |row| {
+                Ok(ChatMessage {
+                    id: row.get(0)?,
+                    role: row.get(1)?,
+                    content: row.get(2)?,
+                    created_at: row.get(3)?,
+                })
+            })
+            .optional()?;
+        Ok(result)
+    }
 
     pub fn insert_message(
         &self,
@@ -719,14 +728,6 @@ fn path_to_str(path: &Path) -> Result<&str, StoreError> {
         .ok_or_else(|| StoreError::InvalidPath(path.to_string_lossy().into_owned()))
 }
 
-fn provider_type_str(t: ProviderType) -> &'static str {
-    match t {
-        ProviderType::Openai => "openai",
-        ProviderType::Anthropic => "anthropic",
-        ProviderType::Openrouter => "openrouter",
-    }
-}
-
 fn row_to_conversation(row: &rusqlite::Row<'_>) -> rusqlite::Result<Conversation> {
     Ok(Conversation {
         id: row.get(0)?,
@@ -742,18 +743,6 @@ fn row_to_conversation(row: &rusqlite::Row<'_>) -> rusqlite::Result<Conversation
             provider_name: row.get(9)?,
         },
     })
-}
-
-fn parse_provider_type(s: &str) -> ProviderType {
-    match s {
-        "openai" => ProviderType::Openai,
-        "anthropic" => ProviderType::Anthropic,
-        "openrouter" => ProviderType::Openrouter,
-        other => {
-            warn!(value = other, "unknown provider type in database, defaulting to openai");
-            ProviderType::Openai
-        }
-    }
 }
 
 #[cfg(test)]
@@ -804,41 +793,33 @@ mod tests {
     }
 
     #[test]
-    fn providers_crud() {
+    fn provider_instances_crud() {
         let s = store();
 
-        s.save_provider(&ModelProvider {
+        s.save_provider_instance(&ProviderInstance {
             id: "p1".into(),
+            provider_type: "anthropic".into(),
             name: "Test".into(),
-            provider_type: ProviderType::Anthropic,
-            api_key: "sk-test".into(),
-            base_url: None,
         })
         .unwrap();
 
-        assert_eq!(s.list_providers().unwrap().len(), 1);
-        assert_eq!(
-            s.list_providers().unwrap()[0].provider_type,
-            ProviderType::Anthropic
-        );
+        assert_eq!(s.list_provider_instances().unwrap().len(), 1);
+        assert_eq!(s.list_provider_instances().unwrap()[0].provider_type, "anthropic");
 
-        // update existing
-        s.save_provider(&ModelProvider {
+        s.save_provider_instance(&ProviderInstance {
             id: "p1".into(),
+            provider_type: "openai".into(),
             name: "Updated".into(),
-            provider_type: ProviderType::Openai,
-            api_key: "sk-new".into(),
-            base_url: Some("https://custom.api".into()),
         })
         .unwrap();
 
-        let providers = s.list_providers().unwrap();
-        assert_eq!(providers.len(), 1);
-        assert_eq!(providers[0].name, "Updated");
-        assert_eq!(providers[0].provider_type, ProviderType::Openai);
+        let instances = s.list_provider_instances().unwrap();
+        assert_eq!(instances.len(), 1);
+        assert_eq!(instances[0].name, "Updated");
+        assert_eq!(instances[0].provider_type, "openai");
 
-        s.delete_provider("p1").unwrap();
-        assert!(s.list_providers().unwrap().is_empty());
+        s.delete_provider_instance("p1").unwrap();
+        assert!(s.list_provider_instances().unwrap().is_empty());
     }
 
     #[test]
@@ -929,25 +910,13 @@ mod tests {
         )
         .unwrap();
 
-        std::fs::write(
-            dir.path().join("providers.json"),
-            r#"[{"id":"p1","name":"My Key","type":"anthropic","api_key":"sk-ant","base_url":null}]"#,
-        )
-        .unwrap();
-
         let s = Store::open(&db_path, dir.path()).unwrap();
 
         assert_eq!(s.list_projects().unwrap().len(), 1);
         assert_eq!(s.list_projects().unwrap()[0].name, "test");
 
-        assert_eq!(s.list_providers().unwrap().len(), 1);
-        assert_eq!(s.list_providers().unwrap()[0].name, "My Key");
-
-        // originals renamed
         assert!(!dir.path().join("projects.json").exists());
         assert!(dir.path().join("projects.json.migrated").exists());
-        assert!(!dir.path().join("providers.json").exists());
-        assert!(dir.path().join("providers.json.migrated").exists());
     }
 
     #[test]
