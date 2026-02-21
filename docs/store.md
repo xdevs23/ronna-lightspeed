@@ -12,45 +12,101 @@ This exists to prevent deadlocks. The earlier pattern exposed `MutexGuard` via `
 
 Most store methods still use the internal `self.conn()` directly (they're leaf operations that don't call other store methods). `with_conn` is for **callers outside the store** (mainly `lib.rs` Tauri commands) that need to do multiple store operations under a single lock.
 
-## Migration System
+## SQLite Pragmas
 
-Sequential migrations tracked via SQLite's `user_version` pragma. Each migration is a raw SQL string in the `MIGRATIONS` array. On startup, any unapplied migrations run in order.
+Applied on every connection open (see THE_RIGHT_WAY.md §15):
 
-### Migration History
+| Pragma | Value | Why |
+|--------|-------|-----|
+| `journal_mode` | `WAL` | Readers never block writers |
+| `synchronous` | `NORMAL` | Fsync only on checkpoint, not per-commit |
+| `foreign_keys` | `ON` | Referential integrity enforced |
+| `busy_timeout` | `5000` | Wait up to 5s on lock contention |
+| `cache_size` | `-8000` | 8 MB page cache |
 
-| Version | What changed |
-|---------|-------------|
-| v1 | Initial: `projects`, `providers`, `sessions` |
-| v2 | Chat mode: `conversations` (text PKs), `messages` with FK to conversation |
-| v3 | Branching: junction table model. Messages become standalone, shared via `chat_messages`. Integer PKs. **Destructive** — drops and recreates conversation/message tables |
-| v4 | Models table: normalizes model metadata out of conversations. Enables recents/frequency queries. Preserves display names for models that no longer exist in provider listings |
-| v5 | Provider module architecture: `provider_instances` registry + per-provider config tables (`provider_anthropic`, `provider_openai`, `provider_openrouter`, `provider_claude_code`). Migrates data from old `providers` table. `provider_claude_code_sessions` for CLI session tracking |
+Status changes are microsecond WAL appends (free). Streaming text is batched ~500ms. Only power failure (not app crash) can lose the last ~1s.
 
-### JSON Migration
+## Schema
 
-One-time migration from the pre-SQLite era. On first open with a `config_dir`, the store checks for `projects.json`, imports entries, and renames the file to `projects.json.migrated`.
+Clean-slate design (THE_RIGHT_WAY.md §14). No migration history from the old database.
+
+### Core Tables
+
+| Table | Purpose |
+|-------|---------|
+| `conversations` | State machine: `active` / `inactive(reason)`. Title with volatile flag. FK to models. |
+| `messages` | Role + status lifecycle. No content column — content lives in blocks. |
+| `chat_messages` | Junction table: many-to-many conversations ↔ messages (enables forking). |
+| `message_blocks` | Ordered typed blocks within a message (position + block_type). |
+
+### Block Content Tables
+
+Each block type has its own content table, keyed by `block_id` FK to `message_blocks`:
+
+| Table | Block type | Columns |
+|-------|-----------|---------|
+| `block_text` | `text` | content |
+| `block_quote` | `quote` | quoted_message_id, substring_start, substring_end |
+| `block_code` | `code` | language, content |
+| `block_tool_call` | `tool_call` | tool_call_id, name, input |
+| `block_tool_result` | `tool_result` | tool_call_id, content |
+| `block_thinking` | `thinking` | content |
+
+### Draft Tables
+
+Drafts are mutable composer state, separate from immutable messages:
+
+| Table | Purpose |
+|-------|---------|
+| `drafts` | One per conversation, tracks updated_at |
+| `draft_blocks` | Ordered blocks within a draft |
+| `draft_block_text` | Text content for draft blocks |
+| `draft_block_quote` | Quote references for draft blocks |
+
+### Provider Tables
+
+| Table | Purpose |
+|-------|---------|
+| `provider_instances` | Shared registry: id, type, name |
+| `provider_anthropic` | Anthropic-specific config (api_key, base_url) |
+| `provider_openai` | OpenAI-specific config |
+| `provider_openrouter` | OpenRouter-specific config |
+| `provider_claude_code` | Claude Code CLI config (source, flake_url, binary_path, etc.) |
+| `provider_claude_code_sessions` | Conversation ↔ CLI session mapping |
+| `provider_cache` | Per-message per-provider wire representation cache |
+
+### Other Tables
+
+| Table | Purpose |
+|-------|---------|
+| `projects` | Tracked project directories |
+| `sessions` | Agent orchestration session metadata |
+| `models` | Normalized model metadata, survives provider delisting |
+
+## Conversation State Machine
+
+Conversations have a `state` column (`active` / `inactive`) and an `inactive_reason` column (`stop`, `interrupted`, `error`, `latch`).
+
+On app startup, `latch_active_conversations()` sets all active conversations to `inactive(latch)` to prevent unwanted agent resumption.
+
+## Message Status Lifecycle
+
+Messages have a `status` column that drives the turn loop:
+
+**User messages:** `staged` → `sending` → `sent`
+
+**Assistant messages:** `created` → `waiting_for_response` → `receiving_response` → `complete`
+
+Additional columns: `progress_status` (string enum for i18n), `progress_subtitle` (provider context), `stop_reason` (end_turn / tool_use / max_tokens).
+
+## Block Loading
+
+Messages are loaded as headers first, then blocks are batch-loaded via a single LEFT JOIN query across all block content tables. The block type determines which content columns are populated — only one content table contributes per row.
 
 ## Message Storage Model
 
-Messages and conversations have a many-to-many relationship via the `chat_messages` junction table. This enables conversation forking without duplicating message content:
-
-```
-conversations ──< chat_messages >── messages
-      │                                │
-      │  (junction: chat_id,           │  (standalone: id, role,
-      │   message_id, ordering)        │   content, created_at)
-      │                                │
-      └── parent_id (self-ref) ────────┘
-```
-
-When forking, only junction rows are copied — the actual message rows are shared. Deleting a conversation cascades to its junction rows but not to the messages themselves (other conversations may reference them). Orphaned messages are cleaned up by `gc_orphan_messages()`.
-
-### Branch Points
-
-`branch_points(conversation_id)` computes where child conversations diverge. For each child, it finds the last shared message (the message where the junction tables overlap), then groups by that message ID with a count. This tells the UI which messages have forks and how many.
+Messages and conversations have a many-to-many relationship via `chat_messages`. When forking, only junction rows are copied — message rows and their blocks are shared. Orphaned messages are cleaned up by `gc_orphan_messages()`.
 
 ## Model Resolution
 
-Models are normalized into their own table with a `(external_id, provider_id)` unique constraint. `resolve_model()` is an upsert — it creates the model row if it doesn't exist and returns the ID. This means model metadata (display name, vendor) survives even if the provider stops listing that model.
-
-The `recent_models` and `frequent_models` queries join through conversations and messages respectively, giving the model picker its ranked suggestions without storing separate usage counters.
+`resolve_model()` is an upsert into the `models` table with `(external_id, provider_id)` uniqueness. Model metadata survives provider delisting. `recent_models` and `frequent_models` join through conversations and messages for ranked picker suggestions.

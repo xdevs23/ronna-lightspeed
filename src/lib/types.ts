@@ -161,19 +161,53 @@ export interface ConversationModel {
   provider_name: string
 }
 
+export type ConversationState = 'active' | 'inactive'
+export type InactiveReason = 'stop' | 'interrupted' | 'error' | 'latch'
+
 export interface Conversation {
   id: number
   parent_id: number | null
   title: string | null
+  title_volatile: boolean
   model: ConversationModel
+  state: ConversationState
+  inactive_reason: InactiveReason | null
   created_at: string
 }
+
+// --- Blocks ---
+
+export type Block =
+  | { type: 'text'; id: number; content: string }
+  | { type: 'quote'; id: number; quoted_message_id: number; substring_start: number; substring_end: number; text: string }
+  | { type: 'code'; id: number; language: string | null; content: string }
+  | { type: 'tool_call'; id: number; tool_call_id: string; name: string; input: string }
+  | { type: 'tool_result'; id: number; tool_call_id: string; content: string }
+  | { type: 'thinking'; id: number; content: string }
+
+export type MessageStatus =
+  | 'staged' | 'sending' | 'sent'
+  | 'created' | 'waiting_for_response' | 'receiving_response' | 'complete'
 
 export interface ChatMessage {
   id: number
   role: 'user' | 'assistant' | 'system'
-  content: string
+  status: MessageStatus
+  progress_status: string | null
+  progress_subtitle: string | null
+  stop_reason: string | null
+  blocks: Block[]
   created_at: string
+}
+
+/** Concatenate all text-bearing blocks into a single string. */
+export function textContent(msg: ChatMessage): string {
+  return msg.blocks
+    .filter((b): b is Extract<Block, { type: 'text' | 'code' | 'thinking' | 'tool_result' }> =>
+      b.type === 'text' || b.type === 'code' || b.type === 'thinking' || b.type === 'tool_result',
+    )
+    .map((b) => b.content)
+    .join('')
 }
 
 export interface ModelInfo {
@@ -191,18 +225,18 @@ export interface ModelEntry {
   provider_name: string
 }
 
+// --- Event bus ---
+
 export type ChatStreamPhase = 'sending' | 'waiting' | 'responding'
 
-export interface ChatDelta {
-  conversation_id: number
-  text?: string
-  done?: boolean
-  error?: string
-  status?: ChatStreamPhase
-  usage?: { input_tokens: number; output_tokens: number }
-  message?: ChatMessage
-  title?: string
-}
+export type BusEvent =
+  | { type: 'message_created'; conversation_id: number; message_id: number }
+  | { type: 'message_status'; conversation_id: number; message_id: number; status: MessageStatus }
+  | { type: 'title_updated'; conversation_id: number; title: string }
+  | { type: 'text_delta'; conversation_id: number; message_id: number; text: string }
+  | { type: 'stream_done'; conversation_id: number; message_id: number; usage?: { input_tokens: number; output_tokens: number } }
+  | { type: 'stream_error'; conversation_id: number; error: string }
+  | { type: 'conversation_state'; conversation_id: number; state: ConversationState; reason?: InactiveReason }
 
 export interface BranchPoint {
   message_id: number
@@ -212,3 +246,15 @@ export interface BranchPoint {
 export interface ForkOpts {
   background?: boolean
 }
+
+// --- Input blocks (frontend → backend) ---
+
+export type InputBlock =
+  | { type: 'text'; content: string }
+  | { type: 'quote'; quoted_message_id: number; substring_start: number; substring_end: number }
+
+// --- Draft blocks (backend → frontend, with resolved content) ---
+
+export type DraftBlock =
+  | { type: 'text'; content: string }
+  | { type: 'quote'; quoted_message_id: number; substring_start: number; substring_end: number; text: string }

@@ -4,7 +4,8 @@ import type { ModelEntry } from '@/lib/types'
 import { recentModels, frequentModels } from '@/lib/tauri'
 import { useModelCatalog } from '@/stores/models'
 import { useDismiss } from '@/composables/useDismiss'
-import { ChevronDown, Search, Loader2, Clock, TrendingUp, Layers } from 'lucide-vue-next'
+import { ChevronDown, Search, Loader2, Clock, TrendingUp, Layers, AlertTriangle } from 'lucide-vue-next'
+import type { ModelPhase } from '@/stores/models'
 import ModelRow from './ModelRow.vue'
 import VirtualList from '@/components/shared/VirtualList.vue'
 import PopoverTransition from '@/components/shared/PopoverTransition.vue'
@@ -31,7 +32,12 @@ const recents = ref<ModelEntry[]>([])
 const frequents = ref<ModelEntry[]>([])
 const loadedOnce = ref(false)
 
+const phase = computed((): ModelPhase => catalog.modelPhase(props.selected ?? null))
+
 const triggerLabel = computed(() => {
+  if (phase.value === 'provider_missing') {
+    return { vendor: '', name: 'No model selected', provider: '' }
+  }
   const entry = props.selected
   if (!entry) {
     return { vendor: '', name: 'Select model', provider: '' }
@@ -140,32 +146,46 @@ onMounted(() => {
       :class="[
         open
           ? 'bg-surface-hover ring-1 ring-border'
-          : 'hover:bg-surface-hover'
+          : 'hover:bg-surface-hover',
+        phase === 'model_missing' && 'opacity-50',
       ]"
     >
-      <span
-        v-if="triggerLabel.vendor"
-        class="shrink-0 inline-flex items-center px-1.5 py-0.5 rounded-md text-[9px] font-semibold tracking-tight leading-none bg-ronna-500/10 text-ronna-600 uppercase"
-      >{{ triggerLabel.vendor }}</span>
-
-      <span class="text-[12px] font-medium text-text-primary truncate">
-        {{ triggerLabel.name }}
-      </span>
-
-      <span
-        v-if="triggerLabel.provider"
-        class="text-[10px] text-text-muted truncate hidden sm:inline"
-      >{{ triggerLabel.provider }}</span>
-
+      <!-- Phase: loading — spinner only, no label -->
       <Loader2
-        v-if="selected && !catalog.isProviderReady(selected.provider_id)"
-        class="w-3 h-3 text-text-muted animate-spin ml-0.5 shrink-0"
+        v-if="phase === 'loading'"
+        class="w-3 h-3 text-text-muted animate-spin"
       />
-      <ChevronDown
-        v-else
-        class="w-3 h-3 text-text-muted transition-transform duration-200 ml-0.5 shrink-0"
-        :class="open && 'rotate-180'"
-      />
+
+      <!-- All other phases: show label + trailing icon -->
+      <template v-else>
+        <span
+          v-if="triggerLabel.vendor"
+          class="shrink-0 inline-flex items-center px-1.5 py-0.5 rounded-md text-[9px] font-semibold tracking-tight leading-none bg-ronna-500/10 text-ronna-600 uppercase"
+        >{{ triggerLabel.vendor }}</span>
+
+        <span class="text-[12px] font-medium text-text-primary truncate">
+          {{ triggerLabel.name }}
+        </span>
+
+        <span
+          v-if="triggerLabel.provider"
+          class="text-[10px] text-text-muted truncate hidden sm:inline"
+        >{{ triggerLabel.provider }}</span>
+
+        <AlertTriangle
+          v-if="phase === 'error'"
+          class="w-3 h-3 text-danger ml-0.5 shrink-0"
+        />
+        <Loader2
+          v-else-if="phase === 'pending'"
+          class="w-3 h-3 text-text-muted animate-spin ml-0.5 shrink-0"
+        />
+        <ChevronDown
+          v-else
+          class="w-3 h-3 text-text-muted transition-transform duration-200 ml-0.5 shrink-0"
+          :class="open && 'rotate-180'"
+        />
+      </template>
     </button>
 
     <!-- Model list content -->

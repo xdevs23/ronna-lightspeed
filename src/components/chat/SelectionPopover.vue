@@ -8,7 +8,7 @@ const props = defineProps<{
 }>()
 
 const emit = defineEmits<{
-  quote: [text: string]
+  quote: []
 }>()
 
 const style = computed(() => {
@@ -22,7 +22,7 @@ const style = computed(() => {
 
 function onTrigger(event: MouseEvent) {
   event.preventDefault()
-  if (props.selection) emit('quote', props.selection.text)
+  if (props.selection) emit('quote')
 }
 </script>
 

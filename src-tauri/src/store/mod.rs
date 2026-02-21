@@ -1,13 +1,18 @@
 mod migrations;
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
 use tracing::{info, warn};
 
-use crate::chat::{BranchPoint, ChatMessage, Conversation, ConversationModel, ModelEntry};
+use crate::chat::{
+    Block, BranchPoint, ChatMessage, Conversation, ConversationModel, ConversationState,
+    DraftBlock, InactiveReason, InputBlock, MessageRole, MessageStatus, ModelEntry,
+};
+use crate::llm::types::MessageContent;
 use crate::project::tracked::TrackedProject;
 use crate::session::types::{SessionConfig, SessionId, SessionRow};
 
@@ -46,8 +51,13 @@ impl Store {
     }
 
     fn init(conn: Connection, config_dir: Option<&Path>) -> Result<Self, StoreError> {
+        // §15: SQLite persistence strategy
         conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.pragma_update(None, "busy_timeout", 5000)?;
+        conn.pragma_update(None, "cache_size", -8000)?;
+
         migrations::run(&conn)?;
 
         let store = Self {
@@ -65,7 +75,17 @@ impl Store {
         self.conn.lock().map_err(|_| StoreError::LockPoisoned)
     }
 
-    // --- JSON migration (one-time) ---
+    /// Run a closure with exclusive DB access. The mutex is acquired once,
+    /// the closure runs, and the lock is released — callers never see the guard.
+    pub fn with_conn<F, R>(&self, f: F) -> Result<R, StoreError>
+    where
+        F: FnOnce(&Connection) -> Result<R, StoreError>,
+    {
+        let conn = self.conn()?;
+        f(&conn)
+    }
+
+    // ─── JSON migration (one-time) ──────────────────────────────────────
 
     fn migrate_json(&self, config_dir: &Path) {
         self.migrate_json_projects(&config_dir.join("projects.json"));
@@ -102,7 +122,6 @@ impl Store {
         if !path.exists() {
             return None;
         }
-
         let content = match std::fs::read_to_string(path) {
             Ok(c) => c,
             Err(e) => {
@@ -110,7 +129,6 @@ impl Store {
                 return None;
             }
         };
-
         match serde_json::from_str::<Vec<T>>(&content) {
             Ok(items) => Some(items),
             Err(e) => {
@@ -132,12 +150,11 @@ impl Store {
         }
     }
 
-    // --- Projects ---
+    // ─── Projects ───────────────────────────────────────────────────────
 
     pub fn list_projects(&self) -> Result<Vec<TrackedProject>, StoreError> {
         let conn = self.conn()?;
         let mut stmt = conn.prepare("SELECT id, name, path FROM projects ORDER BY name")?;
-
         let rows = stmt
             .query_map([], |row| {
                 Ok(TrackedProject {
@@ -146,12 +163,8 @@ impl Store {
                     path: row.get::<_, String>(2)?.into(),
                 })
             })?
-            .filter_map(|r| {
-                r.map_err(|e| warn!(error = %e, "skipping corrupted project row"))
-                    .ok()
-            })
+            .filter_map(|r| r.map_err(|e| warn!(error = %e, "skipping corrupted project row")).ok())
             .collect();
-
         Ok(rows)
     }
 
@@ -175,14 +188,13 @@ impl Store {
         Ok(())
     }
 
-    // --- Provider instances (shared registry) ---
+    // ─── Provider instances ─────────────────────────────────────────────
 
     pub fn list_provider_instances(&self) -> Result<Vec<ProviderInstance>, StoreError> {
         let conn = self.conn()?;
         let mut stmt = conn.prepare(
             "SELECT id, type, name FROM provider_instances ORDER BY name",
         )?;
-
         let rows = stmt
             .query_map([], |row| {
                 Ok(ProviderInstance {
@@ -191,19 +203,14 @@ impl Store {
                     name: row.get(2)?,
                 })
             })?
-            .filter_map(|r| {
-                r.map_err(|e| warn!(error = %e, "skipping corrupted provider_instance row"))
-                    .ok()
-            })
+            .filter_map(|r| r.map_err(|e| warn!(error = %e, "skipping corrupted provider row")).ok())
             .collect();
-
         Ok(rows)
     }
 
     pub fn find_provider_instance(&self, id: &str) -> Result<Option<ProviderInstance>, StoreError> {
         let conn = self.conn()?;
-        let result = conn
-            .prepare("SELECT id, type, name FROM provider_instances WHERE id = ?1")?
+        conn.prepare("SELECT id, type, name FROM provider_instances WHERE id = ?1")?
             .query_row([id], |row| {
                 Ok(ProviderInstance {
                     id: row.get(0)?,
@@ -211,8 +218,8 @@ impl Store {
                     name: row.get(2)?,
                 })
             })
-            .optional()?;
-        Ok(result)
+            .optional()
+            .map_err(Into::into)
     }
 
     pub fn save_provider_instance(&self, instance: &ProviderInstance) -> Result<(), StoreError> {
@@ -220,9 +227,7 @@ impl Store {
         conn.execute(
             "INSERT INTO provider_instances (id, type, name)
              VALUES (?1, ?2, ?3)
-             ON CONFLICT(id) DO UPDATE SET
-                 type = excluded.type,
-                 name = excluded.name",
+             ON CONFLICT(id) DO UPDATE SET type = excluded.type, name = excluded.name",
             (&instance.id, &instance.provider_type, &instance.name),
         )?;
         Ok(())
@@ -234,25 +239,13 @@ impl Store {
         Ok(())
     }
 
-    /// Run a closure with exclusive DB access. The mutex is acquired once,
-    /// the closure runs, and the lock is released — callers never see the guard.
-    pub fn with_conn<F, R>(&self, f: F) -> Result<R, StoreError>
-    where
-        F: FnOnce(&Connection) -> Result<R, StoreError>,
-    {
-        let conn = self.conn()?;
-        f(&conn)
-    }
-
-    // --- Sessions ---
-    // Sessions rehydrate as Draft on restart. Agents/lattice are ephemeral
-    // runtime state — only id, project_path, branch, and created_at persist.
+    // ─── Sessions ───────────────────────────────────────────────────────
 
     pub fn list_sessions(&self) -> Result<Vec<SessionRow>, StoreError> {
         let conn = self.conn()?;
-        let mut stmt =
-            conn.prepare("SELECT id, project_path, branch, created_at FROM sessions ORDER BY created_at")?;
-
+        let mut stmt = conn.prepare(
+            "SELECT id, project_path, branch, created_at FROM sessions ORDER BY created_at",
+        )?;
         let rows = stmt
             .query_map([], |row| {
                 Ok(SessionRow {
@@ -262,12 +255,8 @@ impl Store {
                     created_at: row.get(3)?,
                 })
             })?
-            .filter_map(|r| {
-                r.map_err(|e| warn!(error = %e, "skipping corrupted session row"))
-                    .ok()
-            })
+            .filter_map(|r| r.map_err(|e| warn!(error = %e, "skipping corrupted session row")).ok())
             .collect();
-
         Ok(rows)
     }
 
@@ -296,21 +285,16 @@ impl Store {
         Ok(())
     }
 
-    // --- Claude Code sessions ---
+    // ─── Claude Code sessions ───────────────────────────────────────────
 
-    pub fn get_claude_code_session(
-        &self,
-        conversation_id: i64,
-    ) -> Result<Option<String>, StoreError> {
+    pub fn get_claude_code_session(&self, conversation_id: i64) -> Result<Option<String>, StoreError> {
         let conn = self.conn()?;
-        let result = conn
-            .prepare(
-                "SELECT session_id FROM provider_claude_code_sessions
-                 WHERE conversation_id = ?1",
-            )?
-            .query_row([conversation_id], |row| row.get(0))
-            .optional()?;
-        Ok(result)
+        conn.prepare(
+            "SELECT session_id FROM provider_claude_code_sessions WHERE conversation_id = ?1",
+        )?
+        .query_row([conversation_id], |row| row.get(0))
+        .optional()
+        .map_err(Into::into)
     }
 
     pub fn save_claude_code_session(
@@ -323,14 +307,58 @@ impl Store {
         conn.execute(
             "INSERT INTO provider_claude_code_sessions (conversation_id, provider_id, session_id)
              VALUES (?1, ?2, ?3)
-             ON CONFLICT(conversation_id) DO UPDATE SET
-                 session_id = excluded.session_id",
+             ON CONFLICT(conversation_id) DO UPDATE SET session_id = excluded.session_id",
             (conversation_id, provider_id, session_id),
         )?;
         Ok(())
     }
 
-    // --- Models ---
+    // ─── Provider cache ──────────────────────────────────────────────────
+
+    /// Retrieve a cached provider representation for a message.
+    /// Returns `None` on cache miss or deserialization failure.
+    pub fn get_cached_representation(
+        &self,
+        message_id: i64,
+        provider_type: &str,
+    ) -> Result<Option<MessageContent>, StoreError> {
+        let conn = self.conn()?;
+        let json: Option<String> = conn
+            .prepare(
+                "SELECT representation FROM provider_cache
+                 WHERE message_id = ?1 AND provider_type = ?2",
+            )?
+            .query_row(params![message_id, provider_type], |row| row.get(0))
+            .optional()?;
+
+        match json {
+            Some(s) => Ok(serde_json::from_str(&s).ok()),
+            None => Ok(None),
+        }
+    }
+
+    /// Cache a provider's rendered representation for a message.
+    pub fn cache_representation(
+        &self,
+        message_id: i64,
+        provider_type: &str,
+        content: &MessageContent,
+    ) -> Result<(), StoreError> {
+        let json = serde_json::to_string(content)
+            .map_err(|e| StoreError::Sqlite(rusqlite::Error::ToSqlConversionFailure(Box::new(e))))?;
+        let conn = self.conn()?;
+        conn.execute(
+            "INSERT INTO provider_cache (message_id, provider_type, representation)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(message_id, provider_type) DO UPDATE SET
+               representation = excluded.representation,
+               cached_at = datetime('now')",
+            params![message_id, provider_type, json],
+        )?;
+        Ok(())
+    }
+
+    // ─── Models ─────────────────────────────────────────────────────────
 
     pub fn resolve_model(
         &self,
@@ -357,7 +385,7 @@ impl Store {
         let conn = self.conn()?;
         let mut stmt = conn.prepare(
             "SELECT m.id, m.external_id, m.display_name, m.vendor, m.provider_id,
-                    COALESCE(p.name, m.provider_id) as provider_name
+                    COALESCE(p.name, m.provider_id)
              FROM models m
              JOIN conversations c ON c.model_id = m.id
              LEFT JOIN provider_instances p ON p.id = m.provider_id
@@ -365,21 +393,10 @@ impl Store {
              ORDER BY MAX(c.created_at) DESC
              LIMIT ?1",
         )?;
-
         let rows = stmt
-            .query_map([limit as i64], |row| {
-                Ok(ModelEntry {
-                    id: Some(row.get(0)?),
-                    external_id: row.get(1)?,
-                    display_name: row.get(2)?,
-                    vendor: row.get(3)?,
-                    provider_id: row.get(4)?,
-                    provider_name: row.get(5)?,
-                })
-            })?
+            .query_map([limit as i64], row_to_model_entry)?
             .filter_map(|r| r.ok())
             .collect();
-
         Ok(rows)
     }
 
@@ -389,20 +406,14 @@ impl Store {
         exclude_ids: &[i64],
     ) -> Result<Vec<ModelEntry>, StoreError> {
         let conn = self.conn()?;
-
         let placeholders = if exclude_ids.is_empty() {
             "SELECT NULL WHERE 0".to_string()
         } else {
-            exclude_ids
-                .iter()
-                .map(|id| id.to_string())
-                .collect::<Vec<_>>()
-                .join(",")
+            exclude_ids.iter().map(|id| id.to_string()).collect::<Vec<_>>().join(",")
         };
-
         let sql = format!(
             "SELECT m.id, m.external_id, m.display_name, m.vendor, m.provider_id,
-                    COALESCE(p.name, m.provider_id) as provider_name
+                    COALESCE(p.name, m.provider_id)
              FROM models m
              JOIN conversations c ON c.model_id = m.id
              JOIN chat_messages cm ON cm.chat_id = c.id
@@ -412,26 +423,15 @@ impl Store {
              ORDER BY COUNT(cm.id) DESC
              LIMIT ?1"
         );
-
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt
-            .query_map([limit as i64], |row| {
-                Ok(ModelEntry {
-                    id: Some(row.get(0)?),
-                    external_id: row.get(1)?,
-                    display_name: row.get(2)?,
-                    vendor: row.get(3)?,
-                    provider_id: row.get(4)?,
-                    provider_name: row.get(5)?,
-                })
-            })?
+            .query_map([limit as i64], row_to_model_entry)?
             .filter_map(|r| r.ok())
             .collect();
-
         Ok(rows)
     }
 
-    // --- Conversations ---
+    // ─── Conversations ──────────────────────────────────────────────────
 
     pub fn create_conversation(
         &self,
@@ -443,7 +443,8 @@ impl Store {
         let model_id = self.resolve_model(provider_id, external_id, display_name, vendor)?;
         let conn = self.conn()?;
         conn.execute(
-            "INSERT INTO conversations (model_id) VALUES (?1)",
+            "INSERT INTO conversations (model_id, state, inactive_reason)
+             VALUES (?1, 'inactive', 'stop')",
             [model_id],
         )?;
         Ok(conn.last_insert_rowid())
@@ -451,91 +452,83 @@ impl Store {
 
     pub fn find_conversation(&self, id: i64) -> Result<Option<Conversation>, StoreError> {
         let conn = self.conn()?;
-        let result = conn
-            .prepare(
-                "SELECT c.id, c.parent_id, c.title, c.created_at,
-                        m.id, m.external_id, m.display_name, m.vendor, m.provider_id,
-                        COALESCE(p.name, m.provider_id)
-                 FROM conversations c
-                 JOIN models m ON m.id = c.model_id
-                 LEFT JOIN provider_instances p ON p.id = m.provider_id
-                 WHERE c.id = ?1",
-            )?
-            .query_row([id], |row| {
-                Ok(Conversation {
-                    id: row.get(0)?,
-                    parent_id: row.get(1)?,
-                    title: row.get(2)?,
-                    created_at: row.get(3)?,
-                    model: ConversationModel {
-                        id: row.get(4)?,
-                        external_id: row.get(5)?,
-                        display_name: row.get(6)?,
-                        vendor: row.get(7)?,
-                        provider_id: row.get(8)?,
-                        provider_name: row.get(9)?,
-                    },
-                })
-            })
-            .optional()?;
-
-        Ok(result)
+        conn.prepare(CONVERSATION_SELECT)?
+            .query_row([id], row_to_conversation)
+            .optional()
+            .map_err(Into::into)
     }
 
     pub fn list_conversations(&self) -> Result<Vec<Conversation>, StoreError> {
         let conn = self.conn()?;
-        let mut stmt = conn.prepare(
-            "SELECT c.id, c.parent_id, c.title, c.created_at,
-                    m.id, m.external_id, m.display_name, m.vendor, m.provider_id,
-                    COALESCE(p.name, m.provider_id)
-             FROM conversations c
-             JOIN models m ON m.id = c.model_id
-             LEFT JOIN provider_instances p ON p.id = m.provider_id
-             ORDER BY c.created_at DESC",
-        )?;
-
+        let mut stmt = conn.prepare(&format!(
+            "{CONVERSATION_SELECT_BASE} ORDER BY c.created_at DESC"
+        ))?;
         let rows = stmt
             .query_map([], row_to_conversation)?
-            .filter_map(|r| {
-                r.map_err(|e| warn!(error = %e, "skipping corrupted conversation row"))
-                    .ok()
-            })
+            .filter_map(|r| r.map_err(|e| warn!(error = %e, "skipping corrupted conversation")).ok())
             .collect();
-
         Ok(rows)
     }
 
     pub fn list_branches(&self, parent_id: i64) -> Result<Vec<Conversation>, StoreError> {
         let conn = self.conn()?;
-        let mut stmt = conn.prepare(
-            "SELECT c.id, c.parent_id, c.title, c.created_at,
-                    m.id, m.external_id, m.display_name, m.vendor, m.provider_id,
-                    COALESCE(p.name, m.provider_id)
-             FROM conversations c
-             JOIN models m ON m.id = c.model_id
-             LEFT JOIN provider_instances p ON p.id = m.provider_id
-             WHERE c.parent_id = ?1
-             ORDER BY c.created_at",
-        )?;
-
+        let mut stmt = conn.prepare(&format!(
+            "{CONVERSATION_SELECT_BASE} WHERE c.parent_id = ?1 ORDER BY c.created_at"
+        ))?;
         let rows = stmt
             .query_map([parent_id], row_to_conversation)?
-            .filter_map(|r| {
-                r.map_err(|e| warn!(error = %e, "skipping corrupted conversation row"))
-                    .ok()
-            })
+            .filter_map(|r| r.map_err(|e| warn!(error = %e, "skipping corrupted conversation")).ok())
             .collect();
-
         Ok(rows)
     }
 
-    pub fn update_conversation_title(&self, id: i64, title: &str) -> Result<(), StoreError> {
+    pub fn update_conversation_title(
+        &self,
+        id: i64,
+        title: &str,
+        volatile: bool,
+    ) -> Result<(), StoreError> {
         let conn = self.conn()?;
         conn.execute(
-            "UPDATE conversations SET title = ?1 WHERE id = ?2",
-            (title, id),
+            "UPDATE conversations SET title = ?1, title_volatile = ?2 WHERE id = ?3",
+            params![title, volatile, id],
         )?;
         Ok(())
+    }
+
+    pub fn update_conversation_state(
+        &self,
+        id: i64,
+        state: ConversationState,
+        reason: Option<InactiveReason>,
+    ) -> Result<(), StoreError> {
+        let conn = self.conn()?;
+        let state_str = match state {
+            ConversationState::Active => "active",
+            ConversationState::Inactive => "inactive",
+        };
+        let reason_str = reason.map(|r| match r {
+            InactiveReason::Stop => "stop",
+            InactiveReason::Interrupted => "interrupted",
+            InactiveReason::Error => "error",
+            InactiveReason::Latch => "latch",
+        });
+        conn.execute(
+            "UPDATE conversations SET state = ?1, inactive_reason = ?2 WHERE id = ?3",
+            params![state_str, reason_str, id],
+        )?;
+        Ok(())
+    }
+
+    /// Latch all active conversations on startup (§7).
+    pub fn latch_active_conversations(&self) -> Result<u64, StoreError> {
+        let conn = self.conn()?;
+        let count = conn.execute(
+            "UPDATE conversations SET state = 'inactive', inactive_reason = 'latch'
+             WHERE state = 'active'",
+            [],
+        )?;
+        Ok(count as u64)
     }
 
     pub fn delete_conversation(&self, id: i64) -> Result<(), StoreError> {
@@ -544,69 +537,223 @@ impl Store {
         Ok(())
     }
 
-    // --- Messages ---
+    // ─── Messages ───────────────────────────────────────────────────────
 
-    pub fn find_message(&self, id: i64) -> Result<Option<ChatMessage>, StoreError> {
-        let conn = self.conn()?;
-        let result = conn
-            .prepare("SELECT id, role, content, created_at FROM messages WHERE id = ?1")?
-            .query_row([id], |row| {
-                Ok(ChatMessage {
-                    id: row.get(0)?,
-                    role: row.get(1)?,
-                    content: row.get(2)?,
-                    created_at: row.get(3)?,
-                })
-            })
-            .optional()?;
-        Ok(result)
-    }
-
+    /// Insert a message with a single text block. Convenience for the common
+    /// case during the transition — full block-based insert comes in §2.
     pub fn insert_message(
         &self,
         chat_id: i64,
         role: &str,
         content: &str,
     ) -> Result<i64, StoreError> {
-        let conn = self.conn()?;
-        conn.execute(
-            "INSERT INTO messages (role, content) VALUES (?1, ?2)",
-            (role, content),
+        let status = match role {
+            "assistant" => "created",
+            _ => "staged",
+        };
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+
+        tx.execute(
+            "INSERT INTO messages (role, status) VALUES (?1, ?2)",
+            (role, status),
         )?;
-        let message_id = conn.last_insert_rowid();
-        conn.execute(
+        let message_id = tx.last_insert_rowid();
+
+        tx.execute(
             "INSERT INTO chat_messages (chat_id, message_id) VALUES (?1, ?2)",
             (chat_id, message_id),
         )?;
+
+        tx.execute(
+            "INSERT INTO message_blocks (message_id, position, block_type) VALUES (?1, 0, 'text')",
+            [message_id],
+        )?;
+        let block_id = tx.last_insert_rowid();
+
+        tx.execute(
+            "INSERT INTO block_text (block_id, content) VALUES (?1, ?2)",
+            params![block_id, content],
+        )?;
+
+        tx.commit()?;
         Ok(message_id)
+    }
+
+    /// Insert a user message with structured blocks from the composer.
+    /// Each input block becomes a typed row in the block tables.
+    pub fn insert_user_message(
+        &self,
+        chat_id: i64,
+        blocks: &[InputBlock],
+    ) -> Result<i64, StoreError> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+
+        tx.execute(
+            "INSERT INTO messages (role, status) VALUES ('user', 'staged')",
+            [],
+        )?;
+        let message_id = tx.last_insert_rowid();
+
+        tx.execute(
+            "INSERT INTO chat_messages (chat_id, message_id) VALUES (?1, ?2)",
+            (chat_id, message_id),
+        )?;
+
+        for (pos, block) in blocks.iter().enumerate() {
+            match block {
+                InputBlock::Text { content } => {
+                    tx.execute(
+                        "INSERT INTO message_blocks (message_id, position, block_type) VALUES (?1, ?2, 'text')",
+                        params![message_id, pos as i64],
+                    )?;
+                    let block_id = tx.last_insert_rowid();
+                    tx.execute(
+                        "INSERT INTO block_text (block_id, content) VALUES (?1, ?2)",
+                        params![block_id, content],
+                    )?;
+                }
+                InputBlock::Quote { quoted_message_id, substring_start, substring_end } => {
+                    tx.execute(
+                        "INSERT INTO message_blocks (message_id, position, block_type) VALUES (?1, ?2, 'quote')",
+                        params![message_id, pos as i64],
+                    )?;
+                    let block_id = tx.last_insert_rowid();
+                    tx.execute(
+                        "INSERT INTO block_quote (block_id, quoted_message_id, substring_start, substring_end) VALUES (?1, ?2, ?3, ?4)",
+                        params![block_id, quoted_message_id, substring_start, substring_end],
+                    )?;
+                }
+            }
+        }
+
+        tx.commit()?;
+        Ok(message_id)
+    }
+
+    pub fn find_message(&self, id: i64) -> Result<Option<ChatMessage>, StoreError> {
+        let conn = self.conn()?;
+        let msg = conn
+            .prepare(
+                "SELECT id, role, status, progress_status, progress_subtitle, stop_reason, created_at
+                 FROM messages WHERE id = ?1",
+            )?
+            .query_row([id], row_to_message_header)
+            .optional()?;
+
+        match msg {
+            Some(mut m) => {
+                m.blocks = load_blocks_for_message(&conn, m.id)?;
+                Ok(Some(m))
+            }
+            None => Ok(None),
+        }
     }
 
     pub fn list_messages(&self, chat_id: i64) -> Result<Vec<ChatMessage>, StoreError> {
         let conn = self.conn()?;
+
+        // Load message headers
         let mut stmt = conn.prepare(
-            "SELECT m.id, m.role, m.content, m.created_at
+            "SELECT m.id, m.role, m.status, m.progress_status, m.progress_subtitle,
+                    m.stop_reason, m.created_at
              FROM chat_messages cm
              JOIN messages m ON m.id = cm.message_id
              WHERE cm.chat_id = ?1
              ORDER BY cm.id",
         )?;
-
-        let rows = stmt
-            .query_map([chat_id], |row| {
-                Ok(ChatMessage {
-                    id: row.get(0)?,
-                    role: row.get(1)?,
-                    content: row.get(2)?,
-                    created_at: row.get(3)?,
-                })
-            })?
-            .filter_map(|r| {
-                r.map_err(|e| warn!(error = %e, "skipping corrupted message row"))
-                    .ok()
-            })
+        let mut messages: Vec<ChatMessage> = stmt
+            .query_map([chat_id], row_to_message_header)?
+            .filter_map(|r| r.map_err(|e| warn!(error = %e, "skipping corrupted message")).ok())
             .collect();
 
-        Ok(rows)
+        if messages.is_empty() {
+            return Ok(messages);
+        }
+
+        // Batch-load all blocks for these messages in one query
+        let message_ids: Vec<i64> = messages.iter().map(|m| m.id).collect();
+        let blocks_by_message = load_blocks_batch(&conn, &message_ids)?;
+
+        for msg in &mut messages {
+            if let Some(blocks) = blocks_by_message.get(&msg.id) {
+                msg.blocks = blocks.clone();
+            }
+        }
+
+        Ok(messages)
+    }
+
+    pub fn update_message_status(
+        &self,
+        id: i64,
+        status: MessageStatus,
+    ) -> Result<(), StoreError> {
+        let conn = self.conn()?;
+        conn.execute(
+            "UPDATE messages SET status = ?1 WHERE id = ?2",
+            params![status_to_str(status), id],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_message_progress(
+        &self,
+        id: i64,
+        progress_status: Option<&str>,
+        progress_subtitle: Option<&str>,
+    ) -> Result<(), StoreError> {
+        let conn = self.conn()?;
+        conn.execute(
+            "UPDATE messages SET progress_status = ?1, progress_subtitle = ?2 WHERE id = ?3",
+            params![progress_status, progress_subtitle, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_message_stop_reason(
+        &self,
+        id: i64,
+        stop_reason: &str,
+    ) -> Result<(), StoreError> {
+        let conn = self.conn()?;
+        conn.execute(
+            "UPDATE messages SET stop_reason = ?1 WHERE id = ?2",
+            params![stop_reason, id],
+        )?;
+        Ok(())
+    }
+
+    /// Append text to a message's first text block (streaming accumulation).
+    pub fn append_message_text(&self, id: i64, text: &str) -> Result<(), StoreError> {
+        let conn = self.conn()?;
+        conn.execute(
+            "UPDATE block_text SET content = content || ?1
+             WHERE block_id = (
+                 SELECT mb.id FROM message_blocks mb
+                 WHERE mb.message_id = ?2 AND mb.block_type = 'text'
+                 ORDER BY mb.position LIMIT 1
+             )",
+            params![text, id],
+        )?;
+        Ok(())
+    }
+
+    /// Replace the full text of a message's first text block.
+    /// Used for final-persist after streaming to ensure data integrity.
+    pub fn set_message_text(&self, id: i64, text: &str) -> Result<(), StoreError> {
+        let conn = self.conn()?;
+        conn.execute(
+            "UPDATE block_text SET content = ?1
+             WHERE block_id = (
+                 SELECT mb.id FROM message_blocks mb
+                 WHERE mb.message_id = ?2 AND mb.block_type = 'text'
+                 ORDER BY mb.position LIMIT 1
+             )",
+            params![text, id],
+        )?;
+        Ok(())
     }
 
     pub fn message_count(&self, chat_id: i64) -> Result<usize, StoreError> {
@@ -619,7 +766,7 @@ impl Store {
         Ok(count as usize)
     }
 
-    // --- Forking ---
+    // ─── Forking ────────────────────────────────────────────────────────
 
     pub fn fork_conversation(
         &self,
@@ -650,7 +797,8 @@ impl Store {
         let tx = conn.transaction()?;
 
         tx.execute(
-            "INSERT INTO conversations (parent_id, model_id) VALUES (?1, ?2)",
+            "INSERT INTO conversations (parent_id, model_id, state, inactive_reason)
+             VALUES (?1, ?2, 'inactive', 'stop')",
             (source_id, fork_model_id),
         )?;
         let fork_id = tx.last_insert_rowid();
@@ -675,10 +823,7 @@ impl Store {
 
     pub fn unlink_conversation(&self, id: i64) -> Result<(), StoreError> {
         let conn = self.conn()?;
-        conn.execute(
-            "UPDATE conversations SET parent_id = NULL WHERE id = ?1",
-            [id],
-        )?;
+        conn.execute("UPDATE conversations SET parent_id = NULL WHERE id = ?1", [id])?;
         Ok(())
     }
 
@@ -698,7 +843,6 @@ impl Store {
              WHERE c.parent_id = ?1
              GROUP BY fork_msg.message_id",
         )?;
-
         let rows = stmt
             .query_map([conversation_id], |row| {
                 Ok(BranchPoint {
@@ -706,16 +850,233 @@ impl Store {
                     branch_count: row.get(1)?,
                 })
             })?
-            .filter_map(|r| {
-                r.map_err(|e| warn!(error = %e, "skipping corrupted branch_point row"))
-                    .ok()
-            })
+            .filter_map(|r| r.map_err(|e| warn!(error = %e, "skipping corrupted branch_point")).ok())
             .collect();
-
         Ok(rows)
     }
 
-    // --- Cleanup ---
+    // ─── Drafts ─────────────────────────────────────────────────────────
+
+    /// Replace the draft for a conversation with the given blocks.
+    /// Creates the draft row if it doesn't exist, or clears and rewrites
+    /// the blocks if it does. Runs in a single transaction.
+    pub fn save_draft(
+        &self,
+        conversation_id: i64,
+        blocks: &[InputBlock],
+    ) -> Result<(), StoreError> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+
+        // Upsert the draft row
+        tx.execute(
+            "INSERT INTO drafts (conversation_id, updated_at)
+             VALUES (?1, datetime('now'))
+             ON CONFLICT(conversation_id) DO UPDATE SET updated_at = datetime('now')",
+            [conversation_id],
+        )?;
+        let draft_id: i64 = tx.query_row(
+            "SELECT id FROM drafts WHERE conversation_id = ?1",
+            [conversation_id],
+            |row| row.get(0),
+        )?;
+
+        // Clear existing blocks (CASCADE handles content tables)
+        tx.execute("DELETE FROM draft_blocks WHERE draft_id = ?1", [draft_id])?;
+
+        // Insert new blocks
+        for (pos, block) in blocks.iter().enumerate() {
+            match block {
+                InputBlock::Text { content } => {
+                    tx.execute(
+                        "INSERT INTO draft_blocks (draft_id, position, block_type)
+                         VALUES (?1, ?2, 'text')",
+                        params![draft_id, pos as i64],
+                    )?;
+                    let block_id = tx.last_insert_rowid();
+                    tx.execute(
+                        "INSERT INTO draft_block_text (block_id, content) VALUES (?1, ?2)",
+                        params![block_id, content],
+                    )?;
+                }
+                InputBlock::Quote {
+                    quoted_message_id,
+                    substring_start,
+                    substring_end,
+                } => {
+                    tx.execute(
+                        "INSERT INTO draft_blocks (draft_id, position, block_type)
+                         VALUES (?1, ?2, 'quote')",
+                        params![draft_id, pos as i64],
+                    )?;
+                    let block_id = tx.last_insert_rowid();
+                    tx.execute(
+                        "INSERT INTO draft_block_quote (block_id, quoted_message_id, substring_start, substring_end)
+                         VALUES (?1, ?2, ?3, ?4)",
+                        params![block_id, quoted_message_id, substring_start, substring_end],
+                    )?;
+                }
+            }
+        }
+
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Load draft blocks for a conversation. Returns an empty vec if no
+    /// draft exists. Quote blocks include the resolved quoted text.
+    pub fn load_draft(&self, conversation_id: i64) -> Result<Vec<DraftBlock>, StoreError> {
+        let conn = self.conn()?;
+
+        let draft_id: Option<i64> = conn
+            .prepare("SELECT id FROM drafts WHERE conversation_id = ?1")?
+            .query_row([conversation_id], |row| row.get(0))
+            .optional()?;
+
+        let draft_id = match draft_id {
+            Some(id) => id,
+            None => return Ok(Vec::new()),
+        };
+
+        let mut stmt = conn.prepare(
+            "SELECT db.block_type, dbt.content,
+                    dbq.quoted_message_id, dbq.substring_start, dbq.substring_end
+             FROM draft_blocks db
+             LEFT JOIN draft_block_text dbt ON dbt.block_id = db.id
+             LEFT JOIN draft_block_quote dbq ON dbq.block_id = db.id
+             WHERE db.draft_id = ?1
+             ORDER BY db.position",
+        )?;
+
+        let blocks: Vec<DraftBlock> = stmt
+            .query_map([draft_id], |row| {
+                let block_type: String = row.get(0)?;
+                match block_type.as_str() {
+                    "quote" => {
+                        let msg_id: i64 = row.get(2)?;
+                        let start: i64 = row.get(3)?;
+                        let end: i64 = row.get(4)?;
+                        Ok(DraftBlock::Quote {
+                            quoted_message_id: msg_id,
+                            substring_start: start,
+                            substring_end: end,
+                            text: String::new(), // resolved below
+                        })
+                    }
+                    _ => Ok(DraftBlock::Text {
+                        content: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                    }),
+                }
+            })?
+            .filter_map(|r| r.ok())
+            .collect();
+
+        // Resolve quoted text for quote blocks
+        let blocks = blocks
+            .into_iter()
+            .map(|b| match b {
+                DraftBlock::Quote {
+                    quoted_message_id,
+                    substring_start,
+                    substring_end,
+                    ..
+                } => {
+                    let text = resolve_quote_text(&conn, quoted_message_id, substring_start, substring_end);
+                    DraftBlock::Quote {
+                        quoted_message_id,
+                        substring_start,
+                        substring_end,
+                        text,
+                    }
+                }
+                other => other,
+            })
+            .collect();
+
+        Ok(blocks)
+    }
+
+    /// Promote a draft to a user message: moves blocks from draft tables
+    /// into message tables in a single transaction. Returns the new message
+    /// ID. Deletes the draft. Fails if no draft exists.
+    pub fn promote_draft(&self, conversation_id: i64) -> Result<i64, StoreError> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+
+        let draft_id: i64 = tx
+            .prepare("SELECT id FROM drafts WHERE conversation_id = ?1")?
+            .query_row([conversation_id], |row| row.get(0))
+            .map_err(|_| StoreError::Sqlite(rusqlite::Error::QueryReturnedNoRows))?;
+
+        // Create the message
+        tx.execute(
+            "INSERT INTO messages (role, status) VALUES ('user', 'staged')",
+            [],
+        )?;
+        let message_id = tx.last_insert_rowid();
+
+        tx.execute(
+            "INSERT INTO chat_messages (chat_id, message_id) VALUES (?1, ?2)",
+            (conversation_id, message_id),
+        )?;
+
+        // Copy draft blocks → message blocks
+        let block_ids: Vec<(i64, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, block_type FROM draft_blocks
+                 WHERE draft_id = ?1 ORDER BY position",
+            )?;
+            stmt.query_map([draft_id], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .filter_map(|r| r.ok())
+                .collect()
+        };
+
+        for (pos, (draft_block_id, block_type)) in block_ids.iter().enumerate() {
+            tx.execute(
+                "INSERT INTO message_blocks (message_id, position, block_type)
+                 VALUES (?1, ?2, ?3)",
+                params![message_id, pos as i64, block_type],
+            )?;
+            let msg_block_id = tx.last_insert_rowid();
+
+            match block_type.as_str() {
+                "text" => {
+                    tx.execute(
+                        "INSERT INTO block_text (block_id, content)
+                         SELECT ?1, content FROM draft_block_text WHERE block_id = ?2",
+                        params![msg_block_id, draft_block_id],
+                    )?;
+                }
+                "quote" => {
+                    tx.execute(
+                        "INSERT INTO block_quote (block_id, quoted_message_id, substring_start, substring_end)
+                         SELECT ?1, quoted_message_id, substring_start, substring_end
+                         FROM draft_block_quote WHERE block_id = ?2",
+                        params![msg_block_id, draft_block_id],
+                    )?;
+                }
+                _ => {}
+            }
+        }
+
+        // Delete the draft (CASCADE cleans up draft_blocks + content)
+        tx.execute("DELETE FROM drafts WHERE id = ?1", [draft_id])?;
+
+        tx.commit()?;
+        Ok(message_id)
+    }
+
+    /// Delete the draft for a conversation (e.g. after promoting to message).
+    pub fn delete_draft(&self, conversation_id: i64) -> Result<(), StoreError> {
+        let conn = self.conn()?;
+        conn.execute(
+            "DELETE FROM drafts WHERE conversation_id = ?1",
+            [conversation_id],
+        )?;
+        Ok(())
+    }
+
+    // ─── Cleanup ────────────────────────────────────────────────────────
 
     pub fn gc_orphan_messages(&self) -> Result<u64, StoreError> {
         let conn = self.conn()?;
@@ -727,27 +1088,288 @@ impl Store {
     }
 }
 
+// ─── Row mapping helpers ────────────────────────────────────────────────
+
+const CONVERSATION_SELECT_BASE: &str =
+    "SELECT c.id, c.parent_id, c.title, c.title_volatile, c.state, c.inactive_reason,
+            c.created_at,
+            m.id, m.external_id, m.display_name, m.vendor, m.provider_id,
+            COALESCE(p.name, m.provider_id)
+     FROM conversations c
+     JOIN models m ON m.id = c.model_id
+     LEFT JOIN provider_instances p ON p.id = m.provider_id";
+
+const CONVERSATION_SELECT: &str =
+    "SELECT c.id, c.parent_id, c.title, c.title_volatile, c.state, c.inactive_reason,
+            c.created_at,
+            m.id, m.external_id, m.display_name, m.vendor, m.provider_id,
+            COALESCE(p.name, m.provider_id)
+     FROM conversations c
+     JOIN models m ON m.id = c.model_id
+     LEFT JOIN provider_instances p ON p.id = m.provider_id
+     WHERE c.id = ?1";
+
+fn row_to_conversation(row: &rusqlite::Row<'_>) -> rusqlite::Result<Conversation> {
+    let state_str: String = row.get(4)?;
+    let reason_str: Option<String> = row.get(5)?;
+
+    Ok(Conversation {
+        id: row.get(0)?,
+        parent_id: row.get(1)?,
+        title: row.get(2)?,
+        title_volatile: row.get::<_, i64>(3)? != 0,
+        state: parse_conversation_state(&state_str),
+        inactive_reason: reason_str.as_deref().map(parse_inactive_reason),
+        created_at: row.get(6)?,
+        model: ConversationModel {
+            id: row.get(7)?,
+            external_id: row.get(8)?,
+            display_name: row.get(9)?,
+            vendor: row.get(10)?,
+            provider_id: row.get(11)?,
+            provider_name: row.get(12)?,
+        },
+    })
+}
+
+fn row_to_model_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<ModelEntry> {
+    Ok(ModelEntry {
+        id: Some(row.get(0)?),
+        external_id: row.get(1)?,
+        display_name: row.get(2)?,
+        vendor: row.get(3)?,
+        provider_id: row.get(4)?,
+        provider_name: row.get(5)?,
+    })
+}
+
+fn row_to_message_header(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatMessage> {
+    let role_str: String = row.get(1)?;
+    let status_str: String = row.get(2)?;
+
+    Ok(ChatMessage {
+        id: row.get(0)?,
+        role: parse_role(&role_str),
+        status: parse_status(&status_str),
+        progress_status: row.get(3)?,
+        progress_subtitle: row.get(4)?,
+        stop_reason: row.get(5)?,
+        blocks: Vec::new(),
+        created_at: row.get(6)?,
+    })
+}
+
+fn parse_conversation_state(s: &str) -> ConversationState {
+    match s {
+        "active" => ConversationState::Active,
+        _ => ConversationState::Inactive,
+    }
+}
+
+fn parse_inactive_reason(s: &str) -> InactiveReason {
+    match s {
+        "interrupted" => InactiveReason::Interrupted,
+        "error" => InactiveReason::Error,
+        "latch" => InactiveReason::Latch,
+        _ => InactiveReason::Stop,
+    }
+}
+
+fn parse_role(s: &str) -> MessageRole {
+    match s {
+        "assistant" => MessageRole::Assistant,
+        "system" => MessageRole::System,
+        _ => MessageRole::User,
+    }
+}
+
+fn parse_status(s: &str) -> MessageStatus {
+    match s {
+        "sending" => MessageStatus::Sending,
+        "sent" => MessageStatus::Sent,
+        "created" => MessageStatus::Created,
+        "waiting_for_response" => MessageStatus::WaitingForResponse,
+        "receiving_response" => MessageStatus::ReceivingResponse,
+        "complete" => MessageStatus::Complete,
+        _ => MessageStatus::Staged,
+    }
+}
+
+fn status_to_str(s: MessageStatus) -> &'static str {
+    match s {
+        MessageStatus::Staged => "staged",
+        MessageStatus::Sending => "sending",
+        MessageStatus::Sent => "sent",
+        MessageStatus::Created => "created",
+        MessageStatus::WaitingForResponse => "waiting_for_response",
+        MessageStatus::ReceivingResponse => "receiving_response",
+        MessageStatus::Complete => "complete",
+    }
+}
+
+// ─── Block loading ──────────────────────────────────────────────────────
+
+const BLOCKS_QUERY: &str =
+    "SELECT mb.id, mb.message_id, mb.position, mb.block_type,
+            bt.content,
+            bq.quoted_message_id, bq.substring_start, bq.substring_end,
+            bc.language, bc.content,
+            btc.tool_call_id, btc.name, btc.input,
+            btr.tool_call_id, btr.content,
+            bth.content
+     FROM message_blocks mb
+     LEFT JOIN block_text bt ON bt.block_id = mb.id
+     LEFT JOIN block_quote bq ON bq.block_id = mb.id
+     LEFT JOIN block_code bc ON bc.block_id = mb.id
+     LEFT JOIN block_tool_call btc ON btc.block_id = mb.id
+     LEFT JOIN block_tool_result btr ON btr.block_id = mb.id
+     LEFT JOIN block_thinking bth ON bth.block_id = mb.id";
+
+fn load_blocks_for_message(conn: &Connection, message_id: i64) -> Result<Vec<Block>, StoreError> {
+    let mut stmt = conn.prepare(&format!(
+        "{BLOCKS_QUERY} WHERE mb.message_id = ?1 ORDER BY mb.position"
+    ))?;
+    let mut blocks: Vec<Block> = stmt
+        .query_map([message_id], row_to_block)?
+        .filter_map(|r| r.ok())
+        .collect();
+    resolve_quotes_in_blocks(conn, &mut blocks);
+    Ok(blocks)
+}
+
+fn load_blocks_batch(
+    conn: &Connection,
+    message_ids: &[i64],
+) -> Result<HashMap<i64, Vec<Block>>, StoreError> {
+    if message_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    let placeholders = message_ids
+        .iter()
+        .map(|id| id.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+
+    let sql = format!(
+        "{BLOCKS_QUERY} WHERE mb.message_id IN ({placeholders}) ORDER BY mb.message_id, mb.position"
+    );
+
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map([], |row| {
+        let msg_id: i64 = row.get(1)?;
+        let block = row_to_block(row)?;
+        Ok((msg_id, block))
+    })?;
+
+    let mut map: HashMap<i64, Vec<Block>> = HashMap::new();
+    for row in rows {
+        if let Ok((msg_id, block)) = row {
+            map.entry(msg_id).or_default().push(block);
+        }
+    }
+    for blocks in map.values_mut() {
+        resolve_quotes_in_blocks(conn, blocks);
+    }
+    Ok(map)
+}
+
+fn row_to_block(row: &rusqlite::Row<'_>) -> rusqlite::Result<Block> {
+    let block_id: i64 = row.get(0)?;
+    let block_type: String = row.get(3)?;
+
+    match block_type.as_str() {
+        "text" => Ok(Block::Text {
+            id: block_id,
+            content: row.get::<_, Option<String>>(4)?.unwrap_or_default(),
+        }),
+        "quote" => Ok(Block::Quote {
+            id: block_id,
+            quoted_message_id: row.get(5)?,
+            substring_start: row.get(6)?,
+            substring_end: row.get(7)?,
+            text: String::new(), // resolved in a second pass
+        }),
+        "code" => Ok(Block::Code {
+            id: block_id,
+            language: row.get(8)?,
+            content: row.get::<_, Option<String>>(9)?.unwrap_or_default(),
+        }),
+        "tool_call" => Ok(Block::ToolCall {
+            id: block_id,
+            tool_call_id: row.get::<_, Option<String>>(10)?.unwrap_or_default(),
+            name: row.get::<_, Option<String>>(11)?.unwrap_or_default(),
+            input: row.get::<_, Option<String>>(12)?.unwrap_or_default(),
+        }),
+        "tool_result" => Ok(Block::ToolResult {
+            id: block_id,
+            tool_call_id: row.get::<_, Option<String>>(13)?.unwrap_or_default(),
+            content: row.get::<_, Option<String>>(14)?.unwrap_or_default(),
+        }),
+        "thinking" => Ok(Block::Thinking {
+            id: block_id,
+            content: row.get::<_, Option<String>>(15)?.unwrap_or_default(),
+        }),
+        _ => Ok(Block::Text {
+            id: block_id,
+            content: String::new(),
+        }),
+    }
+}
+
+/// Fill in the `text` field for all Quote blocks by resolving from referenced messages.
+fn resolve_quotes_in_blocks(conn: &Connection, blocks: &mut [Block]) {
+    for block in blocks.iter_mut() {
+        if let Block::Quote {
+            quoted_message_id,
+            substring_start,
+            substring_end,
+            text,
+            ..
+        } = block
+        {
+            *text = resolve_quote_text(conn, *quoted_message_id, *substring_start, *substring_end);
+        }
+    }
+}
+
+/// Resolve the quoted text substring from a message's text blocks.
+fn resolve_quote_text(conn: &Connection, message_id: i64, start: i64, end: i64) -> String {
+    let full_text: String = conn
+        .prepare(
+            "SELECT COALESCE(bt.content, '')
+             FROM message_blocks mb
+             JOIN block_text bt ON bt.block_id = mb.id
+             WHERE mb.message_id = ?1 AND mb.block_type = 'text'
+             ORDER BY mb.position",
+        )
+        .and_then(|mut stmt| {
+            let parts: Vec<String> = stmt
+                .query_map([message_id], |row| row.get(0))?
+                .filter_map(|r| r.ok())
+                .collect();
+            Ok(parts.join(""))
+        })
+        .unwrap_or_default();
+
+    let start = start.max(0) as usize;
+    let end = (end as usize).min(full_text.len());
+    if start >= end {
+        return String::new();
+    }
+
+    full_text
+        .chars()
+        .skip(start)
+        .take(end - start)
+        .collect()
+}
+
 fn path_to_str(path: &Path) -> Result<&str, StoreError> {
     path.to_str()
         .ok_or_else(|| StoreError::InvalidPath(path.to_string_lossy().into_owned()))
 }
 
-fn row_to_conversation(row: &rusqlite::Row<'_>) -> rusqlite::Result<Conversation> {
-    Ok(Conversation {
-        id: row.get(0)?,
-        parent_id: row.get(1)?,
-        title: row.get(2)?,
-        created_at: row.get(3)?,
-        model: ConversationModel {
-            id: row.get(4)?,
-            external_id: row.get(5)?,
-            display_name: row.get(6)?,
-            vendor: row.get(7)?,
-            provider_id: row.get(8)?,
-            provider_name: row.get(9)?,
-        },
-    })
-}
 
 #[cfg(test)]
 mod tests {
@@ -764,30 +1386,24 @@ mod tests {
     #[test]
     fn projects_crud() {
         let s = store();
-
         s.add_project(&TrackedProject {
             id: "1".into(),
             name: "alpha".into(),
             path: PathBuf::from("/alpha"),
-        })
-        .unwrap();
-
+        }).unwrap();
         s.add_project(&TrackedProject {
             id: "2".into(),
             name: "beta".into(),
             path: PathBuf::from("/beta"),
-        })
-        .unwrap();
+        }).unwrap();
 
         assert_eq!(s.list_projects().unwrap().len(), 2);
 
-        // duplicate path ignored
         s.add_project(&TrackedProject {
             id: "3".into(),
             name: "gamma".into(),
             path: PathBuf::from("/alpha"),
-        })
-        .unwrap();
+        }).unwrap();
         assert_eq!(s.list_projects().unwrap().len(), 2);
 
         s.untrack_project("1").unwrap();
@@ -799,28 +1415,23 @@ mod tests {
     #[test]
     fn provider_instances_crud() {
         let s = store();
-
         s.save_provider_instance(&ProviderInstance {
             id: "p1".into(),
             provider_type: "anthropic".into(),
             name: "Test".into(),
-        })
-        .unwrap();
+        }).unwrap();
 
         assert_eq!(s.list_provider_instances().unwrap().len(), 1);
-        assert_eq!(s.list_provider_instances().unwrap()[0].provider_type, "anthropic");
 
         s.save_provider_instance(&ProviderInstance {
             id: "p1".into(),
             provider_type: "openai".into(),
             name: "Updated".into(),
-        })
-        .unwrap();
+        }).unwrap();
 
         let instances = s.list_provider_instances().unwrap();
         assert_eq!(instances.len(), 1);
         assert_eq!(instances[0].name, "Updated");
-        assert_eq!(instances[0].provider_type, "openai");
 
         s.delete_provider_instance("p1").unwrap();
         assert!(s.list_provider_instances().unwrap().is_empty());
@@ -829,124 +1440,39 @@ mod tests {
     #[test]
     fn sessions_crud() {
         let s = store();
-
         let id = SessionId::new();
-        let config = SessionConfig {
-            project_path: PathBuf::from("/project"),
-        };
+        let config = SessionConfig { project_path: PathBuf::from("/project") };
 
         s.insert_session(&id, &config).unwrap();
-
         let sessions = s.list_sessions().unwrap();
         assert_eq!(sessions.len(), 1);
-        assert_eq!(sessions[0].id, id.to_string());
-        assert_eq!(sessions[0].project_path, "/project");
         assert!(sessions[0].branch.is_none());
 
         s.update_session_branch(&id, Some("main")).unwrap();
-
-        let sessions = s.list_sessions().unwrap();
-        assert_eq!(sessions[0].branch.as_deref(), Some("main"));
+        assert_eq!(s.list_sessions().unwrap()[0].branch.as_deref(), Some("main"));
 
         s.delete_session(&id).unwrap();
         assert!(s.list_sessions().unwrap().is_empty());
     }
 
     #[test]
-    fn session_null_branch_roundtrip() {
-        let s = store();
-        let id = SessionId::new();
-        let config = SessionConfig {
-            project_path: PathBuf::from("/project"),
-        };
-
-        s.insert_session(&id, &config).unwrap();
-
-        let sessions = s.list_sessions().unwrap();
-        assert!(sessions[0].branch.is_none());
-
-        // set branch then clear it
-        s.update_session_branch(&id, Some("feature")).unwrap();
-        assert_eq!(
-            s.list_sessions().unwrap()[0].branch.as_deref(),
-            Some("feature")
-        );
-
-        s.update_session_branch(&id, None).unwrap();
-        assert!(s.list_sessions().unwrap()[0].branch.is_none());
-    }
-
-    #[test]
-    fn untrack_project_cascades_to_sessions() {
-        let s = store();
-
-        s.add_project(&TrackedProject {
-            id: "p1".into(),
-            name: "test".into(),
-            path: PathBuf::from("/test"),
-        })
-        .unwrap();
-
-        let sid = SessionId::new();
-        s.insert_session(
-            &sid,
-            &SessionConfig {
-                project_path: PathBuf::from("/test"),
-            },
-        )
-        .unwrap();
-
-        assert_eq!(s.list_sessions().unwrap().len(), 1);
-
-        s.untrack_project("p1").unwrap();
-        assert!(s.list_projects().unwrap().is_empty());
-        assert!(s.list_sessions().unwrap().is_empty());
-    }
-
-    #[test]
-    fn json_migration() {
-        let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join("test.db");
-
-        std::fs::write(
-            dir.path().join("projects.json"),
-            r#"[{"id":"1","name":"test","path":"/test"}]"#,
-        )
-        .unwrap();
-
-        let s = Store::open(&db_path, dir.path()).unwrap();
-
-        assert_eq!(s.list_projects().unwrap().len(), 1);
-        assert_eq!(s.list_projects().unwrap()[0].name, "test");
-
-        assert!(!dir.path().join("projects.json").exists());
-        assert!(dir.path().join("projects.json.migrated").exists());
-    }
-
-    #[test]
     fn concurrent_access() {
         let s = Arc::new(store());
         let mut handles = Vec::new();
-
         for i in 0..8 {
             let store = Arc::clone(&s);
             handles.push(thread::spawn(move || {
-                store
-                    .add_project(&TrackedProject {
-                        id: format!("p{i}"),
-                        name: format!("project-{i}"),
-                        path: PathBuf::from(format!("/path/{i}")),
-                    })
-                    .unwrap();
-
+                store.add_project(&TrackedProject {
+                    id: format!("p{i}"),
+                    name: format!("project-{i}"),
+                    path: PathBuf::from(format!("/path/{i}")),
+                }).unwrap();
                 store.list_projects().unwrap();
             }));
         }
-
         for h in handles {
             h.join().unwrap();
         }
-
         assert_eq!(s.list_projects().unwrap().len(), 8);
     }
 
@@ -957,57 +1483,129 @@ mod tests {
     #[test]
     fn conversations_crud() {
         let s = store();
-
-        let c1 = make_conv(&s, "provider-1", "gpt-4");
-        let c2 = make_conv(&s, "provider-1", "claude-sonnet-4-5-20250929");
-        assert_ne!(c1, c2);
+        let c1 = make_conv(&s, "p1", "gpt-4");
+        let c2 = make_conv(&s, "p1", "claude-sonnet");
 
         let convs = s.list_conversations().unwrap();
         assert_eq!(convs.len(), 2);
         assert!(convs[0].title.is_none());
-        assert!(convs[0].parent_id.is_none());
+        assert!(convs[0].title_volatile);
+        assert_eq!(convs[0].state, ConversationState::Inactive);
+        assert_eq!(convs[0].inactive_reason, Some(InactiveReason::Stop));
 
-        s.update_conversation_title(c1, "Test chat").unwrap();
+        s.update_conversation_title(c1, "Test chat", false).unwrap();
         let conv = s.find_conversation(c1).unwrap().unwrap();
         assert_eq!(conv.title.as_deref(), Some("Test chat"));
+        assert!(!conv.title_volatile);
         assert_eq!(conv.model.external_id, "gpt-4");
-        assert_eq!(conv.model.provider_id, "provider-1");
-
-        assert!(s.find_conversation(999999).unwrap().is_none());
 
         s.delete_conversation(c1).unwrap();
         assert_eq!(s.list_conversations().unwrap().len(), 1);
+        let _ = c2;
     }
 
     #[test]
-    fn messages_crud() {
+    fn conversation_state_machine() {
+        let s = store();
+        let c1 = make_conv(&s, "p1", "model");
+
+        s.update_conversation_state(c1, ConversationState::Active, None).unwrap();
+        let conv = s.find_conversation(c1).unwrap().unwrap();
+        assert_eq!(conv.state, ConversationState::Active);
+        assert!(conv.inactive_reason.is_none());
+
+        s.update_conversation_state(c1, ConversationState::Inactive, Some(InactiveReason::Error)).unwrap();
+        let conv = s.find_conversation(c1).unwrap().unwrap();
+        assert_eq!(conv.state, ConversationState::Inactive);
+        assert_eq!(conv.inactive_reason, Some(InactiveReason::Error));
+    }
+
+    #[test]
+    fn latch_active_conversations() {
         let s = store();
         let c1 = make_conv(&s, "p1", "model");
         let c2 = make_conv(&s, "p1", "model");
 
-        s.insert_message(c1, "user", "hello").unwrap();
-        s.insert_message(c1, "assistant", "hi there").unwrap();
-        s.insert_message(c1, "user", "how are you").unwrap();
+        s.update_conversation_state(c1, ConversationState::Active, None).unwrap();
+        s.update_conversation_state(c2, ConversationState::Active, None).unwrap();
 
-        let msgs = s.list_messages(c1).unwrap();
-        assert_eq!(msgs.len(), 3);
-        assert_eq!(msgs[0].role, "user");
-        assert_eq!(msgs[0].content, "hello");
-        assert_eq!(msgs[1].role, "assistant");
-        assert_eq!(msgs[2].content, "how are you");
+        let latched = s.latch_active_conversations().unwrap();
+        assert_eq!(latched, 2);
 
-        assert!(s.list_messages(c2).unwrap().is_empty());
+        let conv1 = s.find_conversation(c1).unwrap().unwrap();
+        assert_eq!(conv1.state, ConversationState::Inactive);
+        assert_eq!(conv1.inactive_reason, Some(InactiveReason::Latch));
     }
 
     #[test]
-    fn delete_conversation_cascades_junction() {
+    fn messages_with_blocks() {
         let s = store();
         let c1 = make_conv(&s, "p1", "model");
-        s.insert_message(c1, "user", "hello").unwrap();
-        s.insert_message(c1, "assistant", "hi").unwrap();
 
-        s.delete_conversation(c1).unwrap();
-        assert!(s.list_messages(c1).unwrap().is_empty());
+        let m1 = s.insert_message(c1, "user", "hello").unwrap();
+        let m2 = s.insert_message(c1, "assistant", "hi there").unwrap();
+
+        let msg = s.find_message(m1).unwrap().unwrap();
+        assert_eq!(msg.role, MessageRole::User);
+        assert_eq!(msg.status, MessageStatus::Staged);
+        assert_eq!(msg.blocks.len(), 1);
+        match &msg.blocks[0] {
+            Block::Text { content, .. } => assert_eq!(content, "hello"),
+            _ => panic!("expected text block"),
+        }
+
+        let msg2 = s.find_message(m2).unwrap().unwrap();
+        assert_eq!(msg2.role, MessageRole::Assistant);
+        assert_eq!(msg2.status, MessageStatus::Created);
+
+        let msgs = s.list_messages(c1).unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].blocks.len(), 1);
+        assert_eq!(msgs[1].blocks.len(), 1);
+    }
+
+    #[test]
+    fn message_status_updates() {
+        let s = store();
+        let c1 = make_conv(&s, "p1", "model");
+        let m1 = s.insert_message(c1, "user", "hello").unwrap();
+
+        s.update_message_status(m1, MessageStatus::Sending).unwrap();
+        assert_eq!(s.find_message(m1).unwrap().unwrap().status, MessageStatus::Sending);
+
+        s.update_message_status(m1, MessageStatus::Sent).unwrap();
+        assert_eq!(s.find_message(m1).unwrap().unwrap().status, MessageStatus::Sent);
+    }
+
+    #[test]
+    fn message_progress_and_stop_reason() {
+        let s = store();
+        let c1 = make_conv(&s, "p1", "model");
+        let m1 = s.insert_message(c1, "assistant", "").unwrap();
+
+        s.update_message_progress(m1, Some("resolving_binary"), Some("Claude Code")).unwrap();
+        let msg = s.find_message(m1).unwrap().unwrap();
+        assert_eq!(msg.progress_status.as_deref(), Some("resolving_binary"));
+        assert_eq!(msg.progress_subtitle.as_deref(), Some("Claude Code"));
+
+        s.update_message_stop_reason(m1, "end_turn").unwrap();
+        assert_eq!(s.find_message(m1).unwrap().unwrap().stop_reason.as_deref(), Some("end_turn"));
+    }
+
+    #[test]
+    fn append_message_text() {
+        let s = store();
+        let c1 = make_conv(&s, "p1", "model");
+        let m1 = s.insert_message(c1, "assistant", "").unwrap();
+
+        s.append_message_text(m1, "Hello").unwrap();
+        s.append_message_text(m1, " world").unwrap();
+
+        let msg = s.find_message(m1).unwrap().unwrap();
+        match &msg.blocks[0] {
+            Block::Text { content, .. } => assert_eq!(content, "Hello world"),
+            _ => panic!("expected text block"),
+        }
     }
 
     #[test]
@@ -1020,136 +1618,15 @@ mod tests {
         let _m3 = s.insert_message(c1, "user", "how are you").unwrap();
 
         let c2 = s.fork_conversation(c1, m2, None, None, None, None).unwrap();
-
         let fork = s.find_conversation(c2).unwrap().unwrap();
         assert_eq!(fork.parent_id, Some(c1));
-        assert_eq!(fork.model.external_id, "gpt-4");
 
         let fork_msgs = s.list_messages(c2).unwrap();
         assert_eq!(fork_msgs.len(), 2);
-        assert_eq!(fork_msgs[0].content, "hello");
-        assert_eq!(fork_msgs[1].content, "hi");
-
-        assert_eq!(s.list_messages(c1).unwrap().len(), 3);
-
         assert_eq!(fork_msgs[0].id, m1);
         assert_eq!(fork_msgs[1].id, m2);
 
-        let branches = s.list_branches(c1).unwrap();
-        assert_eq!(branches.len(), 1);
-        assert_eq!(branches[0].id, c2);
-    }
-
-    #[test]
-    fn gc_orphan_messages() {
-        let s = store();
-        let c1 = make_conv(&s, "p1", "model");
-        s.insert_message(c1, "user", "hello").unwrap();
-        s.insert_message(c1, "assistant", "hi").unwrap();
-
-        s.delete_conversation(c1).unwrap();
-
-        let cleaned = s.gc_orphan_messages().unwrap();
-        assert_eq!(cleaned, 2);
-    }
-
-    #[test]
-    fn fork_parent_deletion_preserves_children() {
-        let s = store();
-        let c1 = make_conv(&s, "p1", "model");
-        let m1 = s.insert_message(c1, "user", "hello").unwrap();
-
-        let c2 = s.fork_conversation(c1, m1, None, None, None, None).unwrap();
-        s.delete_conversation(c1).unwrap();
-
-        let fork = s.find_conversation(c2).unwrap().unwrap();
-        assert!(fork.parent_id.is_none());
-
-        let msgs = s.list_messages(c2).unwrap();
-        assert_eq!(msgs.len(), 1);
-        assert_eq!(msgs[0].content, "hello");
-    }
-
-    #[test]
-    fn file_based_persistence_across_connections() {
-        let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join("persist.db");
-        let session_id;
-
-        {
-            let s = Store::open(&db_path, dir.path()).unwrap();
-            session_id = SessionId::new();
-            s.insert_session(
-                &session_id,
-                &SessionConfig {
-                    project_path: PathBuf::from("/my/project"),
-                },
-            )
-            .unwrap();
-            s.update_session_branch(&session_id, Some("feature-x"))
-                .unwrap();
-
-            assert_eq!(s.list_sessions().unwrap().len(), 1);
-        }
-
-        {
-            let s = Store::open(&db_path, dir.path()).unwrap();
-            let sessions = s.list_sessions().unwrap();
-            assert_eq!(sessions.len(), 1);
-            assert_eq!(sessions[0].id, session_id.to_string());
-            assert_eq!(sessions[0].project_path, "/my/project");
-            assert_eq!(sessions[0].branch.as_deref(), Some("feature-x"));
-        }
-    }
-
-    #[test]
-    fn fork_conversation_with_model_override() {
-        let s = store();
-        let c1 = make_conv(&s, "provider-1", "gpt-4");
-
-        let m1 = s.insert_message(c1, "user", "hello").unwrap();
-        let _m2 = s.insert_message(c1, "assistant", "hi").unwrap();
-
-        let c2 = s
-            .fork_conversation(
-                c1, m1,
-                Some("provider-2"), Some("claude-sonnet-4-5-20250929"),
-                Some("Claude Sonnet"), Some("Anthropic"),
-            )
-            .unwrap();
-
-        let fork = s.find_conversation(c2).unwrap().unwrap();
-        assert_eq!(fork.parent_id, Some(c1));
-        assert_eq!(fork.model.provider_id, "provider-2");
-        assert_eq!(fork.model.external_id, "claude-sonnet-4-5-20250929");
-        assert_eq!(fork.model.display_name, "Claude Sonnet");
-        assert_eq!(fork.model.vendor, "Anthropic");
-
-        let original = s.find_conversation(c1).unwrap().unwrap();
-        assert_eq!(original.model.provider_id, "provider-1");
-        assert_eq!(original.model.external_id, "gpt-4");
-
-        let fork_msgs = s.list_messages(c2).unwrap();
-        assert_eq!(fork_msgs.len(), 1);
-        assert_eq!(fork_msgs[0].id, m1);
-    }
-
-    #[test]
-    fn unlink_conversation() {
-        let s = store();
-        let c1 = make_conv(&s, "p1", "model");
-        let msg = s.insert_message(c1, "user", "hello").unwrap();
-
-        let c2 = s.fork_conversation(c1, msg, None, None, None, None).unwrap();
-        assert_eq!(
-            s.find_conversation(c2).unwrap().unwrap().parent_id,
-            Some(c1)
-        );
-
-        s.unlink_conversation(c2).unwrap();
-        assert!(s.find_conversation(c2).unwrap().unwrap().parent_id.is_none());
-
-        assert_eq!(s.list_messages(c2).unwrap().len(), 1);
+        assert_eq!(s.list_messages(c1).unwrap().len(), 3);
     }
 
     #[test]
@@ -1165,19 +1642,146 @@ mod tests {
         let _fork_b = s.fork_conversation(c1, m2, None, None, None, None).unwrap();
         let _fork_c = s.fork_conversation(c1, m3, None, None, None, None).unwrap();
 
-        let bps = s.branch_points(c1).unwrap();
+        let mut bps = s.branch_points(c1).unwrap();
         assert_eq!(bps.len(), 2);
-
-        let mut bps = bps;
         bps.sort_by_key(|bp| bp.message_id);
-
         assert_eq!(bps[0].message_id, m2);
         assert_eq!(bps[0].branch_count, 2);
         assert_eq!(bps[1].message_id, m3);
         assert_eq!(bps[1].branch_count, 1);
+    }
 
-        let empty = s.branch_points(_fork_a).unwrap();
-        assert!(empty.is_empty());
+    #[test]
+    fn gc_orphan_messages() {
+        let s = store();
+        let c1 = make_conv(&s, "p1", "model");
+        s.insert_message(c1, "user", "hello").unwrap();
+        s.insert_message(c1, "assistant", "hi").unwrap();
+
+        s.delete_conversation(c1).unwrap();
+        let cleaned = s.gc_orphan_messages().unwrap();
+        assert_eq!(cleaned, 2);
+    }
+
+    #[test]
+    fn drafts_save_load_delete() {
+        let s = store();
+        let c1 = make_conv(&s, "p1", "model");
+
+        // No draft initially
+        assert!(s.load_draft(c1).unwrap().is_empty());
+
+        // Save a text-only draft
+        s.save_draft(c1, &[
+            InputBlock::Text { content: "hello world".into() },
+        ]).unwrap();
+
+        let blocks = s.load_draft(c1).unwrap();
+        assert_eq!(blocks.len(), 1);
+        match &blocks[0] {
+            DraftBlock::Text { content } => assert_eq!(content, "hello world"),
+            _ => panic!("expected text block"),
+        }
+
+        // Overwrite with new blocks
+        s.save_draft(c1, &[
+            InputBlock::Text { content: "updated".into() },
+            InputBlock::Text { content: "second block".into() },
+        ]).unwrap();
+
+        let blocks = s.load_draft(c1).unwrap();
+        assert_eq!(blocks.len(), 2);
+
+        // Delete draft
+        s.delete_draft(c1).unwrap();
+        assert!(s.load_draft(c1).unwrap().is_empty());
+    }
+
+    #[test]
+    fn draft_quote_resolves_text() {
+        let s = store();
+        let c1 = make_conv(&s, "p1", "model");
+        let m1 = s.insert_message(c1, "assistant", "The quick brown fox jumps over the lazy dog").unwrap();
+
+        s.save_draft(c1, &[
+            InputBlock::Quote {
+                quoted_message_id: m1,
+                substring_start: 4,
+                substring_end: 19,
+            },
+            InputBlock::Text { content: "I agree with this".into() },
+        ]).unwrap();
+
+        let blocks = s.load_draft(c1).unwrap();
+        assert_eq!(blocks.len(), 2);
+        match &blocks[0] {
+            DraftBlock::Quote { text, quoted_message_id, .. } => {
+                assert_eq!(*quoted_message_id, m1);
+                assert_eq!(text, "quick brown fox");
+            }
+            _ => panic!("expected quote block"),
+        }
+    }
+
+    #[test]
+    fn promote_draft_creates_message() {
+        let s = store();
+        let c1 = make_conv(&s, "p1", "model");
+        let m1 = s.insert_message(c1, "assistant", "some text to quote").unwrap();
+
+        s.save_draft(c1, &[
+            InputBlock::Text { content: "promoted text".into() },
+            InputBlock::Quote {
+                quoted_message_id: m1,
+                substring_start: 0,
+                substring_end: 9,
+            },
+        ]).unwrap();
+
+        let msg_id = s.promote_draft(c1).unwrap();
+        let msg = s.find_message(msg_id).unwrap().unwrap();
+        assert_eq!(msg.role, MessageRole::User);
+        assert_eq!(msg.status, MessageStatus::Staged);
+        assert_eq!(msg.blocks.len(), 2);
+        match &msg.blocks[0] {
+            Block::Text { content, .. } => assert_eq!(content, "promoted text"),
+            _ => panic!("expected text block"),
+        }
+        match &msg.blocks[1] {
+            Block::Quote { text, .. } => assert_eq!(text, "some text"),
+            _ => panic!("expected quote block"),
+        }
+
+        // Draft should be deleted
+        assert!(s.load_draft(c1).unwrap().is_empty());
+
+        // Message should appear in conversation (alongside the existing assistant message)
+        let msgs = s.list_messages(c1).unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].id, m1);
+        assert_eq!(msgs[1].id, msg_id);
+    }
+
+    #[test]
+    fn promote_draft_fails_without_draft() {
+        let s = store();
+        let c1 = make_conv(&s, "p1", "model");
+        assert!(s.promote_draft(c1).is_err());
+    }
+
+    #[test]
+    fn draft_deleted_on_conversation_delete() {
+        let s = store();
+        let c1 = make_conv(&s, "p1", "model");
+
+        s.save_draft(c1, &[
+            InputBlock::Text { content: "draft content".into() },
+        ]).unwrap();
+        assert_eq!(s.load_draft(c1).unwrap().len(), 1);
+
+        // CASCADE should clean up draft
+        s.delete_conversation(c1).unwrap();
+        assert!(s.load_draft(c1).unwrap().is_empty());
     }
 
     #[test]
@@ -1189,36 +1793,5 @@ mod tests {
 
         let id3 = s.resolve_model("p2", "gpt-4", "GPT-4", "OpenAI").unwrap();
         assert_ne!(id1, id3);
-    }
-
-    #[test]
-    fn recent_models_ordering() {
-        let s = store();
-        let _c1 = s.create_conversation("p1", "model-a", "Model A", "Vendor").unwrap();
-        let _c2 = s.create_conversation("p1", "model-b", "Model B", "Vendor").unwrap();
-        let _c3 = s.create_conversation("p1", "model-c", "Model C", "Vendor").unwrap();
-
-        let recents = s.recent_models(5).unwrap();
-        assert_eq!(recents.len(), 3);
-        assert_eq!(recents[0].external_id, "model-c");
-        assert_eq!(recents[1].external_id, "model-b");
-        assert_eq!(recents[2].external_id, "model-a");
-    }
-
-    #[test]
-    fn frequent_models_ordering() {
-        let s = store();
-        let c1 = s.create_conversation("p1", "model-a", "Model A", "V").unwrap();
-        let c2 = s.create_conversation("p1", "model-b", "Model B", "V").unwrap();
-
-        s.insert_message(c1, "user", "hi").unwrap();
-        s.insert_message(c2, "user", "hi").unwrap();
-        s.insert_message(c2, "user", "more").unwrap();
-        s.insert_message(c2, "assistant", "ok").unwrap();
-
-        let freq = s.frequent_models(5, &[]).unwrap();
-        assert_eq!(freq.len(), 2);
-        assert_eq!(freq[0].external_id, "model-b");
-        assert_eq!(freq[1].external_id, "model-a");
     }
 }

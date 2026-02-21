@@ -5,9 +5,12 @@ import { useSettingsStore } from '@/stores/settings'
 import { useModelCatalog } from '@/stores/models'
 import { renderMarkdown } from '@/lib/markdown'
 import type { ModelEntry } from '@/lib/types'
+import { textContent } from '@/lib/types'
+import { fromDraftBlocks } from '@/lib/composerBlocks'
+import * as tauri from '@/lib/tauri'
 import { useFollowScroll } from '@/composables/useFollowScroll'
 import { useTextSelection } from '@/composables/useTextSelection'
-import { Loader2, AlertCircle, Sparkles, GitBranch, ArrowDown } from 'lucide-vue-next'
+import { AlertCircle, Sparkles, GitBranch, ArrowDown } from 'lucide-vue-next'
 import MessageActions from './MessageActions.vue'
 import InlineEdit from './InlineEdit.vue'
 import ForkMenu from './ForkMenu.vue'
@@ -43,10 +46,7 @@ const activeError = computed(() =>
     : '',
 )
 
-const modelReady = computed(() => {
-  if (!activeModel.value) return false
-  return catalog.isProviderReady(activeModel.value.provider_id)
-})
+const modelReady = computed(() => catalog.modelPhase(activeModel.value) === 'ready')
 
 const canSend = computed(() => !chat.isStreaming && hasModel.value && modelReady.value)
 
@@ -67,8 +67,18 @@ onMounted(async () => {
   }
 })
 
-watch(() => chat.activeConversationId, (id) => {
-  if (id) chat.loadBranchPoints(id)
+watch(() => chat.activeConversationId, async (id) => {
+  if (id) {
+    chat.loadBranchPoints(id)
+    try {
+      const draft = await tauri.loadDraft(id)
+      if (draft.length > 0) {
+        composerRef.value?.setBlocks(fromDraftBlocks(draft))
+      }
+    } catch (e) {
+      console.warn('[chat] failed to load draft', e)
+    }
+  }
   editingMessageId.value = null
   forkMenuMessageId.value = null
   activate()
@@ -85,12 +95,31 @@ function onModelSelect(entry: ModelEntry) {
   }
 }
 
-async function onSend(text: string) {
+async function onSubmit() {
   activate()
   if (!chat.activeConversation) {
     await chat.create(activeModel.value!)
   }
-  chat.send(text)
+  await composerRef.value?.saveNow()
+  await chat.submitDraft(chat.activeConversationId!)
+  composerRef.value?.reset()
+}
+
+function onQuote() {
+  if (!selection.value) return
+  const msg = chat.activeMessages.find(m => m.id === selection.value!.messageId)
+  if (!msg) return
+
+  const rawText = textContent(msg)
+  const idx = rawText.indexOf(selection.value.text)
+
+  composerRef.value?.insertQuote({
+    text: selection.value.text,
+    messageId: selection.value.messageId,
+    substringStart: idx >= 0 ? idx : 0,
+    substringEnd: idx >= 0 ? idx + selection.value.text.length : rawText.length,
+  })
+  clearSelection()
 }
 
 function startEdit(messageId: number) {
@@ -154,11 +183,11 @@ function onForkNewThread(messageId: number, opts: { background?: boolean }) {
           class="group/msg"
         >
           <!-- User message -->
-          <div v-if="msg.role === 'user'" class="flex flex-col items-end gap-1">
+          <div v-if="msg.role === 'user'" class="flex flex-col items-end gap-1" :data-message-id="msg.id">
             <!-- Inline edit mode -->
             <InlineEdit
               v-if="editingMessageId === msg.id"
-              :content="msg.content"
+              :content="textContent(msg)"
               @submit="(text, bg) => onEditSubmit(msg.id, text, bg)"
               @cancel="cancelEdit"
             />
@@ -167,8 +196,9 @@ function onForkNewThread(messageId: number, opts: { background?: boolean }) {
             <div
               v-else
               class="max-w-[80%] px-4 py-3 rounded-2xl rounded-br-md bg-ronna-600 text-white text-sm leading-relaxed whitespace-pre-wrap"
+              :class="{ 'message-sending': msg.status === 'sending' }"
             >
-              {{ msg.content }}
+              {{ textContent(msg) }}
             </div>
 
             <!-- Actions row: message actions + branch indicator -->
@@ -201,10 +231,10 @@ function onForkNewThread(messageId: number, opts: { background?: boolean }) {
           </div>
 
           <!-- Assistant message -->
-          <div v-else class="flex flex-col items-start gap-1" data-role="assistant">
+          <div v-else class="flex flex-col items-start gap-1" data-role="assistant" :data-message-id="msg.id">
             <div
               class="max-w-[85%] prose text-sm"
-              v-html="renderMarkdown(msg.content)"
+              v-html="renderMarkdown(textContent(msg))"
             />
 
             <!-- Branch indicator for assistant messages -->
@@ -222,9 +252,18 @@ function onForkNewThread(messageId: number, opts: { background?: boolean }) {
         <div v-if="chat.activePhase === 'responding'" class="flex justify-start" data-role="assistant">
           <div class="max-w-[85%] prose text-sm" v-html="renderMarkdown(chat.activeStreamText)" />
         </div>
-        <div v-else-if="chat.activePhase" class="flex items-center gap-2 text-text-muted">
-          <Loader2 class="w-4 h-4 animate-spin" />
-          <span class="text-xs">{{ phaseLabel }}</span>
+
+        <!-- Waiting indicator -->
+        <div v-else-if="chat.activePhase" class="flex items-center gap-3 py-1">
+          <div class="flex gap-1 items-center">
+            <span
+              v-for="i in 3"
+              :key="i"
+              class="thinking-dot w-1.5 h-1.5 rounded-full bg-ronna-400"
+              :style="{ animationDelay: `${(i - 1) * 200}ms` }"
+            />
+          </div>
+          <span class="text-xs text-text-muted">{{ phaseLabel }}</span>
         </div>
       </div>
     </div>
@@ -257,7 +296,7 @@ function onForkNewThread(messageId: number, opts: { background?: boolean }) {
     <!-- Selection popover -->
     <SelectionPopover
       :selection="selection"
-      @quote="(text) => { composerRef?.insertQuote(text); clearSelection() }"
+      @quote="onQuote"
     />
 
     <!-- Composer -->
@@ -267,7 +306,8 @@ function onForkNewThread(messageId: number, opts: { background?: boolean }) {
       :can-send="canSend"
       :is-streaming="chat.isStreaming"
       :following="following"
-      @send="onSend"
+      :conversation-id="chat.activeConversationId"
+      @submit="onSubmit"
       @model-select="onModelSelect"
       @toggle-follow="toggle"
     />

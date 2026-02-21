@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { ref, computed, nextTick } from 'vue'
+import { ref, computed, nextTick, toRef } from 'vue'
 import type { ModelEntry } from '@/lib/types'
-import type { ComposerBlock, TextBlock } from '@/lib/composerBlocks'
-import { textBlock, quoteBlock, serialize } from '@/lib/composerBlocks'
+import type { ComposerBlock, QuoteSource } from '@/lib/composerBlocks'
+import { textBlock, quoteBlock } from '@/lib/composerBlocks'
 import { useBlockDrag } from '@/composables/useBlockDrag'
+import { useAutoSave } from '@/composables/useAutoSave'
 import { SendHorizontal, Loader2, ChevronsDown, Equal, GripVertical, X } from 'lucide-vue-next'
 import ActionButton from '@/components/shared/ActionButton.vue'
 import ModelPicker from './ModelPicker.vue'
@@ -15,16 +16,19 @@ const props = defineProps<{
   canSend: boolean
   isStreaming: boolean
   following: boolean
+  conversationId: number | null
 }>()
 
 const emit = defineEmits<{
-  send: [text: string]
+  submit: []
   'model-select': [entry: ModelEntry]
   'toggle-follow': []
 }>()
 
 const blocks = ref<ComposerBlock[]>([textBlock()])
 const focusedId = ref(blocks.value[0]!.id)
+
+const { dirty, saveNow } = useAutoSave(toRef(props, 'conversationId'), blocks)
 
 const rowRefs = new Map<string, HTMLElement>()
 const textRefs = new Map<string, InstanceType<typeof ComposerTextBlock>>()
@@ -61,17 +65,29 @@ function updateContent(id: string, value: string) {
   if (block && block.type === 'text') block.content = value
 }
 
-function send() {
+function submit() {
   if (!canSubmit.value) return
-  const text = serialize(blocks.value)
+  emit('submit')
+}
+
+function reset() {
   const initial = textBlock()
   blocks.value = [initial]
   focusedId.value = initial.id
-  emit('send', text)
   nextTick(() => textRefs.get(initial.id)?.focus())
 }
 
-function insertQuote(quotedText: string) {
+/** Replace all blocks (used when loading a draft from the backend). */
+function setBlocks(newBlocks: ComposerBlock[]) {
+  blocks.value = newBlocks.length > 0 ? newBlocks : [textBlock()]
+  focusedId.value = blocks.value[0]!.id
+  const lastText = [...blocks.value].reverse().find(b => b.type === 'text')
+  if (lastText) {
+    nextTick(() => textRefs.get(lastText.id)?.focus('end'))
+  }
+}
+
+function insertQuote(source: QuoteSource) {
   const idx = blocks.value.findIndex(b => b.id === focusedId.value)
   const targetIdx = idx >= 0 && blocks.value[idx]!.type === 'text'
     ? idx
@@ -85,7 +101,7 @@ function insertQuote(quotedText: string) {
     const before = target.content.slice(0, cursor).replace(/\n+$/, '')
     const after = target.content.slice(cursor).replace(/^\n+/, '')
 
-    const quote = quoteBlock(quotedText)
+    const quote = quoteBlock(source)
     const afterBlock = textBlock(after)
     const replacement: ComposerBlock[] = []
     if (before) replacement.push(textBlock(before))
@@ -95,7 +111,7 @@ function insertQuote(quotedText: string) {
     focusedId.value = afterBlock.id
     nextTick(() => textRefs.get(afterBlock.id)?.focus('start'))
   } else {
-    const quote = quoteBlock(quotedText)
+    const quote = quoteBlock(source)
     blocks.value.splice(blocks.value.length - 1, 0, quote)
     ensureTrailingText()
     const last = blocks.value[blocks.value.length - 1]
@@ -170,7 +186,7 @@ function findTextBlock(fromIndex: number, direction: 'up' | 'down'): ComposerBlo
   return null
 }
 
-defineExpose({ insertQuote })
+defineExpose({ insertQuote, setBlocks, saveNow, reset })
 </script>
 
 <template>
@@ -183,7 +199,7 @@ defineExpose({ insertQuote })
       />
       <div class="flex items-center gap-1">
         <ActionButton
-          @click="send"
+          @click="submit"
           :disabled="!canSubmit"
           class="shrink-0 flex items-center justify-center w-7 h-7 rounded-lg transition-all duration-150"
           :class="[
@@ -209,7 +225,10 @@ defineExpose({ insertQuote })
     </div>
 
     <!-- Composer -->
-    <div class="relative flex rounded-2xl bg-bg ring-1 ring-border-subtle focus-within:ring-border transition-shadow duration-150">
+    <div
+      class="relative flex rounded-2xl bg-bg transition-shadow duration-300"
+      :class="dirty ? 'ring-2 ring-white/10' : 'ring-1 ring-border-subtle focus-within:ring-border'"
+    >
       <!-- Block area -->
       <div class="flex-1 min-w-0 pl-4">
         <div class="h-3" aria-hidden="true" />
@@ -237,7 +256,7 @@ defineExpose({ insertQuote })
             @merge-back="onMergeBack(index)"
             @navigate-up="onNavigateUp(index)"
             @navigate-down="onNavigateDown(index)"
-            @submit="send"
+            @submit="submit"
             :placeholder="blocks.length === 1 ? 'Send a message...' : ''"
           />
 

@@ -93,39 +93,6 @@ impl AnthropicProvider {
         (system, wire_messages)
     }
 
-    fn parse_response(&self, wire: WireResponse) -> CompletionResponse {
-        let content = wire
-            .content
-            .into_iter()
-            .map(|block| match block {
-                WireContentBlock::Text { text } => ContentPart::Text { text },
-                WireContentBlock::ToolUse { id, name, input } => {
-                    ContentPart::ToolUse { id, name, input }
-                }
-                WireContentBlock::ToolResult { tool_use_id, content } => {
-                    ContentPart::ToolResult {
-                        tool_use_id,
-                        content,
-                    }
-                }
-            })
-            .collect();
-
-        let stop_reason = match wire.stop_reason.as_deref() {
-            Some("tool_use") => StopReason::ToolUse,
-            Some("max_tokens") => StopReason::MaxTokens,
-            _ => StopReason::EndTurn,
-        };
-
-        CompletionResponse {
-            content,
-            usage: Usage {
-                input_tokens: wire.usage.input_tokens,
-                output_tokens: wire.usage.output_tokens,
-            },
-            stop_reason,
-        }
-    }
 }
 
 impl LlmProvider for AnthropicProvider {
@@ -170,49 +137,6 @@ impl LlmProvider for AnthropicProvider {
         models.sort_by(|a, b| a.name.cmp(&b.name));
         info!(count = models.len(), "fetched models");
         Ok(models)
-    }
-
-    async fn complete(&self, request: CompletionRequest) -> Result<CompletionResponse, LlmError> {
-        let msg_count = request.messages.len();
-        let tool_count = request.tools.len();
-        info!(
-            model = %request.model,
-            messages = msg_count,
-            tools = tool_count,
-            "anthropic complete request"
-        );
-        debug!(body = ?serde_json::to_string(&request.messages), "request messages");
-
-        let body = self.build_request_body(&request, false);
-
-        let response = self
-            .client
-            .post(format!("{}/v1/messages", self.base_url))
-            .header("x-api-key", &self.api_key)
-            .header("anthropic-version", API_VERSION)
-            .json(&body)
-            .send()
-            .await?;
-
-        if !response.status().is_success() {
-            let status = response.status().as_u16();
-            let text = response.text().await.unwrap_or_default();
-            warn!(status, body = %text, "anthropic complete failed");
-            return Err(LlmError::Api {
-                status,
-                message: text,
-            });
-        }
-
-        let wire: WireResponse = response.json().await?;
-        let parsed = self.parse_response(wire);
-        info!(
-            input_tokens = parsed.usage.input_tokens,
-            output_tokens = parsed.usage.output_tokens,
-            stop_reason = ?parsed.stop_reason,
-            "anthropic complete response"
-        );
-        Ok(parsed)
     }
 
     async fn stream(
@@ -424,19 +348,6 @@ struct WireTool {
 }
 
 #[derive(Deserialize)]
-struct WireResponse {
-    content: Vec<WireContentBlock>,
-    stop_reason: Option<String>,
-    usage: WireUsage,
-}
-
-#[derive(Deserialize)]
-struct WireUsage {
-    input_tokens: u32,
-    output_tokens: u32,
-}
-
-#[derive(Deserialize)]
 struct WireModelsResponse {
     data: Vec<WireModel>,
 }
@@ -462,6 +373,10 @@ impl ProviderModule for AnthropicModule {
 
     fn description(&self) -> &'static str {
         "Claude models via Messages API"
+    }
+
+    fn cheapest_model(&self) -> Option<&'static str> {
+        Some("claude-haiku-4-5-20251001")
     }
 
     fn initialize_storage(&self, conn: &Connection) -> Result<(), StoreError> {

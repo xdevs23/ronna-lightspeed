@@ -2,6 +2,7 @@ import { ref, readonly, onMounted, onUnmounted, type Ref } from 'vue'
 
 export interface SelectionRect {
   text: string
+  messageId: number
   x: number
   y: number
 }
@@ -24,7 +25,14 @@ export function useTextSelection(scope: Ref<HTMLElement | undefined>) {
       return
     }
 
-    if (!el.closest('[data-role="assistant"]')) {
+    const messageEl = el.closest('[data-message-id]')
+    if (!messageEl) {
+      selection.value = null
+      return
+    }
+
+    const messageId = Number(messageEl.getAttribute('data-message-id'))
+    if (!messageId) {
       selection.value = null
       return
     }
@@ -38,6 +46,7 @@ export function useTextSelection(scope: Ref<HTMLElement | undefined>) {
     const rect = range.getBoundingClientRect()
     selection.value = {
       text,
+      messageId,
       x: rect.left + rect.width / 2,
       y: rect.top,
     }

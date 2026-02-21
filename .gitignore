@@ -30,3 +30,6 @@ Thumbs.db
 
 # Logs
 *.log
+
+# Local design docs
+THE_RIGHT_WAY.md

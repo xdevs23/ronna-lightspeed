@@ -161,52 +161,6 @@ impl OpenAiProvider {
         wire_messages
     }
 
-    fn parse_response(&self, wire: WireResponse) -> Result<CompletionResponse, LlmError> {
-        let choice = wire.choices.into_iter().next().ok_or_else(|| {
-            LlmError::Api {
-                status: 0,
-                message: "no choices in response".to_string(),
-            }
-        })?;
-
-        let mut content = Vec::new();
-
-        if let Some(text) = choice.message.content
-            && !text.is_empty()
-        {
-            content.push(ContentPart::Text { text });
-        }
-
-        if let Some(tool_calls) = choice.message.tool_calls {
-            for tc in tool_calls {
-                let input: Value =
-                    serde_json::from_str(&tc.function.arguments).unwrap_or_else(|e| {
-                        warn!(error = %e, raw = %tc.function.arguments, "malformed tool call arguments");
-                        Value::Object(serde_json::Map::new())
-                    });
-                content.push(ContentPart::ToolUse {
-                    id: tc.id,
-                    name: tc.function.name,
-                    input,
-                });
-            }
-        }
-
-        let stop_reason = match choice.finish_reason.as_deref() {
-            Some("tool_calls") => StopReason::ToolUse,
-            Some("length") => StopReason::MaxTokens,
-            _ => StopReason::EndTurn,
-        };
-
-        Ok(CompletionResponse {
-            content,
-            usage: Usage {
-                input_tokens: wire.usage.prompt_tokens,
-                output_tokens: wire.usage.completion_tokens,
-            },
-            stop_reason,
-        })
-    }
 }
 
 impl OpenAiProvider {
@@ -274,49 +228,6 @@ impl LlmProvider for OpenAiProvider {
         models.sort_by(|a, b| a.name.cmp(&b.name));
         info!(count = models.len(), "fetched models");
         Ok(models)
-    }
-
-    async fn complete(&self, request: CompletionRequest) -> Result<CompletionResponse, LlmError> {
-        let msg_count = request.messages.len();
-        let tool_count = request.tools.len();
-        info!(
-            model = %request.model,
-            messages = msg_count,
-            tools = tool_count,
-            "openai complete request"
-        );
-        debug!(body = ?serde_json::to_string(&request.messages), "request messages");
-
-        let body = self.build_request_body(&request, false);
-
-        let response = self
-            .client
-            .post(self.endpoint())
-            .bearer_auth(&self.api_key)
-            .headers(self.extra_headers.clone())
-            .json(&body)
-            .send()
-            .await?;
-
-        if !response.status().is_success() {
-            let status = response.status().as_u16();
-            let text = response.text().await.unwrap_or_default();
-            warn!(status, body = %text, "openai complete failed");
-            return Err(LlmError::Api {
-                status,
-                message: text,
-            });
-        }
-
-        let wire: WireResponse = response.json().await?;
-        let parsed = self.parse_response(wire)?;
-        info!(
-            input_tokens = parsed.usage.input_tokens,
-            output_tokens = parsed.usage.output_tokens,
-            stop_reason = ?parsed.stop_reason,
-            "openai complete response"
-        );
-        Ok(parsed)
     }
 
     async fn stream(
@@ -508,30 +419,6 @@ struct WireToolCallFunction {
 }
 
 #[derive(Deserialize)]
-struct WireResponse {
-    choices: Vec<WireChoice>,
-    usage: WireUsage,
-}
-
-#[derive(Deserialize)]
-struct WireChoice {
-    message: WireChoiceMessage,
-    finish_reason: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct WireChoiceMessage {
-    content: Option<String>,
-    tool_calls: Option<Vec<WireToolCall>>,
-}
-
-#[derive(Deserialize)]
-struct WireUsage {
-    prompt_tokens: u32,
-    completion_tokens: u32,
-}
-
-#[derive(Deserialize)]
 struct WireModelsResponse {
     data: Vec<WireModel>,
 }
@@ -635,6 +522,10 @@ impl ProviderModule for OpenAiModule {
         "GPT, o-series, or any compatible API"
     }
 
+    fn cheapest_model(&self) -> Option<&'static str> {
+        Some("gpt-4o-mini")
+    }
+
     fn initialize_storage(&self, conn: &Connection) -> Result<(), StoreError> {
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS provider_openai (
@@ -728,6 +619,10 @@ impl ProviderModule for OpenRouterModule {
 
     fn description(&self) -> &'static str {
         "Unified access to hundreds of models"
+    }
+
+    fn cheapest_model(&self) -> Option<&'static str> {
+        Some("google/gemini-2.0-flash-001")
     }
 
     fn initialize_storage(&self, conn: &Connection) -> Result<(), StoreError> {

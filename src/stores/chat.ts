@@ -1,6 +1,7 @@
 import { defineStore } from 'pinia'
 import { ref, computed, shallowReactive } from 'vue'
-import type { Conversation, ChatMessage, ChatDelta, ChatStreamPhase, BranchPoint, ForkOpts, ModelEntry } from '@/lib/types'
+import type { Conversation, ChatMessage, ChatStreamPhase, MessageStatus, BranchPoint, ForkOpts, ModelEntry, BusEvent, InputBlock } from '@/lib/types'
+import { textContent } from '@/lib/types'
 import * as tauri from '@/lib/tauri'
 import { useLazyLoad } from '@/composables/useLazyLoad'
 
@@ -90,19 +91,26 @@ export const useChatStore = defineStore('chat', () => {
     return forked
   }
 
-  // Pure intent — fires off the send command and returns immediately.
-  // The backend persists the user message and pushes it back via the
-  // IPC channel. handleDelta appends it when the backend confirms.
-  async function send(content: string, convId?: number) {
+  // Promotes an already-saved draft to a user message and starts the turn loop.
+  // The draft was persisted via auto-save — submit is a state transition, not
+  // a data transfer. The backend drives all phase transitions via bus events.
+  async function submitDraft(convId: number) {
+    try {
+      await tauri.promoteDraft(convId, true)
+    } catch (e) {
+      streamErrors.set(convId, String(e))
+      clearStream(convId)
+    }
+  }
+
+  // Direct append for programmatic operations (forks, tool results).
+  // Bypasses the draft pipeline — content is sent inline.
+  async function send(blocks: InputBlock[], convId?: number) {
     const targetId = convId ?? activeConversationId.value
     if (!targetId) return
 
-    pending.set(targetId, '')
-    streamBuffer.set(targetId, '')
-    streamPhases.set(targetId, 'sending')
-
     try {
-      await tauri.sendChatMessage(targetId, content, handleDelta)
+      await tauri.appendUserMessage(targetId, blocks)
     } catch (e) {
       streamErrors.set(targetId, String(e))
       clearStream(targetId)
@@ -149,7 +157,7 @@ export const useChatStore = defineStore('chat', () => {
       messageCache.set(forked.id, await tauri.listMessages(forked.id))
     }
 
-    send(content ?? msgs[idx]!.content, forked.id)
+    send([{ type: 'text', content: content ?? textContent(msgs[idx]!) }], forked.id)
   }
 
   async function editAndFork(messageId: number, newContent: string, opts: ForkOpts = {}) {
@@ -173,6 +181,28 @@ export const useChatStore = defineStore('chat', () => {
     conversations.value = conversations.value.map((c) =>
       c.id === convId ? { ...c, parent_id: null } : c,
     )
+  }
+
+  // --- DB refresh ---
+
+  async function fetchAndAppendMessage(convId: number, messageId: number) {
+    try {
+      const msg = await tauri.findMessage(messageId)
+      if (!msg) return
+      const msgs = messageCache.get(convId) ?? []
+      messageCache.set(convId, [...msgs, msg])
+    } catch (e) {
+      console.warn('[chat] fetchAndAppendMessage failed', convId, messageId, e)
+    }
+  }
+
+  async function refreshMessages(convId: number) {
+    try {
+      const msgs = await tauri.listMessages(convId)
+      messageCache.set(convId, msgs)
+    } catch (e) {
+      console.warn('[chat] refreshMessages failed for conversation', convId, e)
+    }
   }
 
   // --- Stream internals ---
@@ -200,41 +230,100 @@ export const useChatStore = defineStore('chat', () => {
     }
   }
 
-  function handleDelta(delta: ChatDelta) {
-    const id = delta.conversation_id
+  function handleBusEvent(event: BusEvent) {
+    switch (event.type) {
+      case 'message_created': {
+        fetchAndAppendMessage(event.conversation_id, event.message_id)
+        break
+      }
 
-    if (delta.message) {
-      const msgs = messageCache.get(id) ?? []
-      messageCache.set(id, [...msgs, delta.message])
-    }
+      case 'title_updated': {
+        conversations.value = conversations.value.map((c) =>
+          c.id === event.conversation_id ? { ...c, title: event.title } : c,
+        )
+        break
+      }
 
-    // Conversation title updated by the backend
-    if (delta.title) {
-      conversations.value = conversations.value.map((c) =>
-        c.id === id ? { ...c, title: delta.title! } : c,
-      )
-    }
+      case 'message_status': {
+        const { conversation_id, message_id, status } = event
 
-    if (delta.status) {
-      streamPhases.set(id, delta.status)
-    }
+        // Update message status in cache
+        const cached = messageCache.get(conversation_id)
+        if (cached) {
+          const idx = cached.findIndex((m) => m.id === message_id)
+          if (idx >= 0) {
+            const updated = [...cached]
+            updated[idx] = { ...cached[idx]!, status }
+            messageCache.set(conversation_id, updated)
+          }
+        }
 
-    if (delta.text) {
-      const prev = pending.get(id) ?? ''
-      pending.set(id, prev + delta.text)
-      streamPhases.set(id, 'responding')
-      scheduleFlush(id)
-    }
+        // Derive stream phase from message status
+        const phaseMap: Partial<Record<MessageStatus, ChatStreamPhase>> = {
+          sending: 'sending',
+          sent: 'waiting',
+          created: 'waiting',
+          waiting_for_response: 'waiting',
+          receiving_response: 'responding',
+        }
+        const phase = phaseMap[status]
+        if (phase) {
+          streamPhases.set(conversation_id, phase)
+        }
+        break
+      }
 
-    if (delta.error) {
-      flush(id)
-      streamErrors.set(id, delta.error)
-      clearStream(id)
-    }
+      case 'text_delta': {
+        const prev = pending.get(event.conversation_id) ?? ''
+        pending.set(event.conversation_id, prev + event.text)
+        scheduleFlush(event.conversation_id)
+        break
+      }
 
-    if (delta.done) {
-      flush(id)
-      clearStream(id)
+      case 'stream_error': {
+        flush(event.conversation_id)
+        streamErrors.set(event.conversation_id, event.error)
+        clearStream(event.conversation_id)
+        break
+      }
+
+      case 'stream_done': {
+        flush(event.conversation_id)
+
+        // Merge accumulated stream text into the cached message so it
+        // doesn't flash empty when we clear the stream overlay.
+        const streamText = streamBuffer.get(event.conversation_id) ?? ''
+        if (streamText) {
+          const msgs = messageCache.get(event.conversation_id)
+          if (msgs) {
+            const idx = msgs.findIndex((m) => m.id === event.message_id)
+            if (idx >= 0) {
+              const msg = msgs[idx]!
+              const updatedBlocks = msg.blocks.map((b, i) =>
+                i === 0 && b.type === 'text' ? { ...b, content: streamText } : b,
+              )
+              const updated = [...msgs]
+              updated[idx] = { ...msg, blocks: updatedBlocks, status: 'complete' as const }
+              messageCache.set(event.conversation_id, updated)
+            }
+          }
+        }
+
+        clearStream(event.conversation_id)
+
+        // Final DB fetch for correctness — guarantees cache matches persisted state
+        refreshMessages(event.conversation_id)
+        break
+      }
+
+      case 'conversation_state': {
+        conversations.value = conversations.value.map((c) =>
+          c.id === event.conversation_id
+            ? { ...c, state: event.state, inactive_reason: event.reason ?? null }
+            : c,
+        )
+        break
+      }
     }
   }
 
@@ -254,6 +343,7 @@ export const useChatStore = defineStore('chat', () => {
     create,
     remove,
     fork,
+    submitDraft,
     send,
     loadBranchPoints,
     editAndFork,
@@ -261,5 +351,6 @@ export const useChatStore = defineStore('chat', () => {
     forkSwitchModel,
     forkNewThread,
     unlinkFromParent,
+    handleBusEvent,
   }
 })

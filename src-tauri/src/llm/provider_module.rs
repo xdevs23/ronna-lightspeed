@@ -4,9 +4,11 @@ use std::pin::Pin;
 use rusqlite::Connection;
 use serde_json::Value;
 
+use crate::chat::Block;
 use crate::store::StoreError;
 
-use super::types::{EventStream, LlmError, Message, ModelInfo};
+use super::render;
+use super::types::{EventStream, LlmError, Message, MessageContent, ModelInfo};
 
 /// Provider-specific context passed to stream operations.
 /// The caller reads config + session state from the DB and packs it here.
@@ -80,6 +82,26 @@ pub trait ProviderModule: Send + Sync {
 
     /// List available models for this provider instance.
     fn list_models(&self, config: Value) -> BoxFuture<'_, Result<Vec<ModelInfo>, LlmError>>;
+
+    // --- Block rendering ---
+
+    /// Convert a message's blocks into the provider's wire content format.
+    ///
+    /// The default implementation renders all blocks to markdown text using
+    /// the default renderers in `llm::render`. Providers with native support
+    /// for specific block types (citations, tool use, image attachments)
+    /// override this to produce richer `MessageContent::Parts` representations.
+    fn render_message(&self, blocks: &[Block]) -> MessageContent {
+        render::render_blocks_to_text(blocks)
+    }
+
+    // --- Title derivation ---
+
+    /// The cheapest/fastest model available for lightweight tasks (e.g., title
+    /// generation). Returns `None` if the provider cannot provide a cheap model.
+    fn cheapest_model(&self) -> Option<&'static str> {
+        None
+    }
 
     // --- Display ---
 

@@ -5,9 +5,18 @@ import { listProviderInstances, listModels } from '@/lib/tauri'
 
 type ProviderLoadState = 'loading' | 'ready' | 'error'
 
+export type ModelPhase =
+  | 'loading'           // providers not fetched yet
+  | 'provider_missing'  // provider no longer exists
+  | 'pending'           // provider exists, models loading
+  | 'model_missing'     // models loaded, this model not among them
+  | 'error'             // model load failed
+  | 'ready'             // good to go
+
 export const useModelCatalog = defineStore('modelCatalog', () => {
   const providerModels = shallowRef(new Map<string, ModelEntry[]>())
   const providerState = shallowRef(new Map<string, ProviderLoadState>())
+  const providersFetched = ref(false)
 
   const models = computed<ModelEntry[]>(() => {
     const all: ModelEntry[] = []
@@ -24,10 +33,6 @@ export const useModelCatalog = defineStore('modelCatalog', () => {
     }
     return n
   })
-
-  function isProviderReady(providerId: string): boolean {
-    return providerState.value.get(providerId) === 'ready'
-  }
 
   function setState(id: string, state: ProviderLoadState) {
     const next = new Map(providerState.value)
@@ -57,13 +62,38 @@ export const useModelCatalog = defineStore('modelCatalog', () => {
       const infos = await listModels(provider.id)
       setModels(provider.id, toEntries(provider, infos))
       setState(provider.id, 'ready')
-    } catch {
+      console.info(`[catalog] provider ready: ${provider.name} (${provider.id}) — ${infos.length} models`)
+    } catch (e) {
+      console.error(`[catalog] loadProvider failed: ${provider.name} (${provider.id})`, e)
       setState(provider.id, 'error')
     }
   }
 
+  function modelPhase(entry: ModelEntry | null): ModelPhase {
+    if (!entry) return 'ready'
+    if (!providersFetched.value) return 'loading'
+
+    const state = providerState.value.get(entry.provider_id)
+    if (state === undefined) return 'provider_missing'
+    if (state === 'error') return 'error'
+    if (state === 'loading') return 'pending'
+
+    const models = providerModels.value.get(entry.provider_id) ?? []
+    if (!models.some((m) => m.external_id === entry.external_id)) return 'model_missing'
+    return 'ready'
+  }
+
   async function load() {
     const providers = await listProviderInstances()
+
+    // Register all providers before signaling fetch complete,
+    // so modelPhase sees them as 'loading' rather than 'provider_missing'.
+    const next = new Map(providerState.value)
+    for (const p of providers) {
+      if (!next.has(p.id)) next.set(p.id, 'loading')
+    }
+    providerState.value = next
+    providersFetched.value = true
 
     const pending = providers.filter(
       (p) => providerState.value.get(p.id) !== 'ready',
@@ -75,7 +105,8 @@ export const useModelCatalog = defineStore('modelCatalog', () => {
   function invalidate() {
     providerModels.value = new Map()
     providerState.value = new Map()
+    providersFetched.value = false
   }
 
-  return { models, loadingCount, providerState, isProviderReady, load, invalidate }
+  return { models, loadingCount, modelPhase, load, invalidate }
 })

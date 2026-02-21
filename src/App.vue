@@ -7,6 +7,7 @@ import StatusBar from '@/components/layout/StatusBar.vue'
 import { useProjectsStore } from '@/stores/projects'
 import { useSessionsStore } from '@/stores/sessions'
 import { useAgentsStore } from '@/stores/agents'
+import { useChatStore } from '@/stores/chat'
 import * as tauri from '@/lib/tauri'
 import type { UnlistenFn } from '@tauri-apps/api/event'
 
@@ -14,6 +15,7 @@ const route = useRoute()
 const projectsStore = useProjectsStore()
 const sessions = useSessionsStore()
 const agents = useAgentsStore()
+const chat = useChatStore()
 
 const isSettings = computed(() => route.path === '/settings')
 
@@ -28,6 +30,7 @@ onMounted(async () => {
       tauri.onSessionState((data) => sessions.handleStateChange(data)),
       tauri.onAgentStatus((data) => agents.handleAgentStatus(data)),
     ]),
+    tauri.subscribeEventBus((event) => chat.handleBusEvent(event)),
     projectsStore.load(),
     sessions.loadSessions(),
   ])

@@ -1,3 +1,5 @@
+import type { InputBlock, DraftBlock } from '@/lib/types'
+
 export interface TextBlock {
   id: string
   type: 'text'
@@ -8,6 +10,9 @@ export interface QuoteBlock {
   id: string
   type: 'quote'
   text: string
+  quotedMessageId: number
+  substringStart: number
+  substringEnd: number
 }
 
 export type ComposerBlock = TextBlock | QuoteBlock
@@ -22,18 +27,61 @@ export function textBlock(content = ''): TextBlock {
   return { id: uid(), type: 'text', content }
 }
 
-export function quoteBlock(text: string): QuoteBlock {
-  return { id: uid(), type: 'quote', text }
+export interface QuoteSource {
+  text: string
+  messageId: number
+  substringStart: number
+  substringEnd: number
 }
 
-export function serialize(blocks: ComposerBlock[]): string {
-  const parts: string[] = []
-  for (const block of blocks) {
-    if (block.type === 'quote') {
-      parts.push(block.text.split('\n').map(line => `> ${line}`).join('\n'))
-    } else if (block.content.trim()) {
-      parts.push(block.content)
-    }
+export function quoteBlock(source: QuoteSource): QuoteBlock {
+  return {
+    id: uid(),
+    type: 'quote',
+    text: source.text,
+    quotedMessageId: source.messageId,
+    substringStart: source.substringStart,
+    substringEnd: source.substringEnd,
   }
-  return parts.join('\n\n')
+}
+
+export function toInputBlocks(blocks: ComposerBlock[]): InputBlock[] {
+  return blocks
+    .filter(b => b.type === 'quote' || (b.type === 'text' && b.content.trim()))
+    .map((b): InputBlock => {
+      if (b.type === 'quote') {
+        return {
+          type: 'quote',
+          quoted_message_id: b.quotedMessageId,
+          substring_start: b.substringStart,
+          substring_end: b.substringEnd,
+        }
+      }
+      return { type: 'text', content: b.content }
+    })
+}
+
+/** Reconstruct ComposerBlocks from backend DraftBlocks (loaded from DB). */
+export function fromDraftBlocks(drafts: DraftBlock[]): ComposerBlock[] {
+  if (drafts.length === 0) return [textBlock()]
+
+  const blocks: ComposerBlock[] = drafts.map((d): ComposerBlock => {
+    if (d.type === 'quote') {
+      return quoteBlock({
+        text: d.text,
+        messageId: d.quoted_message_id,
+        substringStart: d.substring_start,
+        substringEnd: d.substring_end,
+      })
+    }
+    return textBlock(d.content)
+  })
+
+  // Ensure trailing text block for editing
+  const last = blocks[blocks.length - 1]
+  if (!last || last.type !== 'text') {
+    blocks.push(textBlock())
+  }
+
+  return blocks
 }

@@ -90,6 +90,9 @@ pub struct Usage {
 pub enum StreamEvent {
     Connected,
     TextDelta { text: String },
+    /// Complete final text — replaces (not appends) the message content in the DB.
+    /// Used for data integrity after streaming is done and the user can already type.
+    TextFinal { text: String },
     ToolUseStart { id: String, name: String },
     ToolUseInputDelta { json: String },
     ToolUseEnd,

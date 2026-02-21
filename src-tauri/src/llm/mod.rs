@@ -5,9 +5,10 @@ pub mod openai;
 pub mod provider_module;
 pub mod providers;
 pub mod registry;
+pub mod render;
 pub mod types;
 
-use types::{CompletionRequest, CompletionResponse, EventStream, LlmError, ModelInfo};
+use types::{CompletionRequest, EventStream, LlmError, ModelInfo};
 
 pub use provider_module::{ProviderModule, StreamContext, StreamOutput};
 pub use registry::ProviderRegistry;
@@ -15,11 +16,6 @@ pub use registry::ProviderRegistry;
 /// Internal trait for HTTP-based providers (Anthropic, OpenAI).
 /// Used by the provider module implementations but not exposed to the app.
 pub(crate) trait LlmProvider: Send + Sync {
-    fn complete(
-        &self,
-        request: CompletionRequest,
-    ) -> impl Future<Output = Result<CompletionResponse, LlmError>> + Send;
-
     fn stream(
         &self,
         request: CompletionRequest,
