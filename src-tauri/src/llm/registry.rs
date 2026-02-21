@@ -1,8 +1,9 @@
 use std::collections::HashMap;
 
 use rusqlite::Connection;
+use tracing::{info, warn};
 
-use crate::store::StoreError;
+use crate::store::{Store, StoreError};
 
 use super::provider_module::ProviderModule;
 
@@ -38,5 +39,58 @@ impl ProviderRegistry {
             module.initialize_storage(conn)?;
         }
         Ok(())
+    }
+
+    /// Run `startup_init` for every existing provider instance.
+    /// Reads each instance's config, calls the module's async init, and
+    /// persists any updated config back. Errors are logged per-instance
+    /// (the existing config is kept on failure).
+    pub async fn startup_init_all(&self, store: &Store) {
+        let instances = match store.list_provider_instances() {
+            Ok(v) => v,
+            Err(e) => {
+                warn!(error = %e, "failed to list provider instances for startup init");
+                return;
+            }
+        };
+
+        for instance in &instances {
+            let Some(module) = self.get(&instance.provider_type) else {
+                continue;
+            };
+
+            let config = match store.with_conn(|conn| module.get_config(conn, &instance.id)) {
+                Ok(c) => c,
+                Err(e) => {
+                    warn!(
+                        provider = %instance.name,
+                        error = %e,
+                        "failed to read config for startup init"
+                    );
+                    continue;
+                }
+            };
+
+            match module.startup_init(config).await {
+                Ok(updated) => {
+                    if let Err(e) = store.with_conn(|conn| {
+                        module.save_config(conn, &instance.id, updated)
+                    }) {
+                        warn!(
+                            provider = %instance.name,
+                            error = %e,
+                            "failed to save updated config after startup init"
+                        );
+                    }
+                }
+                Err(e) => {
+                    info!(
+                        provider = %instance.name,
+                        error = %e,
+                        "startup init failed, keeping cached config"
+                    );
+                }
+            }
+        }
     }
 }

@@ -126,9 +126,39 @@ pub trait ProviderModule: Send + Sync {
     fn preflight(
         &self,
         config: Value,
-        progress: Box<dyn Fn(String) + Send>,
+        progress: Box<dyn Fn(String) + Send + Sync>,
     ) -> BoxFuture<'_, Result<Value, LlmError>> {
         let _ = progress;
         Box::pin(async move { Ok(config) })
+    }
+
+    // --- Startup init (optional) ---
+
+    /// Called once at app startup for each existing provider instance.
+    /// Providers that need async initialization (e.g., `nix build` to resolve
+    /// a fresh binary) override this. Returns the (potentially updated) config.
+    /// On failure the caller keeps the existing config — implementations should
+    /// log warnings internally rather than returning hard errors.
+    fn startup_init(&self, config: Value) -> BoxFuture<'_, Result<Value, LlmError>> {
+        Box::pin(async move { Ok(config) })
+    }
+
+    // --- Interrupt (optional) ---
+
+    /// Whether this provider supports graceful interrupt of a running stream.
+    /// When true, the frontend shows a stop button and `interrupt()` sends
+    /// a provider-specific signal (e.g., CC stdin control_cancel_request).
+    /// The stream is expected to wind down naturally after the signal.
+    fn supports_interrupt(&self) -> bool {
+        false
+    }
+
+    /// Signal a running stream to stop gracefully. The provider sends whatever
+    /// protocol-specific message is needed; the stream should end on its own
+    /// after receiving the signal. The caller must NOT hard-abort the task —
+    /// wait for the stream to terminate naturally.
+    fn interrupt(&self, conversation_id: i64) -> BoxFuture<'_, Result<(), LlmError>> {
+        let _ = conversation_id;
+        Box::pin(async { Ok(()) })
     }
 }

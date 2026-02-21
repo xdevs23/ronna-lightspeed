@@ -689,11 +689,14 @@ impl Store {
         &self,
         id: i64,
         status: MessageStatus,
+        seq: i64,
+        ts: i64,
     ) -> Result<(), StoreError> {
         let conn = self.conn()?;
         conn.execute(
-            "UPDATE messages SET status = ?1 WHERE id = ?2",
-            params![status_to_str(status), id],
+            "UPDATE messages SET status = ?1, seq = ?2, ts = ?3
+             WHERE id = ?4 AND (seq < ?2 OR ts < ?3)",
+            params![status_to_str(status), seq, ts, id],
         )?;
         Ok(())
     }
@@ -703,11 +706,14 @@ impl Store {
         id: i64,
         progress_status: Option<&str>,
         progress_subtitle: Option<&str>,
+        seq: i64,
+        ts: i64,
     ) -> Result<(), StoreError> {
         let conn = self.conn()?;
         conn.execute(
-            "UPDATE messages SET progress_status = ?1, progress_subtitle = ?2 WHERE id = ?3",
-            params![progress_status, progress_subtitle, id],
+            "UPDATE messages SET progress_status = ?1, progress_subtitle = ?2, seq = ?3, ts = ?4
+             WHERE id = ?5 AND (seq < ?3 OR ts < ?4)",
+            params![progress_status, progress_subtitle, seq, ts, id],
         )?;
         Ok(())
     }
@@ -716,43 +722,70 @@ impl Store {
         &self,
         id: i64,
         stop_reason: &str,
+        seq: i64,
+        ts: i64,
     ) -> Result<(), StoreError> {
         let conn = self.conn()?;
         conn.execute(
-            "UPDATE messages SET stop_reason = ?1 WHERE id = ?2",
-            params![stop_reason, id],
+            "UPDATE messages SET stop_reason = ?1, seq = ?2, ts = ?3
+             WHERE id = ?4 AND (seq < ?2 OR ts < ?3)",
+            params![stop_reason, seq, ts, id],
         )?;
         Ok(())
     }
 
     /// Append text to a message's first text block (streaming accumulation).
-    pub fn append_message_text(&self, id: i64, text: &str) -> Result<(), StoreError> {
-        let conn = self.conn()?;
-        conn.execute(
-            "UPDATE block_text SET content = content || ?1
-             WHERE block_id = (
-                 SELECT mb.id FROM message_blocks mb
-                 WHERE mb.message_id = ?2 AND mb.block_type = 'text'
-                 ORDER BY mb.position LIMIT 1
-             )",
-            params![text, id],
+    pub fn append_message_text(&self, id: i64, text: &str, seq: i64, ts: i64) -> Result<(), StoreError> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+
+        let updated = tx.execute(
+            "UPDATE messages SET seq = ?1, ts = ?2
+             WHERE id = ?3 AND (seq < ?1 OR ts < ?2)",
+            params![seq, ts, id],
         )?;
+
+        if updated > 0 {
+            tx.execute(
+                "UPDATE block_text SET content = content || ?1
+                 WHERE block_id = (
+                     SELECT mb.id FROM message_blocks mb
+                     WHERE mb.message_id = ?2 AND mb.block_type = 'text'
+                     ORDER BY mb.position LIMIT 1
+                 )",
+                params![text, id],
+            )?;
+        }
+
+        tx.commit()?;
         Ok(())
     }
 
     /// Replace the full text of a message's first text block.
     /// Used for final-persist after streaming to ensure data integrity.
-    pub fn set_message_text(&self, id: i64, text: &str) -> Result<(), StoreError> {
-        let conn = self.conn()?;
-        conn.execute(
-            "UPDATE block_text SET content = ?1
-             WHERE block_id = (
-                 SELECT mb.id FROM message_blocks mb
-                 WHERE mb.message_id = ?2 AND mb.block_type = 'text'
-                 ORDER BY mb.position LIMIT 1
-             )",
-            params![text, id],
+    pub fn set_message_text(&self, id: i64, text: &str, seq: i64, ts: i64) -> Result<(), StoreError> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+
+        let updated = tx.execute(
+            "UPDATE messages SET seq = ?1, ts = ?2
+             WHERE id = ?3 AND (seq < ?1 OR ts < ?2)",
+            params![seq, ts, id],
         )?;
+
+        if updated > 0 {
+            tx.execute(
+                "UPDATE block_text SET content = ?1
+                 WHERE block_id = (
+                     SELECT mb.id FROM message_blocks mb
+                     WHERE mb.message_id = ?2 AND mb.block_type = 'text'
+                     ORDER BY mb.position LIMIT 1
+                 )",
+                params![text, id],
+            )?;
+        }
+
+        tx.commit()?;
         Ok(())
     }
 
@@ -1570,10 +1603,10 @@ mod tests {
         let c1 = make_conv(&s, "p1", "model");
         let m1 = s.insert_message(c1, "user", "hello").unwrap();
 
-        s.update_message_status(m1, MessageStatus::Sending).unwrap();
+        s.update_message_status(m1, MessageStatus::Sending, 1, 1).unwrap();
         assert_eq!(s.find_message(m1).unwrap().unwrap().status, MessageStatus::Sending);
 
-        s.update_message_status(m1, MessageStatus::Sent).unwrap();
+        s.update_message_status(m1, MessageStatus::Sent, 2, 2).unwrap();
         assert_eq!(s.find_message(m1).unwrap().unwrap().status, MessageStatus::Sent);
     }
 
@@ -1583,12 +1616,12 @@ mod tests {
         let c1 = make_conv(&s, "p1", "model");
         let m1 = s.insert_message(c1, "assistant", "").unwrap();
 
-        s.update_message_progress(m1, Some("resolving_binary"), Some("Claude Code")).unwrap();
+        s.update_message_progress(m1, Some("resolving_binary"), Some("Claude Code"), 1, 1).unwrap();
         let msg = s.find_message(m1).unwrap().unwrap();
         assert_eq!(msg.progress_status.as_deref(), Some("resolving_binary"));
         assert_eq!(msg.progress_subtitle.as_deref(), Some("Claude Code"));
 
-        s.update_message_stop_reason(m1, "end_turn").unwrap();
+        s.update_message_stop_reason(m1, "end_turn", 2, 2).unwrap();
         assert_eq!(s.find_message(m1).unwrap().unwrap().stop_reason.as_deref(), Some("end_turn"));
     }
 
@@ -1598,8 +1631,8 @@ mod tests {
         let c1 = make_conv(&s, "p1", "model");
         let m1 = s.insert_message(c1, "assistant", "").unwrap();
 
-        s.append_message_text(m1, "Hello").unwrap();
-        s.append_message_text(m1, " world").unwrap();
+        s.append_message_text(m1, "Hello", 1, 1).unwrap();
+        s.append_message_text(m1, " world", 2, 2).unwrap();
 
         let msg = s.find_message(m1).unwrap().unwrap();
         match &msg.blocks[0] {

@@ -229,7 +229,7 @@ export interface ModelEntry {
 
 export type ChatStreamPhase = 'sending' | 'waiting' | 'responding'
 
-export type BusEvent =
+export type BusEvent = { seq: number; ts: number } & (
   | { type: 'message_created'; conversation_id: number; message_id: number }
   | { type: 'message_status'; conversation_id: number; message_id: number; status: MessageStatus }
   | { type: 'title_updated'; conversation_id: number; title: string }
@@ -237,6 +237,7 @@ export type BusEvent =
   | { type: 'stream_done'; conversation_id: number; message_id: number; usage?: { input_tokens: number; output_tokens: number } }
   | { type: 'stream_error'; conversation_id: number; error: string }
   | { type: 'conversation_state'; conversation_id: number; state: ConversationState; reason?: InactiveReason }
+)
 
 export interface BranchPoint {
   message_id: number

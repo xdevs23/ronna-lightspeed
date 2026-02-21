@@ -105,6 +105,11 @@ async function onSubmit() {
   composerRef.value?.reset()
 }
 
+async function onStop() {
+  if (!chat.activeConversationId) return
+  await tauri.interruptConversation(chat.activeConversationId)
+}
+
 function onQuote() {
   if (!selection.value) return
   const msg = chat.activeMessages.find(m => m.id === selection.value!.messageId)
@@ -308,6 +313,7 @@ function onForkNewThread(messageId: number, opts: { background?: boolean }) {
       :following="following"
       :conversation-id="chat.activeConversationId"
       @submit="onSubmit"
+      @stop="onStop"
       @model-select="onModelSelect"
       @toggle-follow="toggle"
     />

@@ -5,7 +5,7 @@ import type { ComposerBlock, QuoteSource } from '@/lib/composerBlocks'
 import { textBlock, quoteBlock } from '@/lib/composerBlocks'
 import { useBlockDrag } from '@/composables/useBlockDrag'
 import { useAutoSave } from '@/composables/useAutoSave'
-import { SendHorizontal, Loader2, ChevronsDown, Equal, GripVertical, X } from 'lucide-vue-next'
+import { SendHorizontal, Square, ChevronsDown, Equal, GripVertical, X } from 'lucide-vue-next'
 import ActionButton from '@/components/shared/ActionButton.vue'
 import ModelPicker from './ModelPicker.vue'
 import ComposerTextBlock from './ComposerTextBlock.vue'
@@ -21,6 +21,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   submit: []
+  stop: []
   'model-select': [entry: ModelEntry]
   'toggle-follow': []
 }>()
@@ -199,6 +200,14 @@ defineExpose({ insertQuote, setBlocks, saveNow, reset })
       />
       <div class="flex items-center gap-1">
         <ActionButton
+          v-if="isStreaming"
+          @click="emit('stop')"
+          class="shrink-0 flex items-center justify-center w-7 h-7 rounded-lg transition-all duration-150 bg-text-muted/15 text-text-secondary hover:bg-danger/20 hover:text-danger"
+        >
+          <Square class="w-3 h-3 fill-current" />
+        </ActionButton>
+        <ActionButton
+          v-else
           @click="submit"
           :disabled="!canSubmit"
           class="shrink-0 flex items-center justify-center w-7 h-7 rounded-lg transition-all duration-150"
@@ -208,8 +217,7 @@ defineExpose({ insertQuote, setBlocks, saveNow, reset })
               : 'text-text-muted opacity-30'
           ]"
         >
-          <Loader2 v-if="isStreaming" class="w-3.5 h-3.5 animate-spin" />
-          <SendHorizontal v-else class="w-3.5 h-3.5" />
+          <SendHorizontal class="w-3.5 h-3.5" />
         </ActionButton>
         <button
           @click="emit('toggle-follow')"

@@ -12,7 +12,7 @@ pub mod store;
 pub mod worktree;
 mod platform;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 use futures::StreamExt;
@@ -36,12 +36,16 @@ const EVENT_AGENT_STATUS: &str = "agent-status";
 /// Tracks active conversation stream tasks so they can be interrupted.
 struct ConversationTasks {
     handles: Mutex<HashMap<i64, AbortHandle>>,
+    /// Conversations that received a graceful interrupt signal.
+    /// Checked by `run_chat_stream` to set `Interrupted` instead of `Stop`.
+    interrupted: Mutex<HashSet<i64>>,
 }
 
 impl ConversationTasks {
     fn new() -> Self {
         Self {
             handles: Mutex::new(HashMap::new()),
+            interrupted: Mutex::new(HashSet::new()),
         }
     }
 
@@ -51,6 +55,7 @@ impl ConversationTasks {
 
     fn remove(&self, conversation_id: i64) {
         self.handles.lock().unwrap().remove(&conversation_id);
+        self.interrupted.lock().unwrap().remove(&conversation_id);
     }
 
     fn abort(&self, conversation_id: i64) -> bool {
@@ -60,6 +65,14 @@ impl ConversationTasks {
         } else {
             false
         }
+    }
+
+    fn mark_interrupted(&self, conversation_id: i64) {
+        self.interrupted.lock().unwrap().insert(conversation_id);
+    }
+
+    fn was_interrupted(&self, conversation_id: i64) -> bool {
+        self.interrupted.lock().unwrap().contains(&conversation_id)
     }
 
     fn is_active(&self, conversation_id: i64) -> bool {
@@ -75,12 +88,14 @@ impl ConversationTasks {
 /// conversation ID.
 struct EventBus {
     channel: Mutex<Option<tauri::ipc::Channel<serde_json::Value>>>,
+    seq: std::sync::atomic::AtomicU64,
 }
 
 impl EventBus {
     fn new() -> Self {
         Self {
             channel: Mutex::new(None),
+            seq: std::sync::atomic::AtomicU64::new(1),
         }
     }
 
@@ -88,12 +103,32 @@ impl EventBus {
         *self.channel.lock().unwrap() = Some(channel);
     }
 
-    fn send(&self, event: BusEvent) {
+    /// Allocate a (seq, ts) pair without sending. Use this when the DB
+    /// write must happen before the bus event but both need the same seq.
+    fn next_seq(&self) -> (u64, u64) {
+        let seq = self.seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos() as u64;
+        (seq, ts)
+    }
+
+    /// Assign a monotonic sequence number and send the event.
+    /// Returns the assigned seq.
+    fn send(&self, event: BusEvent) -> u64 {
+        let seq = self.seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if let Some(ch) = self.channel.lock().unwrap().as_ref() {
             match serde_json::to_value(&event) {
-                Ok(json) => {
+                Ok(mut json) => {
+                    json["seq"] = serde_json::Value::Number(seq.into());
+                    let nanos = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_nanos() as u64;
+                    json["ts"] = serde_json::Value::Number(nanos.into());
                     if let Err(e) = ch.send(json) {
-                        tracing::warn!(error = %e, "event bus: send failed");
+                        tracing::warn!(error = %e, seq, "event bus: send failed");
                     }
                 }
                 Err(e) => {
@@ -101,6 +136,7 @@ impl EventBus {
                 }
             }
         }
+        seq
     }
 }
 
@@ -329,7 +365,7 @@ async fn provider_preflight(
         .map_err(|e| e.to_string())?;
 
     let channel = on_progress.clone();
-    let progress: Box<dyn Fn(String) + Send> = Box::new(move |msg| {
+    let progress: Box<dyn Fn(String) + Send + Sync> = Box::new(move |msg| {
         let _ = channel.send(msg);
     });
 
@@ -709,26 +745,31 @@ async fn run_chat_stream(app: tauri::AppHandle, conversation_id: i64) {
     let tasks = app.state::<ConversationTasks>();
     let bus = app.state::<EventBus>();
 
-    // Unregister the task handle
+    // Check interrupted flag before cleanup (remove clears it)
+    let was_interrupted = tasks.was_interrupted(conversation_id);
     tasks.remove(conversation_id);
 
     // Set final conversation state based on outcome and stop reason
     match result {
         Ok(stop_reason) => {
-            let (state, reason) = match stop_reason {
-                Some(llm::types::StopReason::EndTurn) | None => {
-                    (ConversationState::Inactive, InactiveReason::Stop)
-                }
-                Some(llm::types::StopReason::MaxTokens) => {
-                    bus.send(BusEvent::StreamError {
-                        conversation_id,
-                        error: "Context window limit reached".into(),
-                    });
-                    (ConversationState::Inactive, InactiveReason::Error)
-                }
-                Some(llm::types::StopReason::ToolUse) => {
-                    tracing::info!(conversation_id, "tool_use requested but not yet implemented, latching");
-                    (ConversationState::Inactive, InactiveReason::Latch)
+            let (state, reason) = if was_interrupted {
+                (ConversationState::Inactive, InactiveReason::Interrupted)
+            } else {
+                match stop_reason {
+                    Some(llm::types::StopReason::EndTurn) | None => {
+                        (ConversationState::Inactive, InactiveReason::Stop)
+                    }
+                    Some(llm::types::StopReason::MaxTokens) => {
+                        bus.send(BusEvent::StreamError {
+                            conversation_id,
+                            error: "Context window limit reached".into(),
+                        });
+                        (ConversationState::Inactive, InactiveReason::Error)
+                    }
+                    Some(llm::types::StopReason::ToolUse) => {
+                        tracing::info!(conversation_id, "tool_use requested but not yet implemented, latching");
+                        (ConversationState::Inactive, InactiveReason::Latch)
+                    }
                 }
             };
 
@@ -958,8 +999,9 @@ async fn run_chat_stream_inner(
         last.role == chat::MessageRole::User && last.status == chat::MessageStatus::Staged;
 
     if is_user_staged {
+        let (seq, ts) = bus.next_seq();
         store
-            .update_message_status(user_msg_id, chat::MessageStatus::Sending)
+            .update_message_status(user_msg_id, chat::MessageStatus::Sending, seq as i64, ts as i64)
             .map_err(|e| e.to_string())?;
         emit_message_status(&bus, conversation_id, user_msg_id, chat::MessageStatus::Sending);
     }
@@ -1022,8 +1064,9 @@ async fn run_chat_stream_inner(
 
     // --- User message: sending → sent ---
     if is_user_staged {
+        let (seq, ts) = bus.next_seq();
         store
-            .update_message_status(user_msg_id, chat::MessageStatus::Sent)
+            .update_message_status(user_msg_id, chat::MessageStatus::Sent, seq as i64, ts as i64)
             .map_err(|e| e.to_string())?;
         emit_message_status(&bus, conversation_id, user_msg_id, chat::MessageStatus::Sent);
     }
@@ -1039,10 +1082,13 @@ async fn run_chat_stream_inner(
     });
 
     // created → waiting_for_response
-    store
-        .update_message_status(assistant_id, chat::MessageStatus::WaitingForResponse)
-        .map_err(|e| e.to_string())?;
-    emit_message_status(&bus, conversation_id, assistant_id, chat::MessageStatus::WaitingForResponse);
+    {
+        let (seq, ts) = bus.next_seq();
+        store
+            .update_message_status(assistant_id, chat::MessageStatus::WaitingForResponse, seq as i64, ts as i64)
+            .map_err(|e| e.to_string())?;
+        emit_message_status(&bus, conversation_id, assistant_id, chat::MessageStatus::WaitingForResponse);
+    }
 
     // --- Consume stream events ---
     let mut events = stream_output.events;
@@ -1058,10 +1104,13 @@ async fn run_chat_stream_inner(
                 // First delta: waiting_for_response → receiving_response
                 if !receiving {
                     receiving = true;
+                    let (seq, ts) = bus.next_seq();
                     store
                         .update_message_status(
                             assistant_id,
                             chat::MessageStatus::ReceivingResponse,
+                            seq as i64,
+                            ts as i64,
                         )
                         .map_err(|e| e.to_string())?;
                     emit_message_status(
@@ -1073,8 +1122,9 @@ async fn run_chat_stream_inner(
                 }
 
                 // Append to DB incrementally
+                let (seq, ts) = bus.next_seq();
                 store
-                    .append_message_text(assistant_id, &text)
+                    .append_message_text(assistant_id, &text, seq as i64, ts as i64)
                     .map_err(|e| e.to_string())?;
 
                 bus.send(BusEvent::TextDelta {
@@ -1087,8 +1137,9 @@ async fn run_chat_stream_inner(
                 // Silent DB replace for data integrity — the user can already type.
                 // No bus event needed; the frontend already has the streamed text.
                 tracing::debug!(conversation_id, len = text.len(), "stream: TextFinal persist");
+                let (seq, ts) = bus.next_seq();
                 store
-                    .set_message_text(assistant_id, &text)
+                    .set_message_text(assistant_id, &text, seq as i64, ts as i64)
                     .map_err(|e| e.to_string())?;
             }
             Ok(llm::types::StreamEvent::MessageEnd { usage, stop_reason }) => {
@@ -1098,11 +1149,13 @@ async fn run_chat_stream_inner(
                     llm::types::StopReason::MaxTokens => "max_tokens",
                 };
 
+                let (seq, ts) = bus.next_seq();
                 store
-                    .update_message_stop_reason(assistant_id, reason_str)
+                    .update_message_stop_reason(assistant_id, reason_str, seq as i64, ts as i64)
                     .map_err(|e| e.to_string())?;
+                let (seq, ts) = bus.next_seq();
                 store
-                    .update_message_status(assistant_id, chat::MessageStatus::Complete)
+                    .update_message_status(assistant_id, chat::MessageStatus::Complete, seq as i64, ts as i64)
                     .map_err(|e| e.to_string())?;
                 emit_message_status(&bus, conversation_id, assistant_id, chat::MessageStatus::Complete);
 
@@ -1134,8 +1187,9 @@ async fn run_chat_stream_inner(
     // Stream ended without MessageEnd — mark complete anyway
     if final_stop_reason.is_none() {
         tracing::warn!(conversation_id, "stream ended without MessageEnd");
+        let (seq, ts) = bus.next_seq();
         store
-            .update_message_status(assistant_id, chat::MessageStatus::Complete)
+            .update_message_status(assistant_id, chat::MessageStatus::Complete, seq as i64, ts as i64)
             .map_err(|e| e.to_string())?;
         emit_message_status(&bus, conversation_id, assistant_id, chat::MessageStatus::Complete);
         bus.send(BusEvent::StreamDone {
@@ -1152,29 +1206,63 @@ async fn run_chat_stream_inner(
 // --- Conversation state commands ---
 
 #[tauri::command]
-fn interrupt_conversation(
+async fn interrupt_conversation(
     conversation_id: i64,
     store: tauri::State<'_, Store>,
+    registry: tauri::State<'_, ProviderRegistry>,
     tasks: tauri::State<'_, ConversationTasks>,
     bus: tauri::State<'_, EventBus>,
 ) -> Result<(), String> {
-    // Set state first, then abort — the stream task checks state on cleanup
-    store
-        .update_conversation_state(
+    // Resolve the provider module to check for graceful interrupt support
+    let module = store
+        .find_conversation(conversation_id)
+        .ok()
+        .flatten()
+        .and_then(|conv| {
+            store.find_provider_instance(&conv.model.provider_id).ok().flatten()
+        })
+        .and_then(|inst| registry.get(&inst.provider_type));
+
+    if let Some(module) = module.filter(|m| m.supports_interrupt()) {
+        // Graceful: signal the provider, let the stream wind down naturally.
+        // Mark as interrupted so run_chat_stream sets the right final state.
+        tasks.mark_interrupted(conversation_id);
+
+        if let Err(e) = module.interrupt(conversation_id).await {
+            tracing::warn!(conversation_id, error = %e, "graceful interrupt failed, falling back to abort");
+            tasks.abort(conversation_id);
+            store
+                .update_conversation_state(
+                    conversation_id,
+                    ConversationState::Inactive,
+                    Some(InactiveReason::Interrupted),
+                )
+                .map_err(|e| e.to_string())?;
+            bus.send(BusEvent::ConversationState {
+                conversation_id,
+                state: ConversationState::Inactive,
+                reason: Some(InactiveReason::Interrupted),
+            });
+        } else {
+            tracing::info!(conversation_id, "graceful interrupt signal sent");
+        }
+    } else {
+        // No graceful interrupt — hard abort and set state immediately
+        store
+            .update_conversation_state(
+                conversation_id,
+                ConversationState::Inactive,
+                Some(InactiveReason::Interrupted),
+            )
+            .map_err(|e| e.to_string())?;
+        bus.send(BusEvent::ConversationState {
             conversation_id,
-            ConversationState::Inactive,
-            Some(InactiveReason::Interrupted),
-        )
-        .map_err(|e| e.to_string())?;
-
-    bus.send(BusEvent::ConversationState {
-        conversation_id,
-        state: ConversationState::Inactive,
-        reason: Some(InactiveReason::Interrupted),
-    });
-
-    if tasks.abort(conversation_id) {
-        tracing::info!(conversation_id, "conversation interrupted");
+            state: ConversationState::Inactive,
+            reason: Some(InactiveReason::Interrupted),
+        });
+        if tasks.abort(conversation_id) {
+            tracing::info!(conversation_id, "conversation interrupted (hard abort)");
+        }
     }
 
     Ok(())
@@ -1247,7 +1335,7 @@ fn build_registry() -> ProviderRegistry {
     registry.register(Box::new(llm::anthropic::AnthropicModule));
     registry.register(Box::new(llm::openai::OpenAiModule));
     registry.register(Box::new(llm::openai::OpenRouterModule));
-    registry.register(Box::new(llm::claude_code::ClaudeCodeModule));
+    registry.register(Box::new(llm::claude_code::ClaudeCodeModule::new()));
     registry
 }
 
@@ -1283,6 +1371,10 @@ pub fn run() {
                 registry.initialize_all(conn)?;
                 Ok(())
             }).expect("failed to initialize provider storage");
+
+            // Run async startup init (e.g., nix build for nix_flake providers).
+            // Blocks until complete so the binary_path is fresh before any use.
+            tauri::async_runtime::block_on(registry.startup_init_all(&store));
 
             // §7: Latch any conversations that were active at last shutdown
             let latched = store.latch_active_conversations()

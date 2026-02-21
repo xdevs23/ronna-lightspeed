@@ -206,6 +206,14 @@ const MIGRATIONS: &[&str] = &[
         created_at      TEXT NOT NULL DEFAULT (datetime('now'))
     );
     ",
+    // v2: monotonic event ordering on messages
+    //
+    // Every mutation stamps seq + ts. Guards use OR so either
+    // field alone is sufficient to prevent stale overwrites.
+    "
+    ALTER TABLE messages ADD COLUMN seq INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE messages ADD COLUMN ts  INTEGER NOT NULL DEFAULT 0;
+    ",
 ];
 
 pub fn run(conn: &Connection) -> rusqlite::Result<()> {
