@@ -214,6 +214,10 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE messages ADD COLUMN seq INTEGER NOT NULL DEFAULT 0;
     ALTER TABLE messages ADD COLUMN ts  INTEGER NOT NULL DEFAULT 0;
     ",
+    // v3: thinking blocks get an optional title (OpenAI models provide per-block titles)
+    "
+    ALTER TABLE block_thinking ADD COLUMN title TEXT;
+    ",
 ];
 
 pub fn run(conn: &Connection) -> rusqlite::Result<()> {

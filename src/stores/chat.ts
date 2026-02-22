@@ -1,22 +1,28 @@
 import { defineStore } from 'pinia'
 import { ref, computed, shallowReactive } from 'vue'
-import type { Conversation, ChatMessage, ChatStreamPhase, MessageStatus, BranchPoint, ForkOpts, ModelEntry, BusEvent, InputBlock } from '@/lib/types'
+import type { Conversation, ChatMessage, ChatStreamPhase, MessageStatus, BranchPoint, ForkOpts, ModelEntry, BusEvent, InputBlock, Block } from '@/lib/types'
 import { textContent } from '@/lib/types'
 import * as tauri from '@/lib/tauri'
 import { useLazyLoad } from '@/composables/useLazyLoad'
 
 const FLUSH_INTERVAL = 60
 
+export interface StreamBlock {
+  type: 'thinking' | 'text'
+  text: string
+  done: boolean
+}
+
 export const useChatStore = defineStore('chat', () => {
   const conversations = ref<Conversation[]>([])
   const activeConversationId = ref<number | null>(null)
   const messageCache = shallowReactive(new Map<number, ChatMessage[]>())
-  const streamBuffer = shallowReactive(new Map<number, string>())
+  const streamBlocks = shallowReactive(new Map<number, StreamBlock[]>())
   const streamPhases = shallowReactive(new Map<number, ChatStreamPhase>())
   const streamErrors = shallowReactive(new Map<number, string>())
   const branchPoints = shallowReactive(new Map<number, BranchPoint[]>())
 
-  const pending = new Map<number, string>()
+  const pendingBlocks = new Map<number, StreamBlock[]>()
   const flushTimers = new Map<number, ReturnType<typeof setTimeout>>()
 
   const activeConversation = computed(() =>
@@ -31,10 +37,10 @@ export const useChatStore = defineStore('chat', () => {
       : [],
   )
 
-  const activeStreamText = computed(() =>
+  const activeStreamBlocks = computed((): StreamBlock[] =>
     activeConversationId.value
-      ? streamBuffer.get(activeConversationId.value) ?? ''
-      : '',
+      ? streamBlocks.get(activeConversationId.value) ?? []
+      : [],
   )
 
   const activePhase = computed((): ChatStreamPhase | null =>
@@ -211,16 +217,31 @@ export const useChatStore = defineStore('chat', () => {
     const timer = flushTimers.get(convId)
     if (timer) clearTimeout(timer)
     flushTimers.delete(convId)
-    pending.delete(convId)
+    pendingBlocks.delete(convId)
     streamPhases.delete(convId)
-    streamBuffer.delete(convId)
+    streamBlocks.delete(convId)
+  }
+
+  function ensurePendingBlocks(convId: number): StreamBlock[] {
+    let blocks = pendingBlocks.get(convId)
+    if (!blocks) {
+      blocks = []
+      pendingBlocks.set(convId, blocks)
+    }
+    return blocks
+  }
+
+  function lastBlockOfType(blocks: StreamBlock[], type: 'thinking' | 'text'): StreamBlock | undefined {
+    for (let i = blocks.length - 1; i >= 0; i--) {
+      if (blocks[i]!.type === type) return blocks[i]!
+    }
   }
 
   function flush(convId: number) {
     flushTimers.delete(convId)
-    const text = pending.get(convId)
-    if (text !== undefined) {
-      streamBuffer.set(convId, text)
+    const blocks = pendingBlocks.get(convId)
+    if (blocks) {
+      streamBlocks.set(convId, blocks.map(b => ({ ...b })))
     }
   }
 
@@ -247,7 +268,6 @@ export const useChatStore = defineStore('chat', () => {
       case 'message_status': {
         const { conversation_id, message_id, status } = event
 
-        // Update message status in cache
         const cached = messageCache.get(conversation_id)
         if (cached) {
           const idx = cached.findIndex((m) => m.id === message_id)
@@ -258,7 +278,6 @@ export const useChatStore = defineStore('chat', () => {
           }
         }
 
-        // Derive stream phase from message status
         const phaseMap: Partial<Record<MessageStatus, ChatStreamPhase>> = {
           sending: 'sending',
           sent: 'waiting',
@@ -273,9 +292,45 @@ export const useChatStore = defineStore('chat', () => {
         break
       }
 
+      case 'text_block_start': {
+        const blocks = ensurePendingBlocks(event.conversation_id)
+        blocks.push({ type: 'text', text: '', done: false })
+        scheduleFlush(event.conversation_id)
+        break
+      }
+
       case 'text_delta': {
-        const prev = pending.get(event.conversation_id) ?? ''
-        pending.set(event.conversation_id, prev + event.text)
+        const blocks = ensurePendingBlocks(event.conversation_id)
+        const block = lastBlockOfType(blocks, 'text')
+        if (block) block.text += event.text
+        scheduleFlush(event.conversation_id)
+        break
+      }
+
+      case 'thinking_block_start': {
+        const blocks = ensurePendingBlocks(event.conversation_id)
+        blocks.push({ type: 'thinking', text: '', done: false })
+        scheduleFlush(event.conversation_id)
+        break
+      }
+
+      case 'thinking_delta': {
+        const blocks = ensurePendingBlocks(event.conversation_id)
+        const block = lastBlockOfType(blocks, 'thinking')
+        if (block) block.text += event.text
+        scheduleFlush(event.conversation_id)
+        break
+      }
+
+      case 'thinking_block_done': {
+        const blocks = ensurePendingBlocks(event.conversation_id)
+        // Mark the last undone thinking block as done
+        for (let i = blocks.length - 1; i >= 0; i--) {
+          if (blocks[i]!.type === 'thinking' && !blocks[i]!.done) {
+            blocks[i]!.done = true
+            break
+          }
+        }
         scheduleFlush(event.conversation_id)
         break
       }
@@ -290,28 +345,27 @@ export const useChatStore = defineStore('chat', () => {
       case 'stream_done': {
         flush(event.conversation_id)
 
-        // Merge accumulated stream text into the cached message so it
-        // doesn't flash empty when we clear the stream overlay.
-        const streamText = streamBuffer.get(event.conversation_id) ?? ''
-        if (streamText) {
+        // Merge stream blocks into cached message to prevent flash
+        const blocks = streamBlocks.get(event.conversation_id) ?? []
+        if (blocks.length > 0) {
           const msgs = messageCache.get(event.conversation_id)
           if (msgs) {
             const idx = msgs.findIndex((m) => m.id === event.message_id)
             if (idx >= 0) {
               const msg = msgs[idx]!
-              const updatedBlocks = msg.blocks.map((b, i) =>
-                i === 0 && b.type === 'text' ? { ...b, content: streamText } : b,
+              const merged: Block[] = blocks.map((b, i) =>
+                b.type === 'thinking'
+                  ? { type: 'thinking' as const, id: -(i + 1), title: null, content: b.text }
+                  : { type: 'text' as const, id: -(i + 1), content: b.text },
               )
               const updated = [...msgs]
-              updated[idx] = { ...msg, blocks: updatedBlocks, status: 'complete' as const }
+              updated[idx] = { ...msg, blocks: merged, status: 'complete' as const }
               messageCache.set(event.conversation_id, updated)
             }
           }
         }
 
         clearStream(event.conversation_id)
-
-        // Final DB fetch for correctness — guarantees cache matches persisted state
         refreshMessages(event.conversation_id)
         break
       }
@@ -332,7 +386,7 @@ export const useChatStore = defineStore('chat', () => {
     activeConversationId,
     activeConversation,
     activeMessages,
-    activeStreamText,
+    activeStreamBlocks,
     activePhase,
     isStreaming,
     streamingConversations,

@@ -89,14 +89,30 @@ pub struct Usage {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum StreamEvent {
     Connected,
+    /// A new text content block has started. Creates a new block in the DB.
+    TextBlockStart,
     TextDelta { text: String },
     /// Complete final text — replaces (not appends) the message content in the DB.
     /// Used for data integrity after streaming is done and the user can already type.
     TextFinal { text: String },
+    /// A new thinking content block has started.
+    ThinkingStart,
+    ThinkingDelta { text: String },
+    ThinkingEnd,
     ToolUseStart { id: String, name: String },
     ToolUseInputDelta { json: String },
     ToolUseEnd,
     MessageEnd { usage: Usage, stop_reason: StopReason },
+    /// Final content from the `assistant` event — structured per-block content
+    /// for data integrity persist of all block types (thinking + text).
+    ContentFinal { blocks: Vec<FinalContentBlock> },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum FinalContentBlock {
+    Text { text: String },
+    Thinking { text: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

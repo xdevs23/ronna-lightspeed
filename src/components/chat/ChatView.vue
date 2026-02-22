@@ -16,6 +16,7 @@ import InlineEdit from './InlineEdit.vue'
 import ForkMenu from './ForkMenu.vue'
 import ChatComposer from './ChatComposer.vue'
 import SelectionPopover from './SelectionPopover.vue'
+import ThinkingBlock from './ThinkingBlock.vue'
 
 const chat = useChatStore()
 const settings = useSettingsStore()
@@ -84,7 +85,7 @@ watch(() => chat.activeConversationId, async (id) => {
   activate()
 })
 
-watch(() => chat.activeStreamText, scrollToBottom)
+watch(() => chat.activeStreamBlocks, scrollToBottom, { deep: true })
 watch(() => chat.activeMessages.length, scrollToBottom)
 
 function onModelSelect(entry: ModelEntry) {
@@ -237,10 +238,21 @@ function onForkNewThread(messageId: number, opts: { background?: boolean }) {
 
           <!-- Assistant message -->
           <div v-else class="flex flex-col items-start gap-1" data-role="assistant" :data-message-id="msg.id">
-            <div
-              class="max-w-[85%] prose text-sm"
-              v-html="renderMarkdown(textContent(msg))"
-            />
+            <div class="max-w-[85%] space-y-1">
+              <template v-for="block in msg.blocks" :key="block.id">
+                <ThinkingBlock
+                  v-if="block.type === 'thinking'"
+                  :content="block.content"
+                  :title="block.title"
+                  :done="true"
+                />
+                <div
+                  v-else-if="block.type === 'text'"
+                  class="prose text-sm"
+                  v-html="renderMarkdown(block.content)"
+                />
+              </template>
+            </div>
 
             <!-- Branch indicator for assistant messages -->
             <div
@@ -255,7 +267,20 @@ function onForkNewThread(messageId: number, opts: { background?: boolean }) {
 
         <!-- Streaming response -->
         <div v-if="chat.activePhase === 'responding'" class="flex justify-start" data-role="assistant">
-          <div class="max-w-[85%] prose text-sm" v-html="renderMarkdown(chat.activeStreamText)" />
+          <div class="max-w-[85%] space-y-1">
+            <template v-for="(block, i) in chat.activeStreamBlocks" :key="i">
+              <ThinkingBlock
+                v-if="block.type === 'thinking'"
+                :content="block.text"
+                :done="block.done"
+              />
+              <div
+                v-else-if="block.type === 'text'"
+                class="prose text-sm"
+                v-html="renderMarkdown(block.text)"
+              />
+            </template>
+          </div>
         </div>
 
         <!-- Waiting indicator -->

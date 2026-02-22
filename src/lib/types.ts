@@ -183,7 +183,7 @@ export type Block =
   | { type: 'code'; id: number; language: string | null; content: string }
   | { type: 'tool_call'; id: number; tool_call_id: string; name: string; input: string }
   | { type: 'tool_result'; id: number; tool_call_id: string; content: string }
-  | { type: 'thinking'; id: number; content: string }
+  | { type: 'thinking'; id: number; title: string | null; content: string }
 
 export type MessageStatus =
   | 'staged' | 'sending' | 'sent'
@@ -233,7 +233,11 @@ export type BusEvent = { seq: number; ts: number } & (
   | { type: 'message_created'; conversation_id: number; message_id: number }
   | { type: 'message_status'; conversation_id: number; message_id: number; status: MessageStatus }
   | { type: 'title_updated'; conversation_id: number; title: string }
+  | { type: 'text_block_start'; conversation_id: number; message_id: number }
   | { type: 'text_delta'; conversation_id: number; message_id: number; text: string }
+  | { type: 'thinking_block_start'; conversation_id: number; message_id: number }
+  | { type: 'thinking_delta'; conversation_id: number; message_id: number; text: string }
+  | { type: 'thinking_block_done'; conversation_id: number; message_id: number }
   | { type: 'stream_done'; conversation_id: number; message_id: number; usage?: { input_tokens: number; output_tokens: number } }
   | { type: 'stream_error'; conversation_id: number; error: string }
   | { type: 'conversation_state'; conversation_id: number; state: ConversationState; reason?: InactiveReason }

@@ -101,7 +101,7 @@ mod tests {
     fn blocks_to_text_excludes_thinking() {
         let blocks = vec![
             Block::Text { id: 1, content: "hello".into() },
-            Block::Thinking { id: 2, content: "internal reasoning".into() },
+            Block::Thinking { id: 2, title: None, content: "internal reasoning".into() },
             Block::Text { id: 3, content: "world".into() },
         ];
         match render_blocks_to_text(&blocks) {

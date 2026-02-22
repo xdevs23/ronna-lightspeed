@@ -3,6 +3,15 @@ use tracing::{info, warn};
 
 use crate::llm::types::*;
 
+/// Tracks what kind of content block is currently open.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ActiveBlock {
+    None,
+    Text,
+    Thinking,
+    ToolUse,
+}
+
 /// Stateful parser for Claude Code CLI NDJSON stream.
 ///
 /// Tracks state across lines because some events depend on prior context
@@ -17,13 +26,18 @@ pub(super) struct NdjsonParser {
     /// Only `result` sets this, ensuring all turn events are consumed before the
     /// stream ends and the line receiver returns to the pool.
     pub(super) ended: bool,
-    /// Whether the currently open content block is a tool_use (for content_block_stop).
-    in_tool_use: bool,
+    /// What kind of content block is currently open.
+    active_block: ActiveBlock,
 }
 
 impl NdjsonParser {
     pub(super) fn new() -> Self {
-        Self { pending_end: None, message_end_emitted: false, ended: false, in_tool_use: false }
+        Self {
+            pending_end: None,
+            message_end_emitted: false,
+            ended: false,
+            active_block: ActiveBlock::None,
+        }
     }
 
     pub(super) fn parse(&mut self, line: &str) -> Vec<Result<StreamEvent, LlmError>> {
@@ -92,11 +106,15 @@ impl NdjsonParser {
                 let block_type = event["content_block"]["type"].as_str().unwrap_or("unknown");
                 match block_type {
                     "text" => {
-                        self.in_tool_use = false;
-                        vec![]
+                        self.active_block = ActiveBlock::Text;
+                        vec![Ok(StreamEvent::TextBlockStart)]
+                    }
+                    "thinking" => {
+                        self.active_block = ActiveBlock::Thinking;
+                        vec![Ok(StreamEvent::ThinkingStart)]
                     }
                     "tool_use" => {
-                        self.in_tool_use = true;
+                        self.active_block = ActiveBlock::ToolUse;
                         let (Some(id), Some(name)) = (
                             event["content_block"]["id"].as_str(),
                             event["content_block"]["name"].as_str(),
@@ -110,7 +128,7 @@ impl NdjsonParser {
                         })]
                     }
                     other => {
-                        self.in_tool_use = false;
+                        self.active_block = ActiveBlock::None;
                         info!(block_type = other, "claude stream: skipping unknown content_block_start");
                         vec![]
                     }
@@ -130,6 +148,13 @@ impl NdjsonParser {
                         };
                         vec![Ok(StreamEvent::TextDelta { text: text.to_string() })]
                     }
+                    "thinking_delta" => {
+                        let Some(text) = event["delta"]["thinking"].as_str() else {
+                            warn!("claude ndjson: thinking_delta missing delta.thinking");
+                            return vec![];
+                        };
+                        vec![Ok(StreamEvent::ThinkingDelta { text: text.to_string() })]
+                    }
                     "input_json_delta" => {
                         let Some(json) = event["delta"]["partial_json"].as_str() else {
                             warn!("claude ndjson: input_json_delta missing delta.partial_json");
@@ -145,11 +170,12 @@ impl NdjsonParser {
             }
 
             "content_block_stop" => {
-                if self.in_tool_use {
-                    self.in_tool_use = false;
-                    vec![Ok(StreamEvent::ToolUseEnd)]
-                } else {
-                    vec![]
+                let prev = self.active_block;
+                self.active_block = ActiveBlock::None;
+                match prev {
+                    ActiveBlock::ToolUse => vec![Ok(StreamEvent::ToolUseEnd)],
+                    ActiveBlock::Thinking => vec![Ok(StreamEvent::ThinkingEnd)],
+                    _ => vec![],
                 }
             }
 
@@ -191,34 +217,41 @@ impl NdjsonParser {
         }
     }
 
-    /// `assistant` event — contains the complete message. Emit as `TextFinal`
+    /// `assistant` event — contains the complete message. Emit as `ContentFinal`
     /// for data-integrity persist (the user can already type at this point).
     fn parse_assistant(&self, value: &Value) -> Vec<Result<StreamEvent, LlmError>> {
         let Some(content) = value["message"]["content"].as_array() else {
             warn!("claude ndjson: assistant event missing message.content array");
             return vec![];
         };
-        let text: String = content
-            .iter()
-            .filter_map(|block| {
-                let block_type = block["type"].as_str().unwrap_or("unknown");
-                if block_type == "text" {
-                    block["text"].as_str()
-                } else {
-                    info!(block_type, "claude ndjson: skipping non-text content block");
-                    None
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("");
 
-        if text.is_empty() {
-            info!("claude ndjson: assistant event with no text content");
+        let mut blocks = Vec::new();
+        for block in content {
+            match block["type"].as_str() {
+                Some("thinking") => {
+                    if let Some(text) = block["thinking"].as_str() {
+                        blocks.push(FinalContentBlock::Thinking { text: text.to_string() });
+                    }
+                }
+                Some("text") => {
+                    if let Some(text) = block["text"].as_str() {
+                        blocks.push(FinalContentBlock::Text { text: text.to_string() });
+                    }
+                }
+                Some(other) => {
+                    info!(block_type = other, "claude ndjson: skipping content block in assistant event");
+                }
+                None => {}
+            }
+        }
+
+        if blocks.is_empty() {
+            info!("claude ndjson: assistant event with no content blocks");
             return vec![];
         }
 
-        info!(len = text.len(), "claude stream: assistant → TextFinal");
-        vec![Ok(StreamEvent::TextFinal { text })]
+        info!(block_count = blocks.len(), "claude stream: assistant → ContentFinal");
+        vec![Ok(StreamEvent::ContentFinal { blocks })]
     }
 
     /// `result` event — the ultimate source of truth for the response text.

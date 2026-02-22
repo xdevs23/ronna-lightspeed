@@ -1095,13 +1095,39 @@ async fn run_chat_stream_inner(
     let mut receiving = false;
     let mut final_stop_reason: Option<llm::types::StopReason> = None;
 
+    // Block tracking — blocks are created dynamically as stream events arrive.
+    // Position increments for each new block so ordering is preserved.
+    let mut next_position: i64 = 0;
+    let mut current_text_block: Option<i64> = None;
+    let mut current_thinking_block: Option<i64> = None;
+    let mut text_block_ids: Vec<i64> = Vec::new();
+    let mut thinking_block_ids: Vec<i64> = Vec::new();
+    let mut content_final_received = false;
+
     while let Some(event) = events.next().await {
         match event {
             Ok(llm::types::StreamEvent::Connected) => {
                 tracing::debug!(conversation_id, "stream: connected");
             }
+
+            // --- Text blocks ---
+
+            Ok(llm::types::StreamEvent::TextBlockStart) => {
+                let block_id = store
+                    .insert_text_block(assistant_id, next_position)
+                    .map_err(|e| e.to_string())?;
+                text_block_ids.push(block_id);
+                current_text_block = Some(block_id);
+                next_position += 1;
+
+                bus.send(BusEvent::TextBlockStart {
+                    conversation_id,
+                    message_id: assistant_id,
+                });
+            }
+
             Ok(llm::types::StreamEvent::TextDelta { text }) => {
-                // First delta: waiting_for_response → receiving_response
+                // First content event: waiting_for_response → receiving_response
                 if !receiving {
                     receiving = true;
                     let (seq, ts) = bus.next_seq();
@@ -1121,10 +1147,25 @@ async fn run_chat_stream_inner(
                     );
                 }
 
-                // Append to DB incrementally
+                // Lazy text block creation for providers that don't emit TextBlockStart
+                if current_text_block.is_none() {
+                    let block_id = store
+                        .insert_text_block(assistant_id, next_position)
+                        .map_err(|e| e.to_string())?;
+                    text_block_ids.push(block_id);
+                    current_text_block = Some(block_id);
+                    next_position += 1;
+
+                    bus.send(BusEvent::TextBlockStart {
+                        conversation_id,
+                        message_id: assistant_id,
+                    });
+                }
+
+                let block_id = current_text_block.unwrap();
                 let (seq, ts) = bus.next_seq();
                 store
-                    .append_message_text(assistant_id, &text, seq as i64, ts as i64)
+                    .append_block_text(block_id, &text, seq as i64, ts as i64)
                     .map_err(|e| e.to_string())?;
 
                 bus.send(BusEvent::TextDelta {
@@ -1133,15 +1174,113 @@ async fn run_chat_stream_inner(
                     text,
                 });
             }
-            Ok(llm::types::StreamEvent::TextFinal { text }) => {
-                // Silent DB replace for data integrity — the user can already type.
-                // No bus event needed; the frontend already has the streamed text.
-                tracing::debug!(conversation_id, len = text.len(), "stream: TextFinal persist");
-                let (seq, ts) = bus.next_seq();
-                store
-                    .set_message_text(assistant_id, &text, seq as i64, ts as i64)
+
+            // --- Thinking blocks ---
+
+            Ok(llm::types::StreamEvent::ThinkingStart) => {
+                // First content event: waiting_for_response → receiving_response
+                if !receiving {
+                    receiving = true;
+                    let (seq, ts) = bus.next_seq();
+                    store
+                        .update_message_status(
+                            assistant_id,
+                            chat::MessageStatus::ReceivingResponse,
+                            seq as i64,
+                            ts as i64,
+                        )
+                        .map_err(|e| e.to_string())?;
+                    emit_message_status(
+                        &bus,
+                        conversation_id,
+                        assistant_id,
+                        chat::MessageStatus::ReceivingResponse,
+                    );
+                }
+
+                let block_id = store
+                    .insert_thinking_block(assistant_id, next_position)
                     .map_err(|e| e.to_string())?;
+                thinking_block_ids.push(block_id);
+                current_thinking_block = Some(block_id);
+                // A new thinking block invalidates the current text block —
+                // the next TextBlockStart or TextDelta will create a new one.
+                current_text_block = None;
+                next_position += 1;
+
+                bus.send(BusEvent::ThinkingBlockStart {
+                    conversation_id,
+                    message_id: assistant_id,
+                });
             }
+
+            Ok(llm::types::StreamEvent::ThinkingDelta { text }) => {
+                if let Some(block_id) = current_thinking_block {
+                    let (seq, ts) = bus.next_seq();
+                    store
+                        .append_block_text(block_id, &text, seq as i64, ts as i64)
+                        .map_err(|e| e.to_string())?;
+
+                    bus.send(BusEvent::ThinkingDelta {
+                        conversation_id,
+                        message_id: assistant_id,
+                        text,
+                    });
+                }
+            }
+
+            Ok(llm::types::StreamEvent::ThinkingEnd) => {
+                current_thinking_block = None;
+
+                bus.send(BusEvent::ThinkingBlockDone {
+                    conversation_id,
+                    message_id: assistant_id,
+                });
+            }
+
+            // --- Data integrity final persist ---
+
+            Ok(llm::types::StreamEvent::ContentFinal { blocks }) => {
+                // Match blocks by type-relative index to their DB block IDs.
+                let mut thinking_idx = 0usize;
+                let mut text_idx = 0usize;
+
+                for block in &blocks {
+                    match block {
+                        llm::types::FinalContentBlock::Thinking { text } => {
+                            if let Some(&block_id) = thinking_block_ids.get(thinking_idx) {
+                                let (seq, ts) = bus.next_seq();
+                                let _ = store.set_block_text(block_id, text, seq as i64, ts as i64);
+                            }
+                            thinking_idx += 1;
+                        }
+                        llm::types::FinalContentBlock::Text { text } => {
+                            if let Some(&block_id) = text_block_ids.get(text_idx) {
+                                let (seq, ts) = bus.next_seq();
+                                let _ = store.set_block_text(block_id, text, seq as i64, ts as i64);
+                            }
+                            text_idx += 1;
+                        }
+                    }
+                }
+                content_final_received = true;
+                tracing::debug!(conversation_id, "stream: ContentFinal persisted");
+            }
+
+            Ok(llm::types::StreamEvent::TextFinal { text }) => {
+                // Fallback for providers that emit TextFinal (result event).
+                // Only persist if ContentFinal wasn't received (avoid double-write).
+                if !content_final_received {
+                    if let Some(&block_id) = text_block_ids.last() {
+                        tracing::debug!(conversation_id, len = text.len(), "stream: TextFinal fallback persist");
+                        let (seq, ts) = bus.next_seq();
+                        let _ = store.set_block_text(block_id, &text, seq as i64, ts as i64);
+                    }
+                }
+            }
+
+            // --- Message lifecycle ---
+
             Ok(llm::types::StreamEvent::MessageEnd { usage, stop_reason }) => {
                 let reason_str = match stop_reason {
                     llm::types::StopReason::EndTurn => "end_turn",
@@ -1372,10 +1511,6 @@ pub fn run() {
                 Ok(())
             }).expect("failed to initialize provider storage");
 
-            // Run async startup init (e.g., nix build for nix_flake providers).
-            // Blocks until complete so the binary_path is fresh before any use.
-            tauri::async_runtime::block_on(registry.startup_init_all(&store));
-
             // §7: Latch any conversations that were active at last shutdown
             let latched = store.latch_active_conversations()
                 .expect("failed to latch active conversations");
@@ -1390,6 +1525,15 @@ pub fn run() {
             app.manage(manager);
             app.manage(ConversationTasks::new());
             app.manage(EventBus::new());
+
+            // Run async startup init (e.g., nix build for nix_flake providers)
+            // in the background so the window appears immediately.
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let store = handle.state::<Store>();
+                let registry = handle.state::<ProviderRegistry>();
+                registry.startup_init_all(&store).await;
+            });
 
             Ok(())
         })

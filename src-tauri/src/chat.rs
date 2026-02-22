@@ -110,6 +110,7 @@ pub enum Block {
     },
     Thinking {
         id: i64,
+        title: Option<String>,
         content: String,
     },
 }
@@ -123,7 +124,9 @@ impl ChatMessage {
             match block {
                 Block::Text { content, .. } => out.push_str(content),
                 Block::Code { content, .. } => out.push_str(content),
-                Block::Thinking { content, .. } => out.push_str(content),
+                Block::Thinking { content, .. } => {
+                    out.push_str(content);
+                }
                 Block::ToolResult { content, .. } => out.push_str(content),
                 _ => {}
             }
@@ -197,6 +200,23 @@ pub enum BusEvent {
     StreamError {
         conversation_id: i64,
         error: String,
+    },
+    ThinkingBlockStart {
+        conversation_id: i64,
+        message_id: i64,
+    },
+    ThinkingDelta {
+        conversation_id: i64,
+        message_id: i64,
+        text: String,
+    },
+    ThinkingBlockDone {
+        conversation_id: i64,
+        message_id: i64,
+    },
+    TextBlockStart {
+        conversation_id: i64,
+        message_id: i64,
     },
     ConversationState {
         conversation_id: i64,

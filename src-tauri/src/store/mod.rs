@@ -565,16 +565,21 @@ impl Store {
             (chat_id, message_id),
         )?;
 
-        tx.execute(
-            "INSERT INTO message_blocks (message_id, position, block_type) VALUES (?1, 0, 'text')",
-            [message_id],
-        )?;
-        let block_id = tx.last_insert_rowid();
+        // Only create a text block if there's content. Assistant messages
+        // start as empty containers — blocks are added dynamically as
+        // stream events arrive (thinking, text, tool_use can interleave).
+        if !content.is_empty() {
+            tx.execute(
+                "INSERT INTO message_blocks (message_id, position, block_type) VALUES (?1, 0, 'text')",
+                [message_id],
+            )?;
+            let block_id = tx.last_insert_rowid();
 
-        tx.execute(
-            "INSERT INTO block_text (block_id, content) VALUES (?1, ?2)",
-            params![block_id, content],
-        )?;
+            tx.execute(
+                "INSERT INTO block_text (block_id, content) VALUES (?1, ?2)",
+                params![block_id, content],
+            )?;
+        }
 
         tx.commit()?;
         Ok(message_id)
@@ -782,6 +787,114 @@ impl Store {
                      ORDER BY mb.position LIMIT 1
                  )",
                 params![text, id],
+            )?;
+        }
+
+        tx.commit()?;
+        Ok(())
+    }
+
+    // ─── Block-level operations (dynamic block creation for streaming) ──
+
+    /// Insert a new text block on a message at the given position.
+    pub fn insert_text_block(&self, message_id: i64, position: i64) -> Result<i64, StoreError> {
+        let conn = self.conn()?;
+        conn.execute(
+            "INSERT INTO message_blocks (message_id, position, block_type) VALUES (?1, ?2, 'text')",
+            params![message_id, position],
+        )?;
+        let block_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO block_text (block_id, content) VALUES (?1, '')",
+            [block_id],
+        )?;
+        Ok(block_id)
+    }
+
+    /// Insert a new thinking block on a message at the given position.
+    pub fn insert_thinking_block(&self, message_id: i64, position: i64) -> Result<i64, StoreError> {
+        let conn = self.conn()?;
+        conn.execute(
+            "INSERT INTO message_blocks (message_id, position, block_type) VALUES (?1, ?2, 'thinking')",
+            params![message_id, position],
+        )?;
+        let block_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO block_thinking (block_id, content) VALUES (?1, '')",
+            [block_id],
+        )?;
+        Ok(block_id)
+    }
+
+    /// Append text to a specific block. Seq-guarded via the parent message.
+    pub fn append_block_text(
+        &self,
+        block_id: i64,
+        text: &str,
+        seq: i64,
+        ts: i64,
+    ) -> Result<(), StoreError> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+
+        let (message_id, block_type): (i64, String) = tx.query_row(
+            "SELECT message_id, block_type FROM message_blocks WHERE id = ?1",
+            [block_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+
+        let updated = tx.execute(
+            "UPDATE messages SET seq = ?1, ts = ?2
+             WHERE id = ?3 AND (seq < ?1 OR ts < ?2)",
+            params![seq, ts, message_id],
+        )?;
+
+        if updated > 0 {
+            let table = match block_type.as_str() {
+                "thinking" => "block_thinking",
+                _ => "block_text",
+            };
+            tx.execute(
+                &format!("UPDATE {table} SET content = content || ?1 WHERE block_id = ?2"),
+                params![text, block_id],
+            )?;
+        }
+
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Replace text of a specific block. For data integrity final persist.
+    pub fn set_block_text(
+        &self,
+        block_id: i64,
+        text: &str,
+        seq: i64,
+        ts: i64,
+    ) -> Result<(), StoreError> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+
+        let (message_id, block_type): (i64, String) = tx.query_row(
+            "SELECT message_id, block_type FROM message_blocks WHERE id = ?1",
+            [block_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+
+        let updated = tx.execute(
+            "UPDATE messages SET seq = ?1, ts = ?2
+             WHERE id = ?3 AND (seq < ?1 OR ts < ?2)",
+            params![seq, ts, message_id],
+        )?;
+
+        if updated > 0 {
+            let table = match block_type.as_str() {
+                "thinking" => "block_thinking",
+                _ => "block_text",
+            };
+            tx.execute(
+                &format!("UPDATE {table} SET content = ?1 WHERE block_id = ?2"),
+                params![text, block_id],
             )?;
         }
 
@@ -1249,7 +1362,7 @@ const BLOCKS_QUERY: &str =
             bc.language, bc.content,
             btc.tool_call_id, btc.name, btc.input,
             btr.tool_call_id, btr.content,
-            bth.content
+            bth.content, bth.title
      FROM message_blocks mb
      LEFT JOIN block_text bt ON bt.block_id = mb.id
      LEFT JOIN block_quote bq ON bq.block_id = mb.id
@@ -1341,6 +1454,7 @@ fn row_to_block(row: &rusqlite::Row<'_>) -> rusqlite::Result<Block> {
         }),
         "thinking" => Ok(Block::Thinking {
             id: block_id,
+            title: row.get::<_, Option<String>>(16)?,
             content: row.get::<_, Option<String>>(15)?.unwrap_or_default(),
         }),
         _ => Ok(Block::Text {
@@ -1629,16 +1743,77 @@ mod tests {
     fn append_message_text() {
         let s = store();
         let c1 = make_conv(&s, "p1", "model");
-        let m1 = s.insert_message(c1, "assistant", "").unwrap();
+        let m1 = s.insert_message(c1, "user", "initial").unwrap();
 
-        s.append_message_text(m1, "Hello", 1, 1).unwrap();
-        s.append_message_text(m1, " world", 2, 2).unwrap();
+        s.append_message_text(m1, " more", 1, 1).unwrap();
+        s.append_message_text(m1, " text", 2, 2).unwrap();
 
         let msg = s.find_message(m1).unwrap().unwrap();
         match &msg.blocks[0] {
+            Block::Text { content, .. } => assert_eq!(content, "initial more text"),
+            _ => panic!("expected text block"),
+        }
+    }
+
+    #[test]
+    fn block_level_operations() {
+        let s = store();
+        let c1 = make_conv(&s, "p1", "model");
+        let m1 = s.insert_message(c1, "assistant", "").unwrap();
+
+        // Empty assistant has no blocks
+        assert!(s.find_message(m1).unwrap().unwrap().blocks.is_empty());
+
+        // Insert thinking block, then text block
+        let tb = s.insert_thinking_block(m1, 0).unwrap();
+        let xb = s.insert_text_block(m1, 1).unwrap();
+
+        // Append to thinking block
+        s.append_block_text(tb, "hmm", 1, 1).unwrap();
+        s.append_block_text(tb, " let me think", 2, 2).unwrap();
+
+        // Append to text block
+        s.append_block_text(xb, "Hello", 3, 3).unwrap();
+        s.append_block_text(xb, " world", 4, 4).unwrap();
+
+        let msg = s.find_message(m1).unwrap().unwrap();
+        assert_eq!(msg.blocks.len(), 2);
+        match &msg.blocks[0] {
+            Block::Thinking { content, .. } => assert_eq!(content, "hmm let me think"),
+            _ => panic!("expected thinking block"),
+        }
+        match &msg.blocks[1] {
             Block::Text { content, .. } => assert_eq!(content, "Hello world"),
             _ => panic!("expected text block"),
         }
+
+        // set_block_text replaces content
+        s.set_block_text(xb, "Replaced", 5, 5).unwrap();
+        let msg = s.find_message(m1).unwrap().unwrap();
+        match &msg.blocks[1] {
+            Block::Text { content, .. } => assert_eq!(content, "Replaced"),
+            _ => panic!("expected text block"),
+        }
+    }
+
+    #[test]
+    fn interleaved_thinking_text_blocks() {
+        let s = store();
+        let c1 = make_conv(&s, "p1", "model");
+        let m1 = s.insert_message(c1, "assistant", "").unwrap();
+
+        // Simulate: thinking → text → thinking → text
+        let _tb1 = s.insert_thinking_block(m1, 0).unwrap();
+        let _xb1 = s.insert_text_block(m1, 1).unwrap();
+        let _tb2 = s.insert_thinking_block(m1, 2).unwrap();
+        let _xb2 = s.insert_text_block(m1, 3).unwrap();
+
+        let msg = s.find_message(m1).unwrap().unwrap();
+        assert_eq!(msg.blocks.len(), 4);
+        assert!(matches!(&msg.blocks[0], Block::Thinking { .. }));
+        assert!(matches!(&msg.blocks[1], Block::Text { .. }));
+        assert!(matches!(&msg.blocks[2], Block::Thinking { .. }));
+        assert!(matches!(&msg.blocks[3], Block::Text { .. }));
     }
 
     #[test]
