@@ -47,7 +47,7 @@ impl McpServer {
     /// Start serving in the background on the tokio runtime.
     pub fn spawn(self: &Arc<Self>, listener: std::net::TcpListener) {
         let state = self.clone();
-        tokio::spawn(async move {
+        tauri::async_runtime::spawn(async move {
             let listener = tokio::net::TcpListener::from_std(listener)
                 .expect("failed to convert TcpListener to tokio");
             let app = build_router(state);
