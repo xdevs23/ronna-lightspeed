@@ -218,6 +218,16 @@ const MIGRATIONS: &[&str] = &[
     "
     ALTER TABLE block_thinking ADD COLUMN title TEXT;
     ",
+    // v4: persistent key-value store for agent code execution runtime
+    "
+    CREATE TABLE IF NOT EXISTS agent_kv (
+        conversation_id INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        key             TEXT NOT NULL,
+        value           TEXT NOT NULL,
+        updated_at      INTEGER NOT NULL,
+        PRIMARY KEY (conversation_id, key)
+    );
+    ",
 ];
 
 pub fn run(conn: &Connection) -> rusqlite::Result<()> {

@@ -83,7 +83,46 @@
           '';
           outputHashMode = "recursive";
           outputHashAlgo = "sha256";
-          outputHash = "sha256-6QccB4MD+8pqtKB9OmG/tYPa0j+1Os6JZu5y9Nesb+8=";
+          outputHash = "sha256-TCSRfY2UwTeWb0Bq6CaiUwodXGmQQAe1bn96mkqJUFs=";
+        };
+
+        # Fixed-output derivation: vendor Deno standard library for the runtime harness
+        denoCache = pkgs.stdenvNoCC.mkDerivation {
+          name = "ronna-deno-vendor";
+          src = pkgs.lib.fileset.toSource {
+            root = ./harness/runtime;
+            fileset = pkgs.lib.fileset.unions [
+              ./harness/runtime/deno.json
+              ./harness/runtime/deno.lock
+              ./harness/runtime/_vendor_all.ts
+            ];
+          };
+          nativeBuildInputs = [ pkgs.deno pkgs.cacert ];
+          impureEnvVars = pkgs.lib.fetchers.proxyImpureEnvVars;
+          dontConfigure = true;
+          dontFixup = true;
+          buildPhase = ''
+            export HOME=$TMPDIR
+            deno install
+          '';
+          installPhase = ''
+            cp -r vendor $out
+          '';
+          outputHashMode = "recursive";
+          outputHashAlgo = "sha256";
+          outputHash = "sha256-7SpahrCqjSo3tlTRQheRj6ihYWjxXeyhj2He7wIroBU=";
+        };
+
+        # Harness runtime source files (shipped alongside the binary)
+        harnessSource = pkgs.lib.fileset.toSource {
+          root = ./harness/runtime;
+          fileset = pkgs.lib.fileset.unions [
+            ./harness/runtime/deno.json
+            ./harness/runtime/deno.lock
+            ./harness/runtime/main.ts
+            ./harness/runtime/sdk
+            ./harness/runtime/_vendor_all.ts
+          ];
         };
 
         # Build the Vue/Tailwind frontend to static assets
@@ -141,9 +180,13 @@
 
           preBuild = ''
             cp -r ${frontend} ../dist
+            mkdir -p ../harness/runtime
+            cp -r ${harnessSource}/. ../harness/runtime/
+            cp -r ${denoCache} ../harness/runtime/vendor
           '';
 
           nativeBuildInputs = tauriNativeDeps;
+          nativeCheckInputs = [ pkgs.deno ];
           buildInputs = tauriBuildInputs;
         };
 

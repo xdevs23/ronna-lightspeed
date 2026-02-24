@@ -211,11 +211,12 @@ fn cli_version(binary: &str) -> Option<String> {
 
 pub struct ClaudeCodeModule {
     pool: ProcessPool,
+    mcp: Arc<crate::runtime::mcp::McpServer>,
 }
 
 impl ClaudeCodeModule {
-    pub fn new() -> Self {
-        Self { pool: ProcessPool::new() }
+    pub fn new(mcp: Arc<crate::runtime::mcp::McpServer>) -> Self {
+        Self { pool: ProcessPool::new(), mcp }
     }
 
     /// Spawn a new Claude Code subprocess with bidirectional stream-json I/O.
@@ -238,6 +239,25 @@ impl ClaudeCodeModule {
         let cli_settings = serde_json::json!({ "alwaysThinkingEnabled": thinking });
         let use_subscription = ctx.config["use_subscription"].as_bool().unwrap_or(true);
 
+        let work_dir = ctx.config["work_dir"].as_str()
+            .map(PathBuf::from)
+            .unwrap_or(workspace_dir);
+
+        // Register MCP token for this conversation
+        self.mcp.revoke_tokens(conversation_id);
+        let mcp_token = self.mcp.register_token(conversation_id);
+        let mcp_config = serde_json::json!({
+            "mcpServers": {
+                "ronna": {
+                    "type": "http",
+                    "url": format!("http://127.0.0.1:{}/mcp", self.mcp.port()),
+                    "headers": {
+                        "Authorization": format!("Bearer {mcp_token}"),
+                    }
+                }
+            }
+        });
+
         let session_id = ctx.session_id.clone()
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let is_resume = ctx.session_id.is_some();
@@ -247,7 +267,7 @@ impl ClaudeCodeModule {
             "--input-format".into(), "stream-json".into(),
             "--output-format".into(), "stream-json".into(),
             "--verbose".into(),
-            "--tools".into(), String::new(),
+            "--tools".into(), "mcp__ronna__execute_code".into(),
             "--strict-mcp-config".into(),
             "--no-chrome".into(),
             "--include-partial-messages".into(),
@@ -256,6 +276,7 @@ impl ClaudeCodeModule {
             "--plugin-dir".into(), plugins_dir.to_string_lossy().into_owned(),
             "--effort".into(), effort.into(),
             "--settings".into(), cli_settings.to_string(),
+            "--mcp-config".into(), mcp_config.to_string(),
         ];
 
         if is_resume {
@@ -289,10 +310,6 @@ impl ClaudeCodeModule {
                 args.push(key.to_string());
             }
         }
-
-        let work_dir = ctx.config["work_dir"].as_str()
-            .map(PathBuf::from)
-            .unwrap_or(workspace_dir);
 
         let session_mode = if is_resume { "resume" } else { "new" };
         info!(

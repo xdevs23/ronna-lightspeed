@@ -1,5 +1,7 @@
 # Dependencies
 node_modules/
+harness/runtime/vendor/
+deno.lock
 
 # Build output
 dist/
