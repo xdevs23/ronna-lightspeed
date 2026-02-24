@@ -6,29 +6,24 @@ use axum::routing::post;
 use axum::{Json, Router};
 use dashmap::DashMap;
 use serde_json::{json, Value};
-use tokio::sync::mpsc;
+use tauri::Manager;
 use tracing::{info, warn};
 
-/// A code execution request forwarded from MCP to Ronna's turn system.
-#[derive(Debug)]
-pub struct CodeExecRequest {
-    pub conversation_id: i64,
-    pub code: String,
-}
+use crate::chat::BusEvent;
+use crate::store::Store;
+use crate::turns::EventBus;
 
 // --- MCP server ---
 
 pub struct McpServer {
     tokens: DashMap<String, i64>,
-    exec_tx: mpsc::UnboundedSender<CodeExecRequest>,
+    app: std::sync::OnceLock<tauri::AppHandle>,
     port: u16,
 }
 
 impl McpServer {
     /// Bind synchronously to get an OS-assigned port. Call `spawn` to start serving.
-    pub fn bind(
-        exec_tx: mpsc::UnboundedSender<CodeExecRequest>,
-    ) -> std::io::Result<(Arc<Self>, std::net::TcpListener)> {
+    pub fn bind() -> std::io::Result<(Arc<Self>, std::net::TcpListener)> {
         let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
         let port = listener.local_addr()?.port();
         listener.set_nonblocking(true)?;
@@ -37,11 +32,16 @@ impl McpServer {
 
         let server = Arc::new(Self {
             tokens: DashMap::new(),
-            exec_tx,
+            app: std::sync::OnceLock::new(),
             port,
         });
 
         Ok((server, listener))
+    }
+
+    /// Provide the AppHandle once Tauri state is fully wired.
+    pub fn set_app(&self, handle: tauri::AppHandle) {
+        let _ = self.app.set(handle);
     }
 
     /// Start serving in the background on the tokio runtime.
@@ -79,6 +79,14 @@ impl McpServer {
         let conversation_id: i64 = id_str.parse().ok()?;
         let entry = self.tokens.get(secret)?;
         (*entry == conversation_id).then_some(conversation_id)
+    }
+
+    fn store(&self) -> Option<tauri::State<'_, Store>> {
+        self.app.get().map(|a| a.state::<Store>())
+    }
+
+    fn bus(&self) -> Option<tauri::State<'_, EventBus>> {
+        self.app.get().map(|a| a.state::<EventBus>())
     }
 }
 
@@ -193,15 +201,26 @@ fn dispatch_tool_call(
         None => return rpc_err(id, -32602, "missing 'code' argument"),
     };
 
-    let request = CodeExecRequest {
-        conversation_id,
-        code: code.to_owned(),
+    let store = match server.store() {
+        Some(s) => s,
+        None => return tool_result_error(id, "Server not ready".into()),
+    };
+    let bus = match server.bus() {
+        Some(b) => b,
+        None => return tool_result_error(id, "Server not ready".into()),
     };
 
-    match server.exec_tx.send(request) {
-        Ok(()) => tool_result_text(id, "Code execution request acknowledged. The result will be delivered as a system message."),
-        Err(_) => tool_result_error(id, "Code execution channel closed".into()),
-    }
+    let exec_id = match store.insert_code_execution(conversation_id, code) {
+        Ok(id) => id,
+        Err(e) => return tool_result_error(id, format!("Failed to persist request: {e}")),
+    };
+
+    bus.send(BusEvent::CodeExecRequested {
+        conversation_id,
+        exec_id,
+    });
+
+    tool_result_text(id, "Code execution request acknowledged. The result will be delivered as a system message.")
 }
 
 #[cfg(test)]
@@ -209,15 +228,14 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn setup() -> (Arc<McpServer>, u16, mpsc::UnboundedReceiver<CodeExecRequest>) {
-        let (tx, rx) = mpsc::unbounded_channel();
-        let (server, listener) = McpServer::bind(tx).unwrap();
+    fn setup() -> (Arc<McpServer>, u16) {
+        let (server, listener) = McpServer::bind().unwrap();
         let port = server.port();
         server.spawn(listener);
 
         std::thread::sleep(std::time::Duration::from_millis(50));
 
-        (server, port, rx)
+        (server, port)
     }
 
     fn register(server: &McpServer) -> (i64, String) {
@@ -238,7 +256,7 @@ mod tests {
 
     #[tokio::test]
     async fn auth_rejects_bad_token() {
-        let (_server, port, _rx) = setup();
+        let (_server, port) = setup();
 
         let resp = mcp_post(
             port,
@@ -252,7 +270,7 @@ mod tests {
 
     #[tokio::test]
     async fn initialize_and_tools_list() {
-        let (server, port, _rx) = setup();
+        let (server, port) = setup();
         let (_, token) = register(&server);
 
         let resp = mcp_post(
@@ -276,42 +294,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tool_call_forwards_to_channel() {
-        let (server, port, mut rx) = setup();
-        let (conv_id, token) = register(&server);
-
-        let resp = mcp_post(
-            port,
-            &token,
-            json!({
-                "jsonrpc": "2.0",
-                "id": 3,
-                "method": "tools/call",
-                "params": {
-                    "name": "execute_code",
-                    "arguments": { "code": "return 1 + 1" }
-                }
-            }),
-        )
-        .await;
-
-        assert_eq!(resp.status(), 200);
-        let body: Value = resp.json().await.unwrap();
-        // MCP acknowledges — doesn't execute
-        assert!(body["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("acknowledged"));
-
-        // Request was forwarded to channel
-        let request = rx.try_recv().unwrap();
-        assert_eq!(request.conversation_id, conv_id);
-        assert_eq!(request.code, "return 1 + 1");
-    }
-
-    #[tokio::test]
     async fn notification_returns_202() {
-        let (server, port, _rx) = setup();
+        let (server, port) = setup();
         let (_, token) = register(&server);
 
         let resp = mcp_post(

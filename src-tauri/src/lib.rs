@@ -585,8 +585,7 @@ pub fn run() {
             let runtime_pool = RuntimePool::new(runtime::harness_path(app.handle()));
             let cer = runtime::CodeExecutionRuntime::new(runtime_pool, store.clone());
 
-            let (exec_tx, _exec_rx) = tokio::sync::mpsc::unbounded_channel();
-            let (mcp_server, mcp_listener) = runtime::mcp::McpServer::bind(exec_tx)
+            let (mcp_server, mcp_listener) = runtime::mcp::McpServer::bind()
                 .expect("failed to bind MCP server");
 
             let registry = build_registry(mcp_server.clone());
@@ -603,7 +602,9 @@ pub fn run() {
             app.manage(cer);
             app.manage(mcp_server.clone());
 
+            mcp_server.set_app(app.handle().clone());
             mcp_server.spawn(mcp_listener);
+            turns::spawn_reactor(app.handle().clone());
 
             // Run async startup init (e.g., nix build for nix_flake providers)
             // in the background so the window appears immediately.

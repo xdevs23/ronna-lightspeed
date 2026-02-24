@@ -228,6 +228,31 @@ const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (conversation_id, key)
     );
     ",
+    // v5: code execution tracking
+    //
+    // Status derived from data — no status column:
+    //   exit_code IS NULL  → pending
+    //   exit_code = 0      → completed
+    //   exit_code > 0      → failed
+    "
+    CREATE TABLE IF NOT EXISTS code_executions (
+        id              INTEGER PRIMARY KEY,
+        conversation_id INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        code            TEXT NOT NULL,
+        exit_code       INTEGER,
+        result_json     TEXT,
+        stderr          TEXT,
+        created_at      TEXT NOT NULL DEFAULT (datetime('now')),
+        completed_at    TEXT
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_code_executions_conversation
+        ON code_executions(conversation_id);
+    ",
+    // v6: delivery tracking — NULL means not yet delivered to the provider
+    "
+    ALTER TABLE messages ADD COLUMN delivered_at TEXT;
+    ",
 ];
 
 pub fn run(conn: &Connection) -> rusqlite::Result<()> {

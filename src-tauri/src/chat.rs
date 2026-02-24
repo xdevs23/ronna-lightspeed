@@ -223,6 +223,24 @@ pub enum BusEvent {
         state: ConversationState,
         reason: Option<InactiveReason>,
     },
+
+    // ─── Lattice events (reactive pipeline) ───────────────────────────
+
+    CodeExecRequested {
+        conversation_id: i64,
+        exec_id: i64,
+    },
+    CodeExecCompleted {
+        conversation_id: i64,
+        exec_id: i64,
+    },
+    TurnRequested {
+        conversation_id: i64,
+    },
+    TurnFinished {
+        conversation_id: i64,
+        reason: InactiveReason,
+    },
 }
 
 // --- Draft blocks (from DB, returned to frontend with resolved content) ---

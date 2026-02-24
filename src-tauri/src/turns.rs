@@ -59,27 +59,35 @@ impl ConversationTasks {
     }
 }
 
-/// Global event bus — single IPC channel for all conversation events.
+/// Global event bus — dual-fan-out to frontend (IPC) and backend (broadcast).
 ///
 /// The frontend subscribes once at startup via `subscribe_event_bus`.
-/// Any backend component (stream task, agent runtime, session manager)
-/// can push typed events through it. Events are multiplexed by
-/// conversation ID.
+/// The Lattice reactor subscribes internally via `subscribe_internal`.
+/// Any backend component can push typed events through `send`, which
+/// fans out to both channels. Events are multiplexed by conversation ID.
 pub(crate) struct EventBus {
-    channel: Mutex<Option<tauri::ipc::Channel<serde_json::Value>>>,
+    ipc: Mutex<Option<tauri::ipc::Channel<serde_json::Value>>>,
+    broadcast: tokio::sync::broadcast::Sender<BusEvent>,
     seq: std::sync::atomic::AtomicU64,
 }
 
 impl EventBus {
     pub(crate) fn new() -> Self {
+        let (tx, _) = tokio::sync::broadcast::channel(256);
         Self {
-            channel: Mutex::new(None),
+            ipc: Mutex::new(None),
+            broadcast: tx,
             seq: std::sync::atomic::AtomicU64::new(1),
         }
     }
 
     pub(crate) fn subscribe(&self, channel: tauri::ipc::Channel<serde_json::Value>) {
-        *self.channel.lock().unwrap() = Some(channel);
+        *self.ipc.lock().unwrap() = Some(channel);
+    }
+
+    /// Backend subscription — returns a receiver for the Lattice reactor.
+    pub(crate) fn subscribe_internal(&self) -> tokio::sync::broadcast::Receiver<BusEvent> {
+        self.broadcast.subscribe()
     }
 
     /// Allocate a (seq, ts) pair without sending. Use this when the DB
@@ -94,10 +102,15 @@ impl EventBus {
     }
 
     /// Assign a monotonic sequence number and send the event.
-    /// Returns the assigned seq.
+    /// Fans out to frontend (IPC) and backend (broadcast). Returns the assigned seq.
     pub(crate) fn send(&self, event: BusEvent) -> u64 {
         let seq = self.seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if let Some(ch) = self.channel.lock().unwrap().as_ref() {
+
+        // Backend broadcast — reactor picks this up
+        let _ = self.broadcast.send(event.clone());
+
+        // Frontend IPC — webview picks this up
+        if let Some(ch) = self.ipc.lock().unwrap().as_ref() {
             match serde_json::to_value(&event) {
                 Ok(mut json) => {
                     json["seq"] = serde_json::Value::Number(seq.into());
@@ -116,6 +129,53 @@ impl EventBus {
             }
         }
         seq
+    }
+}
+
+/// Lattice reactor — the central reactive dispatcher.
+///
+/// Subscribes to the EventBus broadcast channel and routes events to
+/// handler functions. This is the single point where reactive edges
+/// are wired: events in → side effects → events out.
+pub(crate) fn spawn_reactor(app: tauri::AppHandle) {
+    let bus = app.state::<EventBus>();
+    let mut rx = bus.subscribe_internal();
+
+    tauri::async_runtime::spawn(async move {
+        loop {
+            match rx.recv().await {
+                Ok(event) => handle_event(&app, event).await,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                    tracing::warn!(skipped = n, "reactor lagged — events dropped");
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    tracing::info!("reactor shutting down — bus closed");
+                    break;
+                }
+            }
+        }
+    });
+}
+
+async fn handle_event(app: &tauri::AppHandle, event: BusEvent) {
+    match event {
+        BusEvent::CodeExecRequested { conversation_id, exec_id } => {
+            tracing::info!(conversation_id, exec_id, "reactor: code exec requested");
+            // #69: dispatch to CER
+        }
+        BusEvent::CodeExecCompleted { conversation_id, exec_id } => {
+            tracing::info!(conversation_id, exec_id, "reactor: code exec completed");
+            // #70: emit TurnRequested
+        }
+        BusEvent::TurnRequested { conversation_id } => {
+            tracing::info!(conversation_id, "reactor: turn requested");
+            // #71: start stream
+        }
+        BusEvent::TurnFinished { conversation_id, reason } => {
+            tracing::info!(conversation_id, ?reason, "reactor: turn finished");
+            // #72: finalization
+        }
+        _ => {} // frontend-only events — reactor ignores
     }
 }
 
