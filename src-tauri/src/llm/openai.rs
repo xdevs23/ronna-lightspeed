@@ -523,7 +523,7 @@ impl ProviderModule for OpenAiModule {
     }
 
     fn cheapest_model(&self) -> Option<&'static str> {
-        Some("gpt-4o-mini")
+        Some("gpt-5-nano")
     }
 
     fn initialize_storage(&self, conn: &Connection) -> Result<(), StoreError> {
@@ -622,7 +622,7 @@ impl ProviderModule for OpenRouterModule {
     }
 
     fn cheapest_model(&self) -> Option<&'static str> {
-        Some("google/gemini-2.0-flash-001")
+        Some("openrouter/free")
     }
 
     fn initialize_storage(&self, conn: &Connection) -> Result<(), StoreError> {
