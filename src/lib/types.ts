@@ -222,6 +222,8 @@ export interface ModelEntry {
 
 // --- Event bus ---
 
+export type TurnOutcome = 'complete' | 'tool_use' | 'max_tokens' | 'interrupted' | { error: string }
+
 export type ChatStreamPhase = 'sending' | 'waiting' | 'responding'
 
 export type BusEvent = { seq: number; ts: number } & (
@@ -235,6 +237,17 @@ export type BusEvent = { seq: number; ts: number } & (
   | { type: 'thinking_block_done'; conversation_id: number; message_id: number }
   | { type: 'stream_done'; conversation_id: number; message_id: number; usage?: { input_tokens: number; output_tokens: number } }
   | { type: 'stream_error'; conversation_id: number; error: string }
+  // Intent events (IPC → reactor)
+  | { type: 'draft_promoted'; conversation_id: number }
+  | { type: 'message_appended'; conversation_id: number; blocks: InputBlock[] }
+  | { type: 'interrupt_requested'; conversation_id: number }
+  | { type: 'unlatch_requested'; conversation_id: number }
+  | { type: 'unlatch_all' }
+  // Lattice events (reactive pipeline)
+  | { type: 'code_exec_requested'; conversation_id: number; exec_id: number }
+  | { type: 'code_exec_completed'; conversation_id: number; exec_id: number }
+  | { type: 'turn_requested'; conversation_id: number }
+  | { type: 'turn_finished'; conversation_id: number; outcome: TurnOutcome }
 )
 
 export interface BranchPoint {

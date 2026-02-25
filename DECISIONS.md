@@ -275,19 +275,29 @@ The **team lead or a dedicated merger agent** is responsible for merging worktre
 
 Every runtime concern is an **entity** (actor) that owns its own state and behavior. No bags of free functions that pass IDs around — entities have methods and manage their lifecycle internally.
 
-- **Conversation** — the primary actor. Owns its turn lifecycle (start, interrupt, finalize), its CER instance (Deno process), and its execution state. The reactor dispatches events to conversations, not to free functions.
-- **CER (CodeExecutionRuntime)** — per-conversation entity. Each conversation owns its own CER instance. No global shared pool. `conversation.execute_code(code)` delegates to its internal CER.
-- **Conversations** — the actor registry. A map of active conversation actors keyed by ID. Replaces ad-hoc HashMaps for tracking abort handles, interrupt flags, etc.
+- **Conversation** — the primary actor. A long-lived tokio task with its own mailbox (`mpsc` channel). Owns its turn lifecycle, its Deno runtime, its stream handle, its latch — everything. Processes events sequentially from its mailbox, so no mutexes needed. The conversation is fully self-contained.
+- **CER (CodeExecutionRuntime)** — per-conversation entity. Each conversation owns its own Deno process. No global shared pool. The conversation executes code directly on its own runtime.
+- **No global conversation registry.** No `HashMap<i64, Conversation>` behind a `Mutex`. No `with()` accessor. The reactor maintains a lightweight routing table (`HashMap<i64, Sender>`) to dispatch events to the right mailbox. This is internal to the reactor, not a shared global.
 
-The pattern: entities own their concerns, the bus carries intent, the reactor routes events to the right entity. Adding a new capability means adding a method to the entity, not another free function with a conversation_id parameter.
+### IPC = Pure Intent
+
+Tauri IPC commands are **dumb pipes**. They translate frontend actions into bus events and return. No business logic, no store calls, no guards, no spawning.
+
+- `promote_draft` → `bus.send(DraftPromoted { conversation_id })`
+- `append_user_message` → `bus.send(MessageAppended { conversation_id, blocks })`
+- `interrupt_conversation` → `bus.send(InterruptRequested { conversation_id })`
+- `unlatch_conversation` → `bus.send(UnlatchRequested { conversation_id })`
+
+The frontend sends **intent**, not **actions**. The conversation actor handles everything else — DB operations, stream management, event emission. The IPC layer never touches the conversation actor directly.
 
 ### Reactive Event Pipeline (Lattice)
 
 All turn-system operations are **event-driven and reactive**. No imperative call chains.
 
 - **EventBus** — dual fan-out to frontend (IPC) and backend (broadcast). Events are typed variants on `BusEvent`.
-- **Reactor** — a background task that subscribes to the bus and wires reactive edges. It does not contain business logic — it dispatches to entity methods.
-- **Event flow**: `TurnRequested → start stream → TurnFinished → finalization`. `CodeExecRequested → CER dispatch → CodeExecCompleted → TurnRequested`. Adding a new trigger (user message, code result, agent message) is just another event that emits `TurnRequested`.
+- **Reactor** — subscribes to the bus, routes events to conversation mailboxes by `conversation_id`. Spawns conversation actors on first event. Does not contain business logic — it dispatches.
+- **Conversation event loop** — each conversation processes events sequentially: DraftPromoted → promote in store, emit MessageCreated, start stream. InterruptRequested → abort stream. CodeExecRequested → run code. TurnFinished → handle outcome, maybe emit CodeExecRequested or idle.
+- **Event flow**: `DraftPromoted → conversation promotes + starts stream → TurnFinished → conversation handles outcome`. `CodeExecRequested → conversation runs code → CodeExecCompleted → conversation restarts stream`. Adding a new trigger is just another event variant.
 - **MCP** — pure stateless transport. Translates HTTP JSON-RPC into a DB row + bus event. Does not know what happens after.
 
 ### Code Execution Runtime

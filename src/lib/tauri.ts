@@ -137,7 +137,7 @@ export const findMessage = (messageId: number) =>
   invoke<ChatMessage | null>('find_message', { messageId })
 
 export const appendUserMessage = (conversationId: number, blocks: InputBlock[]) =>
-  invoke<number>('append_user_message', { conversationId, blocks })
+  invoke<void>('append_user_message', { conversationId, blocks })
 
 export const saveDraft = (conversationId: number, blocks: InputBlock[]) =>
   invoke<void>('save_draft', { conversationId, blocks })
@@ -145,8 +145,8 @@ export const saveDraft = (conversationId: number, blocks: InputBlock[]) =>
 export const loadDraft = (conversationId: number) =>
   invoke<DraftBlock[]>('load_draft', { conversationId })
 
-export const promoteDraft = (conversationId: number, resumeConversation: boolean) =>
-  invoke<number>('promote_draft', { conversationId, resumeConversation })
+export const promoteDraft = (conversationId: number) =>
+  invoke<void>('promote_draft', { conversationId })
 
 export const forkConversation = (
   conversationId: number,
@@ -177,7 +177,7 @@ export const unlatchConversation = (conversationId: number) =>
   invoke<void>('unlatch_conversation', { conversationId })
 
 export const unlatchAll = () =>
-  invoke<number>('unlatch_all')
+  invoke<void>('unlatch_all')
 
 // --- Event bus ---
 

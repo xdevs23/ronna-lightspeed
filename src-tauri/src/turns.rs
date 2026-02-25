@@ -189,19 +189,503 @@ impl EventBus {
     }
 }
 
+// ─── Actor framework ─────────────────────────────────────────────────────────
+
+/// Contract for per-conversation actors. Each actor declares what events
+/// it handles (via `accepts`) and how to spawn itself (via `spawn`).
+/// The reactor creates one instance per conversation and routes events
+/// through the filter.
+pub(crate) trait PerConversationActor {
+    fn spawn(id: i64, app: tauri::AppHandle) -> tokio::sync::mpsc::UnboundedSender<BusEvent>;
+    fn accepts(event: &BusEvent) -> bool;
+}
+
+/// Declare which BusEvent variants an actor handles.
+/// Used inside a `PerConversationActor` impl block.
+///
+/// ```ignore
+/// impl PerConversationActor for MyActor {
+///     fn spawn(..) { .. }
+///     handles![SomeEvent, AnotherEvent];
+/// }
+/// ```
+macro_rules! handles {
+    ($($event:ident),* $(,)?) => {
+        fn accepts(event: &BusEvent) -> bool {
+            matches!(event, $( BusEvent::$event { .. } )|*)
+        }
+    };
+}
+
+/// A routable actor entry: sender + filter.
+struct ActorEntry {
+    tx: tokio::sync::mpsc::UnboundedSender<BusEvent>,
+    accepts: fn(&BusEvent) -> bool,
+}
+
+/// Register all per-conversation actor types.
+/// Generates `spawn_actor_set` which the reactor calls to create the
+/// full set of actors for a new conversation.
+macro_rules! register_actors {
+    ($($actor:ty),* $(,)?) => {
+        fn spawn_actor_set(id: i64, app: &tauri::AppHandle) -> Vec<ActorEntry> {
+            vec![$(
+                ActorEntry {
+                    tx: <$actor as PerConversationActor>::spawn(id, app.clone()),
+                    accepts: <$actor as PerConversationActor>::accepts,
+                },
+            )*]
+        }
+    };
+}
+
+// ─── ConversationActor ───────────────────────────────────────────────────────
+
+/// The primary per-conversation actor. Owns the turn lifecycle: stream
+/// handle, latch. Handles intent events from IPC and lifecycle events
+/// from the reactive pipeline.
+struct ConversationActor {
+    id: i64,
+    app: tauri::AppHandle,
+    mailbox: tokio::sync::mpsc::UnboundedReceiver<BusEvent>,
+    abort_handle: Option<AbortHandle>,
+    latched: bool,
+}
+
+impl ConversationActor {
+    async fn run(mut self) {
+        tracing::info!(conversation_id = self.id, "conversation actor started");
+        while let Some(event) = self.mailbox.recv().await {
+            self.handle(event).await;
+        }
+        tracing::info!(conversation_id = self.id, "conversation actor stopped");
+    }
+
+    async fn handle(&mut self, event: BusEvent) {
+        match event {
+            BusEvent::DraftPromoted { .. } => self.handle_draft_promoted(),
+            BusEvent::MessageAppended { blocks, .. } => self.handle_message_appended(blocks),
+            BusEvent::InterruptRequested { .. } => self.handle_interrupt(),
+            BusEvent::UnlatchRequested { .. } | BusEvent::UnlatchAll { .. } => {
+                self.handle_unlatch();
+            }
+            BusEvent::TurnFinished { outcome, .. } => self.handle_turn_finished(outcome),
+            BusEvent::CodeExecRequested { exec_id, .. } => {
+                self.handle_code_exec_requested(exec_id).await;
+            }
+            BusEvent::CodeExecCompleted { exec_id, .. } => {
+                self.handle_code_exec_completed(exec_id).await;
+            }
+            _ => {}
+        }
+    }
+
+    // ── Turn lifecycle ──────────────────────────────────────────────────
+
+    /// Spawn the stream task and a completion watcher. The watcher awaits
+    /// the stream's JoinHandle and maps its result to a TurnOutcome,
+    /// emitting TurnFinished on the bus. If the task is aborted (interrupt),
+    /// the watcher detects cancellation automatically.
+    fn start_turn(&mut self) {
+        if self.abort_handle.is_some() {
+            tracing::warn!(conversation_id = self.id, "start_turn: turn already active");
+            return;
+        }
+
+        let app = self.app.clone();
+        let conv_id = self.id;
+        let join = tokio::spawn(async move {
+            run_chat_stream_inner(&app, conv_id).await
+        });
+        self.abort_handle = Some(join.abort_handle());
+
+        let app = self.app.clone();
+        tokio::spawn(async move {
+            let bus = app.state::<EventBus>();
+            let outcome = match join.await {
+                Ok(Ok(stop_reason)) => match stop_reason {
+                    Some(llm::types::StopReason::EndTurn) | None => TurnOutcome::Complete,
+                    Some(llm::types::StopReason::MaxTokens) => {
+                        bus.send(BusEvent::StreamError {
+                            conversation_id: conv_id,
+                            error: "Context window limit reached".into(),
+                        });
+                        TurnOutcome::MaxTokens
+                    }
+                    Some(llm::types::StopReason::ToolUse) => TurnOutcome::ToolUse,
+                },
+                Ok(Err(e)) => {
+                    tracing::error!(conversation_id = conv_id, error = %e, "turn failed");
+                    bus.send(BusEvent::StreamError {
+                        conversation_id: conv_id,
+                        error: e.clone(),
+                    });
+                    TurnOutcome::Error(e)
+                }
+                Err(e) if e.is_cancelled() => TurnOutcome::Interrupted,
+                Err(e) => {
+                    let msg = e.to_string();
+                    tracing::error!(conversation_id = conv_id, error = %msg, "turn panicked");
+                    TurnOutcome::Error(msg)
+                }
+            };
+            bus.send(BusEvent::TurnFinished {
+                conversation_id: conv_id,
+                outcome,
+            });
+        });
+    }
+
+    // ── Event handlers ──────────────────────────────────────────────────
+
+    fn handle_draft_promoted(&mut self) {
+        let store = self.app.state::<Store>();
+        let bus = self.app.state::<EventBus>();
+
+        let message_id = match store.promote_draft(self.id) {
+            Ok(id) => id,
+            Err(e) => {
+                tracing::error!(conversation_id = self.id, error = %e, "draft promotion failed");
+                bus.send(BusEvent::StreamError {
+                    conversation_id: self.id,
+                    error: e.to_string(),
+                });
+                return;
+            }
+        };
+
+        bus.send(BusEvent::MessageCreated {
+            conversation_id: self.id,
+            message_id,
+        });
+        self.start_turn();
+    }
+
+    fn handle_message_appended(&mut self, blocks: Vec<InputBlock>) {
+        let store = self.app.state::<Store>();
+        let bus = self.app.state::<EventBus>();
+
+        let message_id = match store.insert_user_message(self.id, &blocks) {
+            Ok(id) => id,
+            Err(e) => {
+                tracing::error!(conversation_id = self.id, error = %e, "message insert failed");
+                bus.send(BusEvent::StreamError {
+                    conversation_id: self.id,
+                    error: e.to_string(),
+                });
+                return;
+            }
+        };
+
+        bus.send(BusEvent::MessageCreated {
+            conversation_id: self.id,
+            message_id,
+        });
+        self.start_turn();
+    }
+
+    fn handle_interrupt(&mut self) {
+        if let Some(handle) = self.abort_handle.take() {
+            handle.abort();
+            tracing::info!(conversation_id = self.id, "turn interrupted");
+        }
+    }
+
+    fn handle_unlatch(&mut self) {
+        if self.latched {
+            self.latched = false;
+            tracing::info!(conversation_id = self.id, "unlatched");
+        }
+    }
+
+    fn handle_turn_finished(&mut self, outcome: TurnOutcome) {
+        self.abort_handle = None;
+
+        if outcome == TurnOutcome::Interrupted {
+            self.finalize_interrupted_message();
+        }
+
+        tracing::info!(conversation_id = self.id, ?outcome, "turn finished");
+    }
+
+    /// Clean up a partial assistant message left by an interrupted turn.
+    /// Marks it complete and emits StreamDone so the frontend cleans up.
+    fn finalize_interrupted_message(&self) {
+        let store = self.app.state::<Store>();
+        let bus = self.app.state::<EventBus>();
+
+        let messages = match store.list_messages(self.id) {
+            Ok(m) => m,
+            Err(_) => return,
+        };
+
+        let last = match messages.last() {
+            Some(m)
+                if m.role == chat::MessageRole::Assistant
+                    && m.status != chat::MessageStatus::Complete =>
+            {
+                m
+            }
+            _ => return,
+        };
+
+        let (seq, ts) = bus.next_seq();
+        let _ = store.update_message_status(
+            last.id,
+            chat::MessageStatus::Complete,
+            seq as i64,
+            ts as i64,
+        );
+        bus.send(BusEvent::MessageStatus {
+            conversation_id: self.id,
+            message_id: last.id,
+            status: chat::MessageStatus::Complete,
+        });
+        bus.send(BusEvent::StreamDone {
+            conversation_id: self.id,
+            message_id: last.id,
+            usage: None,
+        });
+    }
+
+    // ── Code execution stubs ────────────────────────────────────────────
+
+    async fn handle_code_exec_requested(&mut self, exec_id: i64) {
+        tracing::info!(conversation_id = self.id, exec_id, "code exec requested (stub)");
+    }
+
+    async fn handle_code_exec_completed(&mut self, exec_id: i64) {
+        tracing::info!(conversation_id = self.id, exec_id, "code exec completed (stub)");
+    }
+}
+
+impl PerConversationActor for ConversationActor {
+    fn spawn(id: i64, app: tauri::AppHandle) -> tokio::sync::mpsc::UnboundedSender<BusEvent> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let actor = Self {
+            id,
+            app,
+            mailbox: rx,
+            abort_handle: None,
+            latched: true,
+        };
+        tokio::spawn(actor.run());
+        tx
+    }
+
+    handles![
+        DraftPromoted, MessageAppended, InterruptRequested,
+        UnlatchRequested, UnlatchAll, TurnFinished,
+        CodeExecRequested, CodeExecCompleted,
+    ];
+}
+
+// ─── TitleActor ──────────────────────────────────────────────────────────────
+
+/// Per-conversation actor that handles automatic title generation.
+///
+/// Reacts to:
+/// - `MessageCreated` — sets a volatile title from the first message's text
+/// - `TurnFinished { Complete }` — derives an LLM-generated title if still volatile
+struct TitleActor {
+    id: i64,
+    app: tauri::AppHandle,
+    mailbox: tokio::sync::mpsc::UnboundedReceiver<BusEvent>,
+}
+
+/// Maximum number of messages before we stop attempting LLM title derivation.
+/// 4 turns = 2 user + 2 assistant messages.
+const TITLE_DERIVE_MAX_MESSAGES: usize = 4;
+
+impl TitleActor {
+    async fn run(mut self) {
+        while let Some(event) = self.mailbox.recv().await {
+            self.handle(event).await;
+        }
+    }
+
+    async fn handle(&self, event: BusEvent) {
+        match event {
+            BusEvent::MessageCreated { message_id, .. } => {
+                self.volatile_title(message_id);
+            }
+            BusEvent::TurnFinished {
+                outcome: TurnOutcome::Complete,
+                ..
+            } => {
+                self.derive_title().await;
+            }
+            _ => {}
+        }
+    }
+
+    /// Set a volatile title from the first message's text content.
+    fn volatile_title(&self, message_id: i64) {
+        let store = self.app.state::<Store>();
+        let bus = self.app.state::<EventBus>();
+
+        if store.message_count(self.id).unwrap_or(1) != 1 {
+            return;
+        }
+        let msg = match store.find_message(message_id) {
+            Ok(Some(m)) => m,
+            _ => return,
+        };
+        let text = msg.text_content();
+        if text.trim().is_empty() {
+            return;
+        }
+        let title: String = text.chars().take(60).collect();
+        let trimmed = title.trim();
+        let _ = store.update_conversation_title(self.id, trimmed, true);
+        bus.send(BusEvent::TitleUpdated {
+            conversation_id: self.id,
+            title: trimmed.to_owned(),
+        });
+    }
+
+    /// Derive a title using the cheapest available model.
+    async fn derive_title(&self) {
+        let store = self.app.state::<Store>();
+        let registry = self.app.state::<ProviderRegistry>();
+        let bus = self.app.state::<EventBus>();
+
+        let conv = match store.find_conversation(self.id) {
+            Ok(Some(c)) if c.title_volatile => c,
+            _ => return,
+        };
+
+        let messages = match store.list_messages(self.id) {
+            Ok(m) if !m.is_empty() && m.len() <= TITLE_DERIVE_MAX_MESSAGES => m,
+            _ => return,
+        };
+
+        let instance = match store.find_provider_instance(&conv.model.provider_id) {
+            Ok(Some(i)) => i,
+            _ => return,
+        };
+
+        let module = match registry.get(&instance.provider_type) {
+            Some(m) => m,
+            None => return,
+        };
+
+        let title_model = match module.cheapest_model() {
+            Some(m) => m.to_owned(),
+            None => return,
+        };
+
+        let config =
+            match store.with_conn(|conn| module.get_config(conn, &conv.model.provider_id)) {
+                Ok(mut c) => {
+                    let work_dir = std::env::temp_dir()
+                        .join("ronna-lightspeed")
+                        .join("title-gen");
+                    let _ = std::fs::create_dir_all(&work_dir);
+                    c["work_dir"] =
+                        serde_json::Value::String(work_dir.to_string_lossy().into_owned());
+                    c
+                }
+                Err(_) => return,
+            };
+
+        let mut summary = String::new();
+        for msg in &messages {
+            let content = msg.text_content();
+            if content.is_empty() {
+                continue;
+            }
+            let truncated: String = content.chars().take(500).collect();
+            summary.push_str(msg.role.as_str());
+            summary.push_str(": ");
+            summary.push_str(&truncated);
+            summary.push_str("\n\n");
+        }
+
+        let llm_messages = vec![llm::types::Message {
+            role: llm::types::Role::User,
+            content: llm::types::MessageContent::Text(format!(
+                "Generate a concise title (3-7 words) for this conversation. \
+                 Return ONLY the title text, no quotes, no explanation.\n\n{summary}"
+            )),
+        }];
+
+        let stream_output = match module
+            .stream(llm::StreamContext {
+                config,
+                conversation_id: 0,
+                messages: llm_messages,
+                model: title_model,
+                session_id: None,
+            })
+            .await
+        {
+            Ok(o) => o,
+            Err(e) => {
+                tracing::warn!(conversation_id = self.id, error = %e, "title derivation failed");
+                return;
+            }
+        };
+
+        let mut title = String::new();
+        let mut events = stream_output.events;
+        while let Some(event) = events.next().await {
+            if let Ok(llm::types::StreamEvent::TextDelta { text }) = event {
+                title.push_str(&text);
+            }
+        }
+
+        let title = title.trim().trim_matches('"').trim();
+        if title.is_empty() {
+            return;
+        }
+
+        // Check volatile flag again — user may have set a title while streaming
+        if let Ok(Some(c)) = store.find_conversation(self.id) {
+            if !c.title_volatile {
+                return;
+            }
+        }
+
+        let _ = store.update_conversation_title(self.id, title, false);
+        bus.send(BusEvent::TitleUpdated {
+            conversation_id: self.id,
+            title: title.to_owned(),
+        });
+        tracing::info!(conversation_id = self.id, title, "title derived");
+    }
+}
+
+impl PerConversationActor for TitleActor {
+    fn spawn(id: i64, app: tauri::AppHandle) -> tokio::sync::mpsc::UnboundedSender<BusEvent> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(TitleActor { id, app, mailbox: rx }.run());
+        tx
+    }
+
+    handles![MessageCreated, TurnFinished];
+}
+
+// ─── Actor registration + Reactor ────────────────────────────────────────────
+
+register_actors![ConversationActor, TitleActor];
+
 /// Lattice reactor — the central reactive dispatcher.
 ///
 /// Subscribes to the EventBus broadcast channel and routes events to
-/// handler functions. This is the single point where reactive edges
-/// are wired: events in → side effects → events out.
+/// per-conversation actor sets. Each conversation lazily spawns one instance
+/// of every registered actor type. Events are filtered through each actor's
+/// `accepts` gate — actors only receive events they declared interest in.
 pub(crate) fn spawn_reactor(app: tauri::AppHandle) {
     let bus = app.state::<EventBus>();
     let mut rx = bus.subscribe_internal();
 
     tauri::async_runtime::spawn(async move {
+        let mut routes: HashMap<i64, Vec<ActorEntry>> = HashMap::new();
+
         loop {
             match rx.recv().await {
-                Ok(event) => handle_event(&app, event).await,
+                Ok(event) => route_event(&app, &mut routes, event),
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
                     tracing::warn!(skipped = n, "reactor lagged — events dropped");
                 }
@@ -214,25 +698,36 @@ pub(crate) fn spawn_reactor(app: tauri::AppHandle) {
     });
 }
 
-async fn handle_event(app: &tauri::AppHandle, event: BusEvent) {
-    match event {
-        BusEvent::CodeExecRequested { conversation_id, exec_id } => {
-            tracing::info!(conversation_id, exec_id, "reactor: code exec requested");
-            // #69: dispatch to CER
+/// Route a single event to the appropriate actor(s).
+///
+/// Conversation-scoped events are dispatched by conversation_id.
+/// Global events (conversation_id = None) are broadcast to all actor sets.
+/// Within each set, events are filtered through each actor's `accepts` gate.
+fn route_event(
+    app: &tauri::AppHandle,
+    routes: &mut HashMap<i64, Vec<ActorEntry>>,
+    event: BusEvent,
+) {
+    match event.conversation_id() {
+        Some(conv_id) => {
+            let actors = routes
+                .entry(conv_id)
+                .or_insert_with(|| spawn_actor_set(conv_id, app));
+            for actor in actors.iter() {
+                if (actor.accepts)(&event) {
+                    let _ = actor.tx.send(event.clone());
+                }
+            }
         }
-        BusEvent::CodeExecCompleted { conversation_id, exec_id } => {
-            tracing::info!(conversation_id, exec_id, "reactor: code exec completed");
-            // #70: emit TurnRequested
+        None => {
+            for actors in routes.values() {
+                for actor in actors.iter() {
+                    if (actor.accepts)(&event) {
+                        let _ = actor.tx.send(event.clone());
+                    }
+                }
+            }
         }
-        BusEvent::TurnRequested { conversation_id } => {
-            tracing::info!(conversation_id, "reactor: turn requested");
-            // #71: start stream
-        }
-        BusEvent::TurnFinished { conversation_id, ref outcome } => {
-            tracing::info!(conversation_id, ?outcome, "reactor: turn finished");
-            // #72: finalization
-        }
-        _ => {} // frontend-only events — reactor ignores
     }
 }
 
@@ -862,143 +1357,64 @@ async fn run_chat_stream_inner(
     Ok(final_stop_reason)
 }
 
+/// IPC: interrupt the active stream on a conversation.
+///
+/// Pure intent — emits `InterruptRequested` on the bus. The conversation
+/// actor handles graceful vs hard abort based on provider capabilities.
 #[tauri::command]
-pub(crate) async fn interrupt_conversation(
+pub(crate) fn interrupt_conversation(
     conversation_id: i64,
-    store: tauri::State<'_, Store>,
-    registry: tauri::State<'_, ProviderRegistry>,
-    conversations: tauri::State<'_, Conversations>,
+    bus: tauri::State<'_, EventBus>,
 ) -> Result<(), String> {
-    // Resolve the provider module to check for graceful interrupt support
-    let module = store
-        .find_conversation(conversation_id)
-        .ok()
-        .flatten()
-        .and_then(|conv| {
-            store.find_provider_instance(&conv.model.provider_id).ok().flatten()
-        })
-        .and_then(|inst| registry.get(&inst.provider_type));
-
-    if let Some(module) = module.filter(|m| m.supports_interrupt()) {
-        // Graceful: signal the provider, let the stream wind down naturally.
-        // Mark as interrupted so run_chat_stream emits TurnFinished::Interrupted.
-        conversations.with(conversation_id, |conv| conv.mark_interrupted());
-
-        if let Err(e) = module.interrupt(conversation_id).await {
-            tracing::warn!(conversation_id, error = %e, "graceful interrupt failed, falling back to abort");
-            conversations.with(conversation_id, |conv| conv.abort());
-        } else {
-            tracing::info!(conversation_id, "graceful interrupt signal sent");
-        }
-    } else {
-        // No graceful interrupt — hard abort. run_chat_stream will finalize.
-        conversations.with(conversation_id, |conv| {
-            conv.mark_interrupted();
-            conv.abort();
-        });
-        tracing::info!(conversation_id, "conversation interrupted (hard abort)");
-    }
-
+    bus.send(BusEvent::InterruptRequested { conversation_id });
     Ok(())
 }
 
+/// IPC: unlatch a single conversation so it can process events.
 #[tauri::command]
 pub(crate) fn unlatch_conversation(
     conversation_id: i64,
-    conversations: tauri::State<'_, Conversations>,
+    bus: tauri::State<'_, EventBus>,
 ) -> Result<(), String> {
-    conversations.with(conversation_id, |conv| conv.unlatch());
+    bus.send(BusEvent::UnlatchRequested { conversation_id });
     Ok(())
 }
 
+/// IPC: unlatch all conversations at once.
 #[tauri::command]
 pub(crate) fn unlatch_all(
-    conversations: tauri::State<'_, Conversations>,
-) -> Result<u64, String> {
-    Ok(conversations.unlatch_all())
-}
-
-/// Promote a saved draft to a user message and optionally resume the
-/// conversation's turn loop. This is the submit path — content is already
-/// persisted via auto-save, submit is a state transition.
-#[tauri::command]
-pub(crate) async fn promote_draft(
-    app: tauri::AppHandle,
-    conversation_id: i64,
-    resume_conversation: bool,
-    store: tauri::State<'_, Store>,
-    conversations: tauri::State<'_, Conversations>,
     bus: tauri::State<'_, EventBus>,
-) -> Result<i64, String> {
-    tracing::info!(conversation_id, resume_conversation, "promoting draft");
-
-    let is_active = conversations.with(conversation_id, |conv| conv.is_active());
-    if is_active {
-        return Err("conversation is already active".into());
-    }
-
-    // Promote: draft blocks → message blocks in a single transaction
-    let user_msg_id = store
-        .promote_draft(conversation_id)
-        .map_err(|e| e.to_string())?;
-    tracing::debug!(conversation_id, user_msg_id, "draft promoted to message");
-
-    // Signal the frontend — it fetches the message content by ID
-    bus.send(BusEvent::MessageCreated {
-        conversation_id,
-        message_id: user_msg_id,
-    });
-
-    // Auto-title from first text block of the new message
-    auto_title_if_first_message(&store, &bus, conversation_id, user_msg_id);
-
-    if resume_conversation {
-        let handle = tokio::spawn(run_chat_stream(app, conversation_id));
-        conversations.with(conversation_id, |conv| {
-            conv.register_stream(handle.abort_handle());
-        });
-    }
-
-    Ok(user_msg_id)
+) -> Result<(), String> {
+    bus.send(BusEvent::UnlatchAll {});
+    Ok(())
 }
 
-/// Direct message append — bypasses the draft system. Used for programmatic
-/// operations (forks, tool results) where there's no composer draft.
+/// IPC: promote a saved draft and start the turn loop.
+///
+/// Pure intent — emits `DraftPromoted` on the bus. The conversation actor
+/// handles the actual promotion, message creation, and stream start.
 #[tauri::command]
-pub(crate) async fn append_user_message(
-    app: tauri::AppHandle,
+pub(crate) fn promote_draft(
+    conversation_id: i64,
+    bus: tauri::State<'_, EventBus>,
+) -> Result<(), String> {
+    bus.send(BusEvent::DraftPromoted { conversation_id });
+    Ok(())
+}
+
+/// IPC: append a user message directly (bypasses draft system).
+///
+/// Pure intent — emits `MessageAppended` on the bus. The conversation actor
+/// handles insertion, message creation event, and stream start.
+#[tauri::command]
+pub(crate) fn append_user_message(
     conversation_id: i64,
     blocks: Vec<InputBlock>,
-    store: tauri::State<'_, Store>,
-    conversations: tauri::State<'_, Conversations>,
     bus: tauri::State<'_, EventBus>,
-) -> Result<i64, String> {
-    tracing::info!(conversation_id, block_count = blocks.len(), "direct message append");
-
-    let is_active = conversations.with(conversation_id, |conv| conv.is_active());
-    if is_active {
-        return Err("conversation is already active".into());
-    }
-
-    if blocks.is_empty() {
-        return Err("message must have at least one block".into());
-    }
-
-    let user_msg_id = store
-        .insert_user_message(conversation_id, &blocks)
-        .map_err(|e| e.to_string())?;
-
-    bus.send(BusEvent::MessageCreated {
+) -> Result<(), String> {
+    bus.send(BusEvent::MessageAppended {
         conversation_id,
-        message_id: user_msg_id,
+        blocks,
     });
-
-    auto_title_if_first_message(&store, &bus, conversation_id, user_msg_id);
-
-    let handle = tokio::spawn(run_chat_stream(app, conversation_id));
-    conversations.with(conversation_id, |conv| {
-        conv.register_stream(handle.abort_handle());
-    });
-
-    Ok(user_msg_id)
+    Ok(())
 }

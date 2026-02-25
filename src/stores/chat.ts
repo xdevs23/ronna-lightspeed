@@ -102,7 +102,7 @@ export const useChatStore = defineStore('chat', () => {
   // a data transfer. The backend drives all phase transitions via bus events.
   async function submitDraft(convId: number) {
     try {
-      await tauri.promoteDraft(convId, true)
+      await tauri.promoteDraft(convId)
     } catch (e) {
       streamErrors.set(convId, String(e))
       clearStream(convId)

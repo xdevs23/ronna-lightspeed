@@ -143,7 +143,7 @@ impl MessageRole {
 /// Block types the frontend composer can produce.
 /// The backend receives these, stores them relationally, and resolves
 /// references (e.g. quote → actual text) when building LLM messages.
-#[derive(Debug, Clone, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum InputBlock {
     Text {
@@ -211,6 +211,23 @@ pub enum BusEvent {
         conversation_id: i64,
         message_id: i64,
     },
+    // ─── Intent events (IPC → reactor) ─────────────────────────────────
+
+    DraftPromoted {
+        conversation_id: i64,
+    },
+    MessageAppended {
+        conversation_id: i64,
+        blocks: Vec<InputBlock>,
+    },
+    InterruptRequested {
+        conversation_id: i64,
+    },
+    UnlatchRequested {
+        conversation_id: i64,
+    },
+    UnlatchAll {},
+
     // ─── Lattice events (reactive pipeline) ───────────────────────────
 
     CodeExecRequested {
@@ -228,6 +245,34 @@ pub enum BusEvent {
         conversation_id: i64,
         outcome: TurnOutcome,
     },
+}
+
+impl BusEvent {
+    /// Extract the conversation_id for routing. Returns `None` for global events.
+    pub fn conversation_id(&self) -> Option<i64> {
+        match self {
+            Self::MessageCreated { conversation_id, .. }
+            | Self::MessageStatus { conversation_id, .. }
+            | Self::TitleUpdated { conversation_id, .. }
+            | Self::TextDelta { conversation_id, .. }
+            | Self::StreamDone { conversation_id, .. }
+            | Self::StreamError { conversation_id, .. }
+            | Self::ThinkingBlockStart { conversation_id, .. }
+            | Self::ThinkingDelta { conversation_id, .. }
+            | Self::ThinkingBlockDone { conversation_id, .. }
+            | Self::TextBlockStart { conversation_id, .. }
+            | Self::DraftPromoted { conversation_id, .. }
+            | Self::MessageAppended { conversation_id, .. }
+            | Self::InterruptRequested { conversation_id, .. }
+            | Self::UnlatchRequested { conversation_id, .. }
+            | Self::CodeExecRequested { conversation_id, .. }
+            | Self::CodeExecCompleted { conversation_id, .. }
+            | Self::TurnRequested { conversation_id, .. }
+            | Self::TurnFinished { conversation_id, .. } => Some(*conversation_id),
+
+            Self::UnlatchAll { .. } => None,
+        }
+    }
 }
 
 // --- Draft blocks (from DB, returned to frontend with resolved content) ---
