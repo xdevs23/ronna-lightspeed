@@ -30,7 +30,7 @@ use session::types::SessionInfo;
 use runtime::pool::RuntimePool;
 use store::{ProviderInstance, Store};
 use tauri::{Emitter, Manager};
-use turns::{Conversations, EventBus};
+use turns::EventBus;
 use tracing_subscriber::{fmt, EnvFilter};
 
 const EVENT_AGENT_STATUS: &str = "agent-status";
@@ -587,7 +587,6 @@ pub fn run() {
             app.manage(store);
             app.manage(registry);
             app.manage(manager);
-            app.manage(Conversations::new());
             app.manage(EventBus::new());
             app.manage(cer);
             app.manage(mcp_server.clone());
