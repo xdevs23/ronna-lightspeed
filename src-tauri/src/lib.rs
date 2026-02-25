@@ -502,12 +502,9 @@ struct CodeExecResult {
 async fn execute_agent_code(
     conversation_id: i64,
     code: String,
-    worktree: String,
     cer: tauri::State<'_, runtime::CodeExecutionRuntime>,
 ) -> Result<CodeExecResult, String> {
-    let worktree_path = std::path::PathBuf::from(&worktree);
-
-    let exec = cer.execute(conversation_id, &code, &worktree_path)
+    let exec = cer.execute(conversation_id, &code)
         .await
         .map_err(|e| e.to_string())?;
 

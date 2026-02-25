@@ -29,7 +29,10 @@ pub struct DenoRuntime {
 
 impl DenoRuntime {
     /// Spawn a new Deno process running the harness REPL.
-    pub fn spawn(harness_path: &Path, worktree: &Path) -> Result<Self, RuntimeError> {
+    ///
+    /// The process is pure compute — no filesystem access. All host
+    /// interaction goes through the SDK proxy over stdin/stdout.
+    pub fn spawn(harness_path: &Path) -> Result<Self, RuntimeError> {
         let main_ts = harness_path.join("main.ts");
         if !main_ts.exists() {
             return Err(RuntimeError::Config(format!(
@@ -38,8 +41,6 @@ impl DenoRuntime {
             )));
         }
 
-        let worktree_str = worktree.to_string_lossy();
-
         let deno_json = harness_path.join("deno.json");
 
         let mut child = Command::new("deno")
@@ -47,12 +48,7 @@ impl DenoRuntime {
             .arg("--no-prompt")
             .arg("--cached-only")
             .arg(format!("--config={}", deno_json.display()))
-            .arg(format!("--allow-read={worktree_str}"))
-            .arg(format!("--allow-write={worktree_str}"))
-            .arg("--allow-run")
-            .arg("--allow-env")
             .arg(&main_ts)
-            .current_dir(worktree)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -93,7 +89,7 @@ impl DenoRuntime {
             info!("deno stdout reader ended");
         });
 
-        info!(harness = %main_ts.display(), worktree = %worktree.display(), "spawned deno runtime");
+        info!(harness = %main_ts.display(), "spawned deno runtime");
 
         Ok(Self {
             stdin,
@@ -240,9 +236,8 @@ impl CodeExecutionRuntime {
         &self,
         conversation_id: i64,
         code: &str,
-        worktree: &Path,
     ) -> Result<ExecResult, RuntimeError> {
-        let mut rt = self.pool.acquire(conversation_id, worktree)?;
+        let mut rt = self.pool.acquire(conversation_id)?;
         let proxy_handler = proxy::AppProxyHandler::new(&self.store, conversation_id);
         let exec_id = uuid::Uuid::new_v4().to_string();
         let result = rt.execute(&exec_id, code, &proxy_handler).await;
@@ -298,8 +293,7 @@ mod tests {
 
     fn spawn_runtime() -> DenoRuntime {
         let harness = harness_path_dev();
-        let worktree = std::env::temp_dir();
-        DenoRuntime::spawn(&harness, &worktree).expect("failed to spawn deno")
+        DenoRuntime::spawn(&harness).expect("failed to spawn deno")
     }
 
     #[tokio::test]
@@ -375,39 +369,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fs_operations() {
-        let mut rt = spawn_runtime();
-        let tmp = std::env::temp_dir().join("ronna_test_fs");
-        let _ = std::fs::create_dir_all(&tmp);
-
-        let test_file = tmp.join("test.txt");
-        std::fs::write(&test_file, "hello from rust").unwrap();
-
-        let code = format!(
-            "const content = await fs.read('{}'); return content;",
-            test_file.display()
-        );
-        let result = rt.execute("f1", &code, &TestProxy).await.unwrap();
-        assert!(result.ok);
-        assert_eq!(result.value, json!("hello from rust"));
-
-        let _ = std::fs::remove_dir_all(&tmp);
-    }
-
-    #[tokio::test]
     async fn pool_acquire_release() {
         let harness = harness_path_dev();
         let pool = pool::RuntimePool::new(harness);
-        let worktree = std::env::temp_dir();
 
-        let mut rt = pool.acquire(999, &worktree).unwrap();
+        let mut rt = pool.acquire(999).unwrap();
         let result = rt.execute("p1", "return 'pooled'", &TestProxy).await.unwrap();
         assert_eq!(result.value, json!("pooled"));
 
         pool.release(999, rt);
 
         // Re-acquire same conversation — should reuse
-        let mut rt2 = pool.acquire(999, &worktree).unwrap();
+        let mut rt2 = pool.acquire(999).unwrap();
         let result2 = rt2.execute("p2", "return 'reused'", &TestProxy).await.unwrap();
         assert_eq!(result2.value, json!("reused"));
 

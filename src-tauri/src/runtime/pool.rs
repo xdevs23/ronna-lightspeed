@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -45,11 +45,7 @@ impl RuntimePool {
 
     /// Take a Deno runtime out of the pool for exclusive use.
     /// Spawns a new one if none exists for this conversation.
-    pub fn acquire(
-        &self,
-        conversation_id: i64,
-        worktree: &Path,
-    ) -> Result<DenoRuntime, RuntimeError> {
+    pub fn acquire(&self, conversation_id: i64) -> Result<DenoRuntime, RuntimeError> {
         self.ensure_cleanup();
 
         let mut entries = self.0.entries.lock().unwrap();
@@ -63,7 +59,7 @@ impl RuntimePool {
         }
 
         // No existing runtime or it was already acquired — spawn new
-        let runtime = DenoRuntime::spawn(&self.0.harness_path, worktree)?;
+        let runtime = DenoRuntime::spawn(&self.0.harness_path)?;
         entries.insert(
             conversation_id,
             PoolEntry {
