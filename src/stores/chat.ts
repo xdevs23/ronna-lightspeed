@@ -370,14 +370,6 @@ export const useChatStore = defineStore('chat', () => {
         break
       }
 
-      case 'conversation_state': {
-        conversations.value = conversations.value.map((c) =>
-          c.id === event.conversation_id
-            ? { ...c, state: event.state, inactive_reason: event.reason ?? null }
-            : c,
-        )
-        break
-      }
     }
   }
 

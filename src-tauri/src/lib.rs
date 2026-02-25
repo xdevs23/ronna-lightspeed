@@ -30,7 +30,7 @@ use session::types::SessionInfo;
 use runtime::pool::RuntimePool;
 use store::{ProviderInstance, Store};
 use tauri::{Emitter, Manager};
-use turns::{ConversationTasks, EventBus};
+use turns::{Conversations, EventBus};
 use tracing_subscriber::{fmt, EnvFilter};
 
 const EVENT_AGENT_STATUS: &str = "agent-status";
@@ -573,13 +573,6 @@ pub fn run() {
             let store =
                 Store::open(&db_path, &config_dir).expect("failed to open database");
 
-            // §7: Latch any conversations that were active at last shutdown
-            let latched = store.latch_active_conversations()
-                .expect("failed to latch active conversations");
-            if latched > 0 {
-                tracing::info!(latched, "latched previously active conversations");
-            }
-
             let manager = SessionManager::load(&store);
 
             let runtime_pool = RuntimePool::new(runtime::harness_path(app.handle()));
@@ -597,7 +590,7 @@ pub fn run() {
             app.manage(store);
             app.manage(registry);
             app.manage(manager);
-            app.manage(ConversationTasks::new());
+            app.manage(Conversations::new());
             app.manage(EventBus::new());
             app.manage(cer);
             app.manage(mcp_server.clone());

@@ -9,8 +9,8 @@ use serde::Deserialize;
 use tracing::{info, warn};
 
 use crate::chat::{
-    Block, BranchPoint, ChatMessage, Conversation, ConversationModel, ConversationState,
-    DraftBlock, InactiveReason, InputBlock, MessageRole, MessageStatus, ModelEntry,
+    Block, BranchPoint, ChatMessage, Conversation, ConversationModel, DraftBlock, InputBlock,
+    MessageRole, MessageStatus, ModelEntry,
 };
 use crate::llm::types::MessageContent;
 use crate::project::tracked::TrackedProject;
@@ -458,8 +458,7 @@ impl Store {
         let model_id = self.resolve_model(provider_id, external_id, display_name, vendor)?;
         let conn = self.conn()?;
         conn.execute(
-            "INSERT INTO conversations (model_id, state, inactive_reason)
-             VALUES (?1, 'inactive', 'stop')",
+            "INSERT INTO conversations (model_id) VALUES (?1)",
             [model_id],
         )?;
         Ok(conn.last_insert_rowid())
@@ -509,41 +508,6 @@ impl Store {
             params![title, volatile, id],
         )?;
         Ok(())
-    }
-
-    pub fn update_conversation_state(
-        &self,
-        id: i64,
-        state: ConversationState,
-        reason: Option<InactiveReason>,
-    ) -> Result<(), StoreError> {
-        let conn = self.conn()?;
-        let state_str = match state {
-            ConversationState::Active => "active",
-            ConversationState::Inactive => "inactive",
-        };
-        let reason_str = reason.map(|r| match r {
-            InactiveReason::Stop => "stop",
-            InactiveReason::Interrupted => "interrupted",
-            InactiveReason::Error => "error",
-            InactiveReason::Latch => "latch",
-        });
-        conn.execute(
-            "UPDATE conversations SET state = ?1, inactive_reason = ?2 WHERE id = ?3",
-            params![state_str, reason_str, id],
-        )?;
-        Ok(())
-    }
-
-    /// Latch all active conversations on startup (§7).
-    pub fn latch_active_conversations(&self) -> Result<u64, StoreError> {
-        let conn = self.conn()?;
-        let count = conn.execute(
-            "UPDATE conversations SET state = 'inactive', inactive_reason = 'latch'
-             WHERE state = 'active'",
-            [],
-        )?;
-        Ok(count as u64)
     }
 
     pub fn delete_conversation(&self, id: i64) -> Result<(), StoreError> {
@@ -958,8 +922,7 @@ impl Store {
         let tx = conn.transaction()?;
 
         tx.execute(
-            "INSERT INTO conversations (parent_id, model_id, state, inactive_reason)
-             VALUES (?1, ?2, 'inactive', 'stop')",
+            "INSERT INTO conversations (parent_id, model_id) VALUES (?1, ?2)",
             (source_id, fork_model_id),
         )?;
         let fork_id = tx.last_insert_rowid();
@@ -1393,8 +1356,7 @@ impl Store {
 // ─── Row mapping helpers ────────────────────────────────────────────────
 
 const CONVERSATION_SELECT_BASE: &str =
-    "SELECT c.id, c.parent_id, c.title, c.title_volatile, c.state, c.inactive_reason,
-            c.created_at,
+    "SELECT c.id, c.parent_id, c.title, c.title_volatile, c.created_at,
             m.id, m.external_id, m.display_name, m.vendor, m.provider_id,
             COALESCE(p.name, m.provider_id)
      FROM conversations c
@@ -1402,8 +1364,7 @@ const CONVERSATION_SELECT_BASE: &str =
      LEFT JOIN provider_instances p ON p.id = m.provider_id";
 
 const CONVERSATION_SELECT: &str =
-    "SELECT c.id, c.parent_id, c.title, c.title_volatile, c.state, c.inactive_reason,
-            c.created_at,
+    "SELECT c.id, c.parent_id, c.title, c.title_volatile, c.created_at,
             m.id, m.external_id, m.display_name, m.vendor, m.provider_id,
             COALESCE(p.name, m.provider_id)
      FROM conversations c
@@ -1412,24 +1373,19 @@ const CONVERSATION_SELECT: &str =
      WHERE c.id = ?1";
 
 fn row_to_conversation(row: &rusqlite::Row<'_>) -> rusqlite::Result<Conversation> {
-    let state_str: String = row.get(4)?;
-    let reason_str: Option<String> = row.get(5)?;
-
     Ok(Conversation {
         id: row.get(0)?,
         parent_id: row.get(1)?,
         title: row.get(2)?,
         title_volatile: row.get::<_, i64>(3)? != 0,
-        state: parse_conversation_state(&state_str),
-        inactive_reason: reason_str.as_deref().map(parse_inactive_reason),
-        created_at: row.get(6)?,
+        created_at: row.get(4)?,
         model: ConversationModel {
-            id: row.get(7)?,
-            external_id: row.get(8)?,
-            display_name: row.get(9)?,
-            vendor: row.get(10)?,
-            provider_id: row.get(11)?,
-            provider_name: row.get(12)?,
+            id: row.get(5)?,
+            external_id: row.get(6)?,
+            display_name: row.get(7)?,
+            vendor: row.get(8)?,
+            provider_id: row.get(9)?,
+            provider_name: row.get(10)?,
         },
     })
 }
@@ -1472,22 +1428,6 @@ fn row_to_message_header(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatMessag
         blocks: Vec::new(),
         created_at: row.get(6)?,
     })
-}
-
-fn parse_conversation_state(s: &str) -> ConversationState {
-    match s {
-        "active" => ConversationState::Active,
-        _ => ConversationState::Inactive,
-    }
-}
-
-fn parse_inactive_reason(s: &str) -> InactiveReason {
-    match s {
-        "interrupted" => InactiveReason::Interrupted,
-        "error" => InactiveReason::Error,
-        "latch" => InactiveReason::Latch,
-        _ => InactiveReason::Stop,
-    }
 }
 
 fn parse_role(s: &str) -> MessageRole {
@@ -1806,8 +1746,6 @@ mod tests {
         assert_eq!(convs.len(), 2);
         assert!(convs[0].title.is_none());
         assert!(convs[0].title_volatile);
-        assert_eq!(convs[0].state, ConversationState::Inactive);
-        assert_eq!(convs[0].inactive_reason, Some(InactiveReason::Stop));
 
         s.update_conversation_title(c1, "Test chat", false).unwrap();
         let conv = s.find_conversation(c1).unwrap().unwrap();
@@ -1818,39 +1756,6 @@ mod tests {
         s.delete_conversation(c1).unwrap();
         assert_eq!(s.list_conversations().unwrap().len(), 1);
         let _ = c2;
-    }
-
-    #[test]
-    fn conversation_state_machine() {
-        let s = store();
-        let c1 = make_conv(&s, "p1", "model");
-
-        s.update_conversation_state(c1, ConversationState::Active, None).unwrap();
-        let conv = s.find_conversation(c1).unwrap().unwrap();
-        assert_eq!(conv.state, ConversationState::Active);
-        assert!(conv.inactive_reason.is_none());
-
-        s.update_conversation_state(c1, ConversationState::Inactive, Some(InactiveReason::Error)).unwrap();
-        let conv = s.find_conversation(c1).unwrap().unwrap();
-        assert_eq!(conv.state, ConversationState::Inactive);
-        assert_eq!(conv.inactive_reason, Some(InactiveReason::Error));
-    }
-
-    #[test]
-    fn latch_active_conversations() {
-        let s = store();
-        let c1 = make_conv(&s, "p1", "model");
-        let c2 = make_conv(&s, "p1", "model");
-
-        s.update_conversation_state(c1, ConversationState::Active, None).unwrap();
-        s.update_conversation_state(c2, ConversationState::Active, None).unwrap();
-
-        let latched = s.latch_active_conversations().unwrap();
-        assert_eq!(latched, 2);
-
-        let conv1 = s.find_conversation(c1).unwrap().unwrap();
-        assert_eq!(conv1.state, ConversationState::Inactive);
-        assert_eq!(conv1.inactive_reason, Some(InactiveReason::Latch));
     }
 
     #[test]

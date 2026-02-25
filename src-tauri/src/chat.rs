@@ -12,20 +12,15 @@ pub struct ConversationModel {
     pub provider_name: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Why a turn ended. Carried on `BusEvent::TurnFinished`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum ConversationState {
-    Active,
-    Inactive,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum InactiveReason {
-    Stop,
+pub enum TurnOutcome {
+    Complete,
+    ToolUse,
+    MaxTokens,
     Interrupted,
-    Error,
-    Latch,
+    Error(String),
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -35,8 +30,6 @@ pub struct Conversation {
     pub title: Option<String>,
     pub title_volatile: bool,
     pub model: ConversationModel,
-    pub state: ConversationState,
-    pub inactive_reason: Option<InactiveReason>,
     pub created_at: String,
 }
 
@@ -218,12 +211,6 @@ pub enum BusEvent {
         conversation_id: i64,
         message_id: i64,
     },
-    ConversationState {
-        conversation_id: i64,
-        state: ConversationState,
-        reason: Option<InactiveReason>,
-    },
-
     // ─── Lattice events (reactive pipeline) ───────────────────────────
 
     CodeExecRequested {
@@ -239,7 +226,7 @@ pub enum BusEvent {
     },
     TurnFinished {
         conversation_id: i64,
-        reason: InactiveReason,
+        outcome: TurnOutcome,
     },
 }
 

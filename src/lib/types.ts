@@ -161,17 +161,12 @@ export interface ConversationModel {
   provider_name: string
 }
 
-export type ConversationState = 'active' | 'inactive'
-export type InactiveReason = 'stop' | 'interrupted' | 'error' | 'latch'
-
 export interface Conversation {
   id: number
   parent_id: number | null
   title: string | null
   title_volatile: boolean
   model: ConversationModel
-  state: ConversationState
-  inactive_reason: InactiveReason | null
   created_at: string
 }
 
@@ -240,7 +235,6 @@ export type BusEvent = { seq: number; ts: number } & (
   | { type: 'thinking_block_done'; conversation_id: number; message_id: number }
   | { type: 'stream_done'; conversation_id: number; message_id: number; usage?: { input_tokens: number; output_tokens: number } }
   | { type: 'stream_error'; conversation_id: number; error: string }
-  | { type: 'conversation_state'; conversation_id: number; state: ConversationState; reason?: InactiveReason }
 )
 
 export interface BranchPoint {

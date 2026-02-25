@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Mutex;
 
 use tokio::task::AbortHandle;
@@ -7,38 +7,45 @@ use futures::StreamExt;
 use tauri::Manager;
 
 use crate::chat::{
-    self, BusEvent, ConversationState, InactiveReason, InputBlock, MessageStatus, StreamUsage,
+    self, BusEvent, InputBlock, MessageStatus, StreamUsage, TurnOutcome,
 };
 use crate::llm::{self, ProviderRegistry};
 use crate::store::Store;
 
-/// Tracks active conversation stream tasks so they can be interrupted.
-pub(crate) struct ConversationTasks {
-    handles: Mutex<HashMap<i64, AbortHandle>>,
-    /// Conversations that received a graceful interrupt signal.
-    /// Checked by `run_chat_stream` to set `Interrupted` instead of `Stop`.
-    interrupted: Mutex<HashSet<i64>>,
+/// Runtime actor for a single conversation.
+///
+/// Owns the per-conversation execution state: the active stream handle,
+/// interrupt flag, and (future) the CER instance. The conversation is the
+/// unit of work — the reactor dispatches events to it, and it manages its
+/// own turn lifecycle.
+pub(crate) struct Conversation {
+    pub id: i64,
+    abort_handle: Option<AbortHandle>,
+    interrupted: bool,
+    latched: bool,
 }
 
-impl ConversationTasks {
-    pub(crate) fn new() -> Self {
+impl Conversation {
+    fn new(id: i64) -> Self {
         Self {
-            handles: Mutex::new(HashMap::new()),
-            interrupted: Mutex::new(HashSet::new()),
+            id,
+            abort_handle: None,
+            interrupted: false,
+            latched: true,
         }
     }
 
-    pub(crate) fn register(&self, conversation_id: i64, handle: AbortHandle) {
-        self.handles.lock().unwrap().insert(conversation_id, handle);
+    pub(crate) fn register_stream(&mut self, handle: AbortHandle) {
+        self.abort_handle = Some(handle);
     }
 
-    pub(crate) fn remove(&self, conversation_id: i64) {
-        self.handles.lock().unwrap().remove(&conversation_id);
-        self.interrupted.lock().unwrap().remove(&conversation_id);
+    pub(crate) fn clear_stream(&mut self) {
+        self.abort_handle = None;
+        self.interrupted = false;
     }
 
-    pub(crate) fn abort(&self, conversation_id: i64) -> bool {
-        if let Some(handle) = self.handles.lock().unwrap().remove(&conversation_id) {
+    pub(crate) fn abort(&mut self) -> bool {
+        if let Some(handle) = self.abort_handle.take() {
             handle.abort();
             true
         } else {
@@ -46,16 +53,66 @@ impl ConversationTasks {
         }
     }
 
-    pub(crate) fn mark_interrupted(&self, conversation_id: i64) {
-        self.interrupted.lock().unwrap().insert(conversation_id);
+    pub(crate) fn mark_interrupted(&mut self) {
+        self.interrupted = true;
     }
 
-    pub(crate) fn was_interrupted(&self, conversation_id: i64) -> bool {
-        self.interrupted.lock().unwrap().contains(&conversation_id)
+    pub(crate) fn was_interrupted(&self) -> bool {
+        self.interrupted
     }
 
-    pub(crate) fn is_active(&self, conversation_id: i64) -> bool {
-        self.handles.lock().unwrap().contains_key(&conversation_id)
+    pub(crate) fn is_active(&self) -> bool {
+        self.abort_handle.is_some()
+    }
+
+    pub(crate) fn is_latched(&self) -> bool {
+        self.latched
+    }
+
+    pub(crate) fn unlatch(&mut self) {
+        self.latched = false;
+    }
+}
+
+/// Registry of active conversation actors. Managed as Tauri state.
+///
+/// Conversations are created on-demand (get-or-create) and removed on teardown.
+pub(crate) struct Conversations {
+    map: Mutex<HashMap<i64, Conversation>>,
+}
+
+impl Conversations {
+    pub(crate) fn new() -> Self {
+        Self {
+            map: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Access a conversation, creating it if it doesn't exist.
+    pub(crate) fn with<F, R>(&self, id: i64, f: F) -> R
+    where
+        F: FnOnce(&mut Conversation) -> R,
+    {
+        let mut map = self.map.lock().unwrap();
+        let conv = map.entry(id).or_insert_with(|| Conversation::new(id));
+        f(conv)
+    }
+
+    pub(crate) fn remove(&self, id: i64) {
+        self.map.lock().unwrap().remove(&id);
+    }
+
+    /// Unlatch all conversations. Returns the count of conversations that were latched.
+    pub(crate) fn unlatch_all(&self) -> u64 {
+        let mut map = self.map.lock().unwrap();
+        let mut count = 0u64;
+        for conv in map.values_mut() {
+            if conv.latched {
+                conv.unlatch();
+                count += 1;
+            }
+        }
+        count
     }
 }
 
@@ -171,8 +228,8 @@ async fn handle_event(app: &tauri::AppHandle, event: BusEvent) {
             tracing::info!(conversation_id, "reactor: turn requested");
             // #71: start stream
         }
-        BusEvent::TurnFinished { conversation_id, reason } => {
-            tracing::info!(conversation_id, ?reason, "reactor: turn finished");
+        BusEvent::TurnFinished { conversation_id, ref outcome } => {
+            tracing::info!(conversation_id, ?outcome, "reactor: turn finished");
             // #72: finalization
         }
         _ => {} // frontend-only events — reactor ignores
@@ -350,82 +407,60 @@ You are a helpful assistant inside Ronna Lightspeed, a desktop AI application. \
 Respond concisely and directly.";
 
 /// Error-handling wrapper for the background stream task.
-/// Owns the conversation lifecycle: active → inactive(stop|error).
+///
+/// Clears the stream on the conversation actor, determines the turn outcome,
+/// emits TurnFinished, and triggers title derivation on normal completion.
 pub(crate) async fn run_chat_stream(app: tauri::AppHandle, conversation_id: i64) {
     tracing::debug!(conversation_id, "stream task started");
 
     let result = run_chat_stream_inner(&app, conversation_id).await;
 
-    let store = app.state::<Store>();
-    let tasks = app.state::<ConversationTasks>();
+    let conversations = app.state::<Conversations>();
     let bus = app.state::<EventBus>();
 
-    // Check interrupted flag before cleanup (remove clears it)
-    let was_interrupted = tasks.was_interrupted(conversation_id);
-    tasks.remove(conversation_id);
+    // Check interrupted flag before cleanup (clear_stream resets it)
+    let was_interrupted = conversations.with(conversation_id, |conv| {
+        let interrupted = conv.was_interrupted();
+        conv.clear_stream();
+        interrupted
+    });
 
-    // Set final conversation state based on outcome and stop reason
-    match result {
+    let outcome = match result {
         Ok(stop_reason) => {
-            let (state, reason) = if was_interrupted {
-                (ConversationState::Inactive, InactiveReason::Interrupted)
+            if was_interrupted {
+                TurnOutcome::Interrupted
             } else {
                 match stop_reason {
-                    Some(llm::types::StopReason::EndTurn) | None => {
-                        (ConversationState::Inactive, InactiveReason::Stop)
-                    }
+                    Some(llm::types::StopReason::EndTurn) | None => TurnOutcome::Complete,
                     Some(llm::types::StopReason::MaxTokens) => {
                         bus.send(BusEvent::StreamError {
                             conversation_id,
                             error: "Context window limit reached".into(),
                         });
-                        (ConversationState::Inactive, InactiveReason::Error)
+                        TurnOutcome::MaxTokens
                     }
-                    Some(llm::types::StopReason::ToolUse) => {
-                        tracing::info!(conversation_id, "tool_use requested but not yet implemented, latching");
-                        (ConversationState::Inactive, InactiveReason::Latch)
-                    }
+                    Some(llm::types::StopReason::ToolUse) => TurnOutcome::ToolUse,
                 }
-            };
-
-            let _ = store.update_conversation_state(conversation_id, state, Some(reason));
-            bus.send(BusEvent::ConversationState {
-                conversation_id,
-                state: ConversationState::Inactive,
-                reason: Some(reason),
-            });
-
-            // Attempt LLM title derivation after successful completion
-            if reason == InactiveReason::Stop {
-                tokio::spawn(derive_title(app.clone(), conversation_id));
             }
         }
         Err(e) => {
             tracing::error!(conversation_id, error = %e, "stream task failed");
-
-            // Only set error state if the conversation is still active
-            // (an interrupt may have already set it to inactive)
-            if let Ok(Some(conv)) = store.find_conversation(conversation_id) {
-                if conv.state == ConversationState::Active {
-                    let _ = store.update_conversation_state(
-                        conversation_id,
-                        ConversationState::Inactive,
-                        Some(InactiveReason::Error),
-                    );
-                    bus.send(BusEvent::ConversationState {
-                        conversation_id,
-                        state: ConversationState::Inactive,
-                        reason: Some(InactiveReason::Error),
-                    });
-                }
-            }
-
             bus.send(BusEvent::StreamError {
                 conversation_id,
-                error: e,
+                error: e.clone(),
             });
+            TurnOutcome::Error(e)
         }
+    };
+
+    if outcome == TurnOutcome::Complete {
+        tokio::spawn(derive_title(app.clone(), conversation_id));
     }
+
+    bus.send(BusEvent::TurnFinished {
+        conversation_id,
+        outcome,
+    });
 }
 
 /// Status-driven turn loop. Each step reads state from the DB, transitions
@@ -832,8 +867,7 @@ pub(crate) async fn interrupt_conversation(
     conversation_id: i64,
     store: tauri::State<'_, Store>,
     registry: tauri::State<'_, ProviderRegistry>,
-    tasks: tauri::State<'_, ConversationTasks>,
-    bus: tauri::State<'_, EventBus>,
+    conversations: tauri::State<'_, Conversations>,
 ) -> Result<(), String> {
     // Resolve the provider module to check for graceful interrupt support
     let module = store
@@ -847,44 +881,22 @@ pub(crate) async fn interrupt_conversation(
 
     if let Some(module) = module.filter(|m| m.supports_interrupt()) {
         // Graceful: signal the provider, let the stream wind down naturally.
-        // Mark as interrupted so run_chat_stream sets the right final state.
-        tasks.mark_interrupted(conversation_id);
+        // Mark as interrupted so run_chat_stream emits TurnFinished::Interrupted.
+        conversations.with(conversation_id, |conv| conv.mark_interrupted());
 
         if let Err(e) = module.interrupt(conversation_id).await {
             tracing::warn!(conversation_id, error = %e, "graceful interrupt failed, falling back to abort");
-            tasks.abort(conversation_id);
-            store
-                .update_conversation_state(
-                    conversation_id,
-                    ConversationState::Inactive,
-                    Some(InactiveReason::Interrupted),
-                )
-                .map_err(|e| e.to_string())?;
-            bus.send(BusEvent::ConversationState {
-                conversation_id,
-                state: ConversationState::Inactive,
-                reason: Some(InactiveReason::Interrupted),
-            });
+            conversations.with(conversation_id, |conv| conv.abort());
         } else {
             tracing::info!(conversation_id, "graceful interrupt signal sent");
         }
     } else {
-        // No graceful interrupt — hard abort and set state immediately
-        store
-            .update_conversation_state(
-                conversation_id,
-                ConversationState::Inactive,
-                Some(InactiveReason::Interrupted),
-            )
-            .map_err(|e| e.to_string())?;
-        bus.send(BusEvent::ConversationState {
-            conversation_id,
-            state: ConversationState::Inactive,
-            reason: Some(InactiveReason::Interrupted),
+        // No graceful interrupt — hard abort. run_chat_stream will finalize.
+        conversations.with(conversation_id, |conv| {
+            conv.mark_interrupted();
+            conv.abort();
         });
-        if tasks.abort(conversation_id) {
-            tracing::info!(conversation_id, "conversation interrupted (hard abort)");
-        }
+        tracing::info!(conversation_id, "conversation interrupted (hard abort)");
     }
 
     Ok(())
@@ -893,44 +905,17 @@ pub(crate) async fn interrupt_conversation(
 #[tauri::command]
 pub(crate) fn unlatch_conversation(
     conversation_id: i64,
-    store: tauri::State<'_, Store>,
-    bus: tauri::State<'_, EventBus>,
+    conversations: tauri::State<'_, Conversations>,
 ) -> Result<(), String> {
-    let conv = store
-        .find_conversation(conversation_id)
-        .map_err(|e| e.to_string())?
-        .ok_or("conversation not found")?;
-
-    if conv.state == ConversationState::Inactive && conv.inactive_reason == Some(InactiveReason::Latch) {
-        store
-            .update_conversation_state(
-                conversation_id,
-                ConversationState::Inactive,
-                Some(InactiveReason::Stop),
-            )
-            .map_err(|e| e.to_string())?;
-
-        bus.send(BusEvent::ConversationState {
-            conversation_id,
-            state: ConversationState::Inactive,
-            reason: Some(InactiveReason::Stop),
-        });
-    }
-
+    conversations.with(conversation_id, |conv| conv.unlatch());
     Ok(())
 }
 
 #[tauri::command]
-pub(crate) fn unlatch_all(store: tauri::State<'_, Store>) -> Result<u64, String> {
-    let conn_result = store.with_conn(|conn| {
-        let count = conn.execute(
-            "UPDATE conversations SET inactive_reason = 'stop'
-             WHERE state = 'inactive' AND inactive_reason = 'latch'",
-            [],
-        )?;
-        Ok(count as u64)
-    });
-    conn_result.map_err(|e| e.to_string())
+pub(crate) fn unlatch_all(
+    conversations: tauri::State<'_, Conversations>,
+) -> Result<u64, String> {
+    Ok(conversations.unlatch_all())
 }
 
 /// Promote a saved draft to a user message and optionally resume the
@@ -942,12 +927,13 @@ pub(crate) async fn promote_draft(
     conversation_id: i64,
     resume_conversation: bool,
     store: tauri::State<'_, Store>,
-    tasks: tauri::State<'_, ConversationTasks>,
+    conversations: tauri::State<'_, Conversations>,
     bus: tauri::State<'_, EventBus>,
 ) -> Result<i64, String> {
     tracing::info!(conversation_id, resume_conversation, "promoting draft");
 
-    if tasks.is_active(conversation_id) {
+    let is_active = conversations.with(conversation_id, |conv| conv.is_active());
+    if is_active {
         return Err("conversation is already active".into());
     }
 
@@ -967,19 +953,10 @@ pub(crate) async fn promote_draft(
     auto_title_if_first_message(&store, &bus, conversation_id, user_msg_id);
 
     if resume_conversation {
-        // Activate conversation and spawn stream task
-        store
-            .update_conversation_state(conversation_id, ConversationState::Active, None)
-            .map_err(|e| e.to_string())?;
-
-        bus.send(BusEvent::ConversationState {
-            conversation_id,
-            state: ConversationState::Active,
-            reason: None,
-        });
-
         let handle = tokio::spawn(run_chat_stream(app, conversation_id));
-        tasks.register(conversation_id, handle.abort_handle());
+        conversations.with(conversation_id, |conv| {
+            conv.register_stream(handle.abort_handle());
+        });
     }
 
     Ok(user_msg_id)
@@ -993,12 +970,13 @@ pub(crate) async fn append_user_message(
     conversation_id: i64,
     blocks: Vec<InputBlock>,
     store: tauri::State<'_, Store>,
-    tasks: tauri::State<'_, ConversationTasks>,
+    conversations: tauri::State<'_, Conversations>,
     bus: tauri::State<'_, EventBus>,
 ) -> Result<i64, String> {
     tracing::info!(conversation_id, block_count = blocks.len(), "direct message append");
 
-    if tasks.is_active(conversation_id) {
+    let is_active = conversations.with(conversation_id, |conv| conv.is_active());
+    if is_active {
         return Err("conversation is already active".into());
     }
 
@@ -1017,19 +995,10 @@ pub(crate) async fn append_user_message(
 
     auto_title_if_first_message(&store, &bus, conversation_id, user_msg_id);
 
-    // Activate and stream
-    store
-        .update_conversation_state(conversation_id, ConversationState::Active, None)
-        .map_err(|e| e.to_string())?;
-
-    bus.send(BusEvent::ConversationState {
-        conversation_id,
-        state: ConversationState::Active,
-        reason: None,
-    });
-
     let handle = tokio::spawn(run_chat_stream(app, conversation_id));
-    tasks.register(conversation_id, handle.abort_handle());
+    conversations.with(conversation_id, |conv| {
+        conv.register_stream(handle.abort_handle());
+    });
 
     Ok(user_msg_id)
 }

@@ -270,3 +270,30 @@ The **team lead or a dedicated merger agent** is responsible for merging worktre
 ### Worktree Storage
 
 `$XDG_DATA_HOME/ronna/worktrees/<project-hash>/<session-name>/` (via the `Platform` trait, Linux-only for now).
+
+### Actor Model
+
+Every runtime concern is an **entity** (actor) that owns its own state and behavior. No bags of free functions that pass IDs around — entities have methods and manage their lifecycle internally.
+
+- **Conversation** — the primary actor. Owns its turn lifecycle (start, interrupt, finalize), its CER instance (Deno process), and its execution state. The reactor dispatches events to conversations, not to free functions.
+- **CER (CodeExecutionRuntime)** — per-conversation entity. Each conversation owns its own CER instance. No global shared pool. `conversation.execute_code(code)` delegates to its internal CER.
+- **Conversations** — the actor registry. A map of active conversation actors keyed by ID. Replaces ad-hoc HashMaps for tracking abort handles, interrupt flags, etc.
+
+The pattern: entities own their concerns, the bus carries intent, the reactor routes events to the right entity. Adding a new capability means adding a method to the entity, not another free function with a conversation_id parameter.
+
+### Reactive Event Pipeline (Lattice)
+
+All turn-system operations are **event-driven and reactive**. No imperative call chains.
+
+- **EventBus** — dual fan-out to frontend (IPC) and backend (broadcast). Events are typed variants on `BusEvent`.
+- **Reactor** — a background task that subscribes to the bus and wires reactive edges. It does not contain business logic — it dispatches to entity methods.
+- **Event flow**: `TurnRequested → start stream → TurnFinished → finalization`. `CodeExecRequested → CER dispatch → CodeExecCompleted → TurnRequested`. Adding a new trigger (user message, code result, agent message) is just another event that emits `TurnRequested`.
+- **MCP** — pure stateless transport. Translates HTTP JSON-RPC into a DB row + bus event. Does not know what happens after.
+
+### Code Execution Runtime
+
+Deno-based code execution is **pure compute** — the Deno process has no direct filesystem access. All host interaction (fs, shell, store, http) goes through the SDK proxy, which routes back to Rust. Ronna mediates all access.
+
+- Code must return a JSON-serializable value. The harness wraps returns through `JSON.stringify()`.
+- Results are stored in `code_executions` table. Status is derived from data: `exit_code IS NULL` = pending, `= 0` = success, `> 0` = failed. No status column.
+- A message is created pointing to the CE row. The message carries `delivered_at` for crash-recovery redelivery tracking.
