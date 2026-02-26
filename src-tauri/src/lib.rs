@@ -9,6 +9,7 @@ pub mod context;
 pub mod lattice;
 pub mod llm;
 pub mod project;
+pub mod reactive;
 pub mod runtime;
 pub mod sandbox;
 pub mod session;
