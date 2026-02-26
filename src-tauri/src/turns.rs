@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use tokio::task::AbortHandle;
 
@@ -10,6 +10,8 @@ use crate::chat::{
     self, BusEvent, InputBlock, MessageStatus, StreamUsage, TurnOutcome,
 };
 use crate::llm::{self, ProviderRegistry};
+use crate::reactive;
+use crate::reactivity::{create_signal, ReadSignal, WriteSignal};
 use crate::runtime::{self, DenoRuntime, proxy::AppProxyHandler};
 use crate::store::Store;
 
@@ -138,28 +140,27 @@ macro_rules! register_actors {
 
 // ─── ConversationActor ───────────────────────────────────────────────────────
 
-/// The primary per-conversation actor. Owns the turn lifecycle: stream
-/// handle, latch. Handles intent events from IPC and lifecycle events
-/// from the reactive pipeline.
+/// The primary per-conversation actor. A thin event handler that mutates
+/// data — the reactive scheduler (spawned alongside) watches data changes
+/// and drives turns automatically.
 struct ConversationActor {
     id: i64,
     app: tauri::AppHandle,
     mailbox: tokio::sync::mpsc::UnboundedReceiver<BusEvent>,
-    abort_handle: Option<AbortHandle>,
-    latched: bool,
-    deno: Option<DenoRuntime>,
+    write_latched: WriteSignal<bool>,
+    abort_handle: Arc<Mutex<Option<AbortHandle>>>,
 }
 
 impl ConversationActor {
     async fn run(mut self) {
         tracing::info!(conversation_id = self.id, "conversation actor started");
         while let Some(event) = self.mailbox.recv().await {
-            self.handle(event).await;
+            self.handle(event);
         }
         tracing::info!(conversation_id = self.id, "conversation actor stopped");
     }
 
-    async fn handle(&mut self, event: BusEvent) {
+    fn handle(&mut self, event: BusEvent) {
         match event {
             BusEvent::DraftPromoted { .. } => self.handle_draft_promoted(),
             BusEvent::MessageAppended { blocks, .. } => self.handle_message_appended(blocks),
@@ -167,78 +168,15 @@ impl ConversationActor {
             BusEvent::UnlatchRequested { .. } | BusEvent::UnlatchAll { .. } => {
                 self.handle_unlatch();
             }
-            BusEvent::TurnFinished { outcome, .. } => {
-                self.handle_turn_finished(outcome).await;
-            }
-            BusEvent::CodeExecRequested { exec_id, .. } => {
-                self.handle_code_exec_requested(exec_id);
-            }
-            BusEvent::CodeExecCompleted { exec_id, .. } => {
-                self.handle_code_exec_completed(exec_id);
-            }
             _ => {}
         }
     }
 
-    // ── Turn lifecycle ──────────────────────────────────────────────────
-
-    /// Spawn the stream task and a completion watcher. The watcher awaits
-    /// the stream's JoinHandle and maps its result to a TurnOutcome,
-    /// emitting TurnFinished on the bus. If the task is aborted (interrupt),
-    /// the watcher detects cancellation automatically.
-    fn start_turn(&mut self) {
-        if self.abort_handle.is_some() {
-            tracing::warn!(conversation_id = self.id, "start_turn: turn already active");
-            return;
-        }
-
-        let app = self.app.clone();
-        let conv_id = self.id;
-        let join = tokio::spawn(async move {
-            run_chat_stream_inner(&app, conv_id).await
-        });
-        self.abort_handle = Some(join.abort_handle());
-
-        let app = self.app.clone();
-        tokio::spawn(async move {
-            let bus = app.state::<EventBus>();
-            let outcome = match join.await {
-                Ok(Ok(stop_reason)) => match stop_reason {
-                    Some(llm::types::StopReason::EndTurn) | None => TurnOutcome::Complete,
-                    Some(llm::types::StopReason::MaxTokens) => {
-                        bus.send(BusEvent::StreamError {
-                            conversation_id: conv_id,
-                            error: "Context window limit reached".into(),
-                        });
-                        TurnOutcome::MaxTokens
-                    }
-                    Some(llm::types::StopReason::ToolUse) => TurnOutcome::ToolUse,
-                },
-                Ok(Err(e)) => {
-                    tracing::error!(conversation_id = conv_id, error = %e, "turn failed");
-                    bus.send(BusEvent::StreamError {
-                        conversation_id: conv_id,
-                        error: e.clone(),
-                    });
-                    TurnOutcome::Error(e)
-                }
-                Err(e) if e.is_cancelled() => TurnOutcome::Interrupted,
-                Err(e) => {
-                    let msg = e.to_string();
-                    tracing::error!(conversation_id = conv_id, error = %msg, "turn panicked");
-                    TurnOutcome::Error(msg)
-                }
-            };
-            bus.send(BusEvent::TurnFinished {
-                conversation_id: conv_id,
-                outcome,
-            });
-        });
-    }
-
     // ── Event handlers ──────────────────────────────────────────────────
+    // Each handler mutates data (store + signals). The reactive scheduler
+    // detects the change and acts — no imperative start_turn() calls.
 
-    fn handle_draft_promoted(&mut self) {
+    fn handle_draft_promoted(&self) {
         let store = self.app.state::<Store>();
         let bus = self.app.state::<EventBus>();
 
@@ -258,10 +196,9 @@ impl ConversationActor {
             conversation_id: self.id,
             message_id,
         });
-        self.start_turn();
     }
 
-    fn handle_message_appended(&mut self, blocks: Vec<InputBlock>) {
+    fn handle_message_appended(&self, blocks: Vec<InputBlock>) {
         let store = self.app.state::<Store>();
         let bus = self.app.state::<EventBus>();
 
@@ -281,224 +218,286 @@ impl ConversationActor {
             conversation_id: self.id,
             message_id,
         });
-        self.start_turn();
     }
 
-    fn handle_interrupt(&mut self) {
-        if let Some(handle) = self.abort_handle.take() {
+    fn handle_interrupt(&self) {
+        if let Some(handle) = self.abort_handle.lock().unwrap().take() {
             handle.abort();
             tracing::info!(conversation_id = self.id, "turn interrupted");
         }
     }
 
     fn handle_unlatch(&mut self) {
-        if !self.latched {
-            return;
-        }
-        self.latched = false;
+        self.write_latched.set(false);
+        tracing::info!(conversation_id = self.id, "unlatched");
+    }
+}
 
-        let store = self.app.state::<Store>();
-        let has_undelivered = store
-            .find_undelivered_user_messages(self.id)
-            .unwrap_or(false);
+// ─── Reactive scheduler ─────────────────────────────────────────────────────
 
-        if has_undelivered {
-            tracing::info!(conversation_id = self.id, "unlatched with undelivered messages, resuming turn");
-            self.start_turn();
-        } else {
-            tracing::info!(conversation_id = self.id, "unlatched");
+/// Always-running scheduler for a single conversation. Watches data (latch
+/// state, DB changes) via the reactive system and drives turns + code
+/// execution automatically — no imperative kickoff.
+async fn run_scheduler(
+    conv_id: i64,
+    app: tauri::AppHandle,
+    read_latched: ReadSignal<bool>,
+    abort_handle: Arc<Mutex<Option<AbortHandle>>>,
+) {
+    let store = app.state::<Store>();
+    let db_changes = store.changes.clone();
+    let (read_active, write_active) = create_signal(false);
+    let mut deno: Option<DenoRuntime> = None;
+
+    reactive! {
+        let latched = read_latched.get();
+        let active = read_active.get();
+        db_changes.react();
+
+        if !latched && !active {
+            run_pending_code(conv_id, &app, &mut deno).await;
+            schedule_turn(conv_id, &app, &abort_handle, &write_active);
         }
     }
+}
 
-    async fn handle_turn_finished(&mut self, outcome: TurnOutcome) {
-        self.abort_handle = None;
+/// Run all pending code executions, persist results, and insert a result
+/// message. The DB write wakes the scheduler on the next iteration, which
+/// then sees undelivered messages and starts a turn.
+async fn run_pending_code(
+    conv_id: i64,
+    app: &tauri::AppHandle,
+    deno: &mut Option<DenoRuntime>,
+) {
+    let store = app.state::<Store>();
+    let bus = app.state::<EventBus>();
 
-        match outcome {
-            TurnOutcome::Interrupted => self.finalize_interrupted_message(),
-            TurnOutcome::ToolUse => self.execute_pending_code().await,
-            _ => {}
-        }
+    let pending = match store.find_pending_executions(conv_id) {
+        Ok(p) if !p.is_empty() => p,
+        _ => return,
+    };
 
-        tracing::info!(conversation_id = self.id, ?outcome, "turn finished");
-    }
-
-    /// Clean up a partial assistant message left by an interrupted turn.
-    /// Marks it complete and emits StreamDone so the frontend cleans up.
-    fn finalize_interrupted_message(&self) {
-        let store = self.app.state::<Store>();
-        let bus = self.app.state::<EventBus>();
-
-        let messages = match store.list_messages(self.id) {
-            Ok(m) => m,
-            Err(_) => return,
-        };
-
-        let last = match messages.last() {
-            Some(m)
-                if m.role == chat::MessageRole::Assistant
-                    && m.status != chat::MessageStatus::Complete =>
-            {
-                m
+    if deno.is_none() {
+        let harness = runtime::harness_path(app);
+        match DenoRuntime::spawn(&harness) {
+            Ok(rt) => {
+                tracing::info!(conversation_id = conv_id, "spawned deno runtime");
+                *deno = Some(rt);
             }
-            _ => return,
-        };
-
-        let (seq, ts) = bus.next_seq();
-        let _ = store.update_message_status(
-            last.id,
-            chat::MessageStatus::Complete,
-            seq as i64,
-            ts as i64,
-        );
-        bus.send(BusEvent::MessageStatus {
-            conversation_id: self.id,
-            message_id: last.id,
-            status: chat::MessageStatus::Complete,
-        });
-        bus.send(BusEvent::StreamDone {
-            conversation_id: self.id,
-            message_id: last.id,
-            usage: None,
-        });
-    }
-
-    // ── Code execution ──────────────────────────────────────────────────
-
-    fn handle_code_exec_requested(&self, exec_id: i64) {
-        tracing::debug!(conversation_id = self.id, exec_id, "code exec queued");
-    }
-
-    fn handle_code_exec_completed(&self, exec_id: i64) {
-        tracing::debug!(conversation_id = self.id, exec_id, "code exec completed");
-    }
-
-    /// Run all pending code executions for this conversation, persist
-    /// results, create a result message, and start a new turn.
-    async fn execute_pending_code(&mut self) {
-        let store = self.app.state::<Store>();
-        let bus = self.app.state::<EventBus>();
-
-        let pending = match store.find_pending_executions(self.id) {
-            Ok(p) => p,
             Err(e) => {
-                tracing::error!(conversation_id = self.id, error = %e, "failed to load pending executions");
+                tracing::error!(conversation_id = conv_id, error = %e, "failed to spawn deno runtime");
                 return;
             }
-        };
-
-        if pending.is_empty() {
-            tracing::warn!(conversation_id = self.id, "tool_use turn but no pending executions");
-            return;
         }
+    }
+    let rt = deno.as_mut().unwrap();
 
-        // Lazily spawn the Deno runtime. Direct field access avoids
-        // borrowing all of `self` so we can use `self.app` in parallel.
-        if self.deno.is_none() {
-            let harness = runtime::harness_path(&self.app);
-            match DenoRuntime::spawn(&harness) {
-                Ok(rt) => {
-                    tracing::info!(conversation_id = self.id, "spawned deno runtime");
-                    self.deno = Some(rt);
-                }
-                Err(e) => {
-                    tracing::error!(conversation_id = self.id, error = %e, "failed to spawn deno runtime");
-                    return;
-                }
+    let mut results = Vec::with_capacity(pending.len());
+
+    for exec in &pending {
+        tracing::info!(conversation_id = conv_id, exec_id = exec.id, "executing code");
+        let proxy = AppProxyHandler::new(&store, conv_id);
+        let exec_id_str = exec.id.to_string();
+        let result = rt.execute(&exec_id_str, &exec.code, &proxy).await;
+
+        match &result {
+            Ok(r) => {
+                let exit_code = if r.ok { 0 } else { 1 };
+                let result_json = serde_json::to_string(&r.value).ok();
+                let _ = store.complete_code_execution(
+                    exec.id,
+                    exit_code,
+                    result_json.as_deref(),
+                    r.error.as_deref(),
+                );
             }
-        }
-        let rt = self.deno.as_mut().unwrap();
-
-        let mut results = Vec::with_capacity(pending.len());
-
-        for exec in &pending {
-            tracing::info!(conversation_id = self.id, exec_id = exec.id, "executing code");
-            let proxy = AppProxyHandler::new(&store, self.id);
-            let exec_id_str = exec.id.to_string();
-            let result = rt.execute(&exec_id_str, &exec.code, &proxy).await;
-
-            match &result {
-                Ok(r) => {
-                    let exit_code = if r.ok { 0 } else { 1 };
-                    let result_json = serde_json::to_string(&r.value).ok();
-                    let _ = store.complete_code_execution(
-                        exec.id,
-                        exit_code,
-                        result_json.as_deref(),
-                        r.error.as_deref(),
-                    );
-                }
-                Err(e) => {
-                    let _ = store.complete_code_execution(
-                        exec.id,
-                        1,
-                        None,
-                        Some(&e.to_string()),
-                    );
-                }
-            }
-
-            bus.send(BusEvent::CodeExecCompleted {
-                conversation_id: self.id,
-                exec_id: exec.id,
-            });
-
-            let text = match result {
-                Ok(r) if r.ok => {
-                    format!("[Code execution completed]\nResult: {}", r.value)
-                }
-                Ok(r) => {
-                    let err = r.error.unwrap_or_default();
-                    format!("[Code execution failed]\nError: {err}\nPartial output: {}", r.value)
-                }
-                Err(e) => {
-                    format!("[Code execution error]\n{e}")
-                }
-            };
-            results.push(text);
-        }
-
-        let combined = results.join("\n\n---\n\n");
-        let message_id = match store.insert_message(self.id, "user", &combined) {
-            Ok(id) => id,
             Err(e) => {
-                tracing::error!(conversation_id = self.id, error = %e, "failed to insert code result message");
-                return;
+                let _ = store.complete_code_execution(exec.id, 1, None, Some(&e.to_string()));
             }
-        };
+        }
 
-        bus.send(BusEvent::MessageCreated {
-            conversation_id: self.id,
-            message_id,
+        bus.send(BusEvent::CodeExecCompleted {
+            conversation_id: conv_id,
+            exec_id: exec.id,
         });
 
-        tracing::info!(
-            conversation_id = self.id,
-            exec_count = pending.len(),
-            "code execution complete, starting next turn"
-        );
-        self.start_turn();
+        let text = match result {
+            Ok(r) if r.ok => {
+                format!("[Code execution completed]\nResult: {}", r.value)
+            }
+            Ok(r) => {
+                let err = r.error.unwrap_or_default();
+                format!("[Code execution failed]\nError: {err}\nPartial output: {}", r.value)
+            }
+            Err(e) => {
+                format!("[Code execution error]\n{e}")
+            }
+        };
+        results.push(text);
     }
+
+    let combined = results.join("\n\n---\n\n");
+    let message_id = match store.insert_message(conv_id, "user", &combined) {
+        Ok(id) => id,
+        Err(e) => {
+            tracing::error!(conversation_id = conv_id, error = %e, "failed to insert code result message");
+            return;
+        }
+    };
+
+    bus.send(BusEvent::MessageCreated {
+        conversation_id: conv_id,
+        message_id,
+    });
+
+    tracing::info!(
+        conversation_id = conv_id,
+        exec_count = pending.len(),
+        "code execution complete"
+    );
+}
+
+/// If there are undelivered messages, spawn a turn and a completion watcher.
+fn schedule_turn(
+    conv_id: i64,
+    app: &tauri::AppHandle,
+    abort_handle: &Arc<Mutex<Option<AbortHandle>>>,
+    write_active: &WriteSignal<bool>,
+) {
+    let store = app.state::<Store>();
+
+    let has_work = store
+        .find_undelivered_user_messages(conv_id)
+        .unwrap_or(false);
+    if !has_work {
+        return;
+    }
+
+    write_active.set(true);
+
+    let app = app.clone();
+    let join = tokio::spawn({
+        let app = app.clone();
+        async move { run_chat_stream_inner(&app, conv_id).await }
+    });
+    *abort_handle.lock().unwrap() = Some(join.abort_handle());
+
+    let write_active = write_active.clone();
+    let abort_clone = abort_handle.clone();
+    tokio::spawn(async move {
+        let bus = app.state::<EventBus>();
+        let outcome = match join.await {
+            Ok(Ok(stop_reason)) => match stop_reason {
+                Some(llm::types::StopReason::EndTurn) | None => TurnOutcome::Complete,
+                Some(llm::types::StopReason::MaxTokens) => {
+                    bus.send(BusEvent::StreamError {
+                        conversation_id: conv_id,
+                        error: "Context window limit reached".into(),
+                    });
+                    TurnOutcome::MaxTokens
+                }
+                Some(llm::types::StopReason::ToolUse) => TurnOutcome::ToolUse,
+            },
+            Ok(Err(e)) => {
+                tracing::error!(conversation_id = conv_id, error = %e, "turn failed");
+                bus.send(BusEvent::StreamError {
+                    conversation_id: conv_id,
+                    error: e.clone(),
+                });
+                TurnOutcome::Error(e)
+            }
+            Err(e) if e.is_cancelled() => {
+                finalize_interrupted_message(&app, conv_id);
+                TurnOutcome::Interrupted
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                tracing::error!(conversation_id = conv_id, error = %msg, "turn panicked");
+                TurnOutcome::Error(msg)
+            }
+        };
+
+        *abort_clone.lock().unwrap() = None;
+        bus.send(BusEvent::TurnFinished {
+            conversation_id: conv_id,
+            outcome,
+        });
+        write_active.set(false);
+
+        tracing::info!(conversation_id = conv_id, "turn finished");
+    });
+}
+
+/// Clean up a partial assistant message left by an interrupted turn.
+fn finalize_interrupted_message(app: &tauri::AppHandle, conv_id: i64) {
+    let store = app.state::<Store>();
+    let bus = app.state::<EventBus>();
+
+    let messages = match store.list_messages(conv_id) {
+        Ok(m) => m,
+        Err(_) => return,
+    };
+
+    let last = match messages.last() {
+        Some(m)
+            if m.role == chat::MessageRole::Assistant
+                && m.status != chat::MessageStatus::Complete =>
+        {
+            m
+        }
+        _ => return,
+    };
+
+    let (seq, ts) = bus.next_seq();
+    let _ = store.update_message_status(
+        last.id,
+        chat::MessageStatus::Complete,
+        seq as i64,
+        ts as i64,
+    );
+    bus.send(BusEvent::MessageStatus {
+        conversation_id: conv_id,
+        message_id: last.id,
+        status: chat::MessageStatus::Complete,
+    });
+    bus.send(BusEvent::StreamDone {
+        conversation_id: conv_id,
+        message_id: last.id,
+        usage: None,
+    });
 }
 
 impl PerConversationActor for ConversationActor {
     fn spawn(id: i64, app: tauri::AppHandle) -> tokio::sync::mpsc::UnboundedSender<BusEvent> {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        let actor = Self {
+        let (read_latched, write_latched) = create_signal(true);
+        let abort_handle: Arc<Mutex<Option<AbortHandle>>> = Arc::new(Mutex::new(None));
+
+        let scheduler = tokio::spawn(run_scheduler(
+            id,
+            app.clone(),
+            read_latched,
+            abort_handle.clone(),
+        ));
+
+        let actor = ConversationActor {
             id,
             app,
             mailbox: rx,
-            abort_handle: None,
-            latched: true,
-            deno: None,
+            write_latched,
+            abort_handle,
         };
-        tokio::spawn(actor.run());
+        tokio::spawn(async move {
+            actor.run().await;
+            scheduler.abort();
+        });
+
         tx
     }
 
     handles![
         DraftPromoted, MessageAppended, InterruptRequested,
-        UnlatchRequested, UnlatchAll, TurnFinished,
-        CodeExecRequested, CodeExecCompleted,
+        UnlatchRequested, UnlatchAll,
     ];
 }
 

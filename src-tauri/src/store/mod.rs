@@ -14,6 +14,7 @@ use crate::chat::{
 };
 use crate::llm::types::MessageContent;
 use crate::project::tracked::TrackedProject;
+use crate::reactivity::DeferSignal;
 use crate::session::types::{SessionConfig, SessionId, SessionRow};
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -52,6 +53,9 @@ pub enum StoreError {
 #[derive(Clone)]
 pub struct Store {
     conn: Arc<Mutex<Connection>>,
+    /// Fires whenever a relevant table changes (messages, chat_messages,
+    /// code_executions). Backed by rusqlite's `update_hook`.
+    pub changes: DeferSignal,
 }
 
 impl Store {
@@ -75,8 +79,20 @@ impl Store {
 
         migrations::run(&conn)?;
 
+        let changes = DeferSignal::new(|trigger| {
+            conn.update_hook(Some(
+                move |_: rusqlite::hooks::Action, _: &str, table: &str, _: i64| {
+                    match table {
+                        "messages" | "chat_messages" | "code_executions" => trigger(),
+                        _ => {}
+                    }
+                },
+            ));
+        });
+
         let store = Self {
             conn: Arc::new(Mutex::new(conn)),
+            changes,
         };
 
         if let Some(dir) = config_dir {

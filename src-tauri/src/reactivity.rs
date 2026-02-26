@@ -191,7 +191,7 @@ macro_rules! reactive {
             let scope = ::std::sync::Arc::new(::tokio::sync::Notify::new());
             // Run the body with scope tracking. Every .get() / .react()
             // subscribes this scope's Notify on the signal's subscriber list.
-            $crate::reactive::SCOPE
+            $crate::reactivity::SCOPE
                 .scope(::std::sync::Arc::clone(&scope), async {
                     $($body)*
                 })
