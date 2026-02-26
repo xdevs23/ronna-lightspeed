@@ -275,8 +275,8 @@ The **team lead or a dedicated merger agent** is responsible for merging worktre
 
 Every runtime concern is an **entity** (actor) that owns its own state and behavior. No bags of free functions that pass IDs around — entities have methods and manage their lifecycle internally.
 
-- **Conversation** — the primary actor. A long-lived tokio task with its own mailbox (`mpsc` channel). Owns its turn lifecycle, its Deno runtime, its stream handle, its latch — everything. Processes events sequentially from its mailbox, so no mutexes needed. The conversation is fully self-contained.
-- **CER (CodeExecutionRuntime)** — per-conversation entity. Each conversation owns its own Deno process. No global shared pool. The conversation executes code directly on its own runtime.
+- **ConversationActor** — a thin event handler. Receives mailbox events (DraftPromoted, MessageAppended, InterruptRequested, Unlatch) and mutates data (DB writes, signal updates). Does NOT drive turns — that's the scheduler's job. Processes events sequentially from its mailbox, so no mutexes needed for internal state.
+- **Reactive scheduler** — a per-conversation `reactive!` loop spawned alongside the actor. Watches data (latch signal, turn-active signal, SQLite changes) and drives turns + code execution automatically. Owns the Deno runtime and abort handle. See "Reactive Scheduler" below.
 - **No global conversation registry.** No `HashMap<i64, Conversation>` behind a `Mutex`. No `with()` accessor. The reactor maintains a lightweight routing table (`HashMap<i64, Sender>`) to dispatch events to the right mailbox. This is internal to the reactor, not a shared global.
 
 ### IPC = Pure Intent
@@ -288,17 +288,83 @@ Tauri IPC commands are **dumb pipes**. They translate frontend actions into bus 
 - `interrupt_conversation` → `bus.send(InterruptRequested { conversation_id })`
 - `unlatch_conversation` → `bus.send(UnlatchRequested { conversation_id })`
 
-The frontend sends **intent**, not **actions**. The conversation actor handles everything else — DB operations, stream management, event emission. The IPC layer never touches the conversation actor directly.
+The frontend sends **intent**, not **actions**. The conversation actor handles the DB mutations. The scheduler reacts to the data change and drives the turn. The IPC layer never touches actors or schedulers directly.
 
 ### Reactive Event Pipeline (Lattice)
 
-All turn-system operations are **event-driven and reactive**. No imperative call chains.
+The event pipeline has two layers: events for intent propagation, and data-driven reactivity for scheduling.
 
-- **EventBus** — dual fan-out to frontend (IPC) and backend (broadcast). Events are typed variants on `BusEvent`.
+- **EventBus** — dual fan-out to frontend (IPC) and backend (broadcast). Events are typed variants on `BusEvent`. Used for intent (DraftPromoted, InterruptRequested) and notifications (TurnFinished, StreamDone).
 - **Reactor** — subscribes to the bus, routes events to conversation mailboxes by `conversation_id`. Spawns conversation actors on first event. Does not contain business logic — it dispatches.
-- **Conversation event loop** — each conversation processes events sequentially: DraftPromoted → promote in store, emit MessageCreated, start stream. InterruptRequested → abort stream. CodeExecRequested → run code. TurnFinished → handle outcome, maybe emit CodeExecRequested or idle.
-- **Event flow**: `DraftPromoted → conversation promotes + starts stream → TurnFinished → conversation handles outcome`. `CodeExecRequested → conversation runs code → CodeExecCompleted → conversation restarts stream`. Adding a new trigger is just another event variant.
+- **ConversationActor event loop** — processes mailbox events sequentially. Handlers mutate data: promote draft in DB, insert user message, set latch signal, abort turn via shared handle. Handlers **never** start turns, spawn tasks, or call scheduling logic.
+- **Reactive scheduler** — watches data changes, not events. When the DB changes (via SQLite `update_hook`), the scheduler wakes, checks for work (undelivered messages, pending code executions), and acts. See "Reactive Scheduler" below.
+- **Data flow**: `DraftPromoted → actor promotes draft in DB → SQLite hook fires → scheduler wakes → sees undelivered messages → starts turn`. The actor and scheduler are decoupled — the actor writes data, the scheduler reads it.
 - **MCP** — pure stateless transport. Translates HTTP JSON-RPC into a DB row + bus event. Does not know what happens after.
+
+### Reactive Scheduler — Data-Driven Turn Lifecycle
+
+The turn system is **always running**. There is no imperative `start_turn()` — the scheduler watches data and acts when conditions align.
+
+#### The problem with imperative turn kickoff
+
+The old design had `start_turn()` called from event handlers: `handle_draft_promoted`, `handle_message_appended`, `handle_unlatch`, `execute_pending_code`. Each call site was a potential bug — miss one and turns silently stop. Adding new triggers required finding every call site. The unlatch handler had to check for crash-recovery messages and call `start_turn()` itself, mixing concerns.
+
+#### The reactive approach
+
+Inspired by Solid.js fine-grained reactivity. The scheduler is a `reactive!` loop that tracks dependencies and re-runs when any dependency changes:
+
+```rust
+reactive! {
+    let latched = read_latched.get();       // Signal<bool> — auto-tracked
+    let active = read_turn_active.get();    // Signal<bool> — auto-tracked
+    db_changes.react();                     // DeferSignal — explicit dependency
+
+    if !latched && !active {
+        run_pending_code(conv_id, &app, &mut deno).await;
+        schedule_turn(conv_id, &app, &abort_handle, &write_active);
+    }
+}
+```
+
+Three data sources, unconditionally tracked every iteration:
+1. **`latched: Signal<bool>`** — when true, the scheduler short-circuits (yields). Set to false by the unlatch handler.
+2. **`turn_active: Signal<bool>`** — when true, a turn is already running. Set to true when a turn spawns, set to false by the completion watcher.
+3. **`db_changes: DeferSignal`** — fires when SQLite's `update_hook` detects writes to `messages`, `chat_messages`, or `code_executions` tables.
+
+The scheduler doesn't care WHO wrote the data or WHY. It just sees the current state and decides what to do. Adding a new trigger is free — any code path that writes to the messages table automatically wakes the scheduler.
+
+#### Reactivity primitives (`src/reactivity.rs`)
+
+- **`Signal<T>`** via `create_signal(initial)` — returns `(ReadSignal<T>, WriteSignal<T>)`. The read side auto-tracks when called inside a `reactive!` body. The write side wakes all subscribers.
+- **`DeferSignal`** — for external change sources (SQLite hooks, timers, OS signals). Created with a setup closure that receives a trigger function. Call `.react()` inside `reactive!` to declare a dependency.
+- **`reactive!` macro** — infinite loop: run body with scope tracking → await any tracked dependency to fire → re-run. Uses `tokio::task_local` for scope propagation and `Weak<Notify>` subscriber lists for automatic cleanup.
+- **Module naming**: the module is `reactivity` (not `reactive`) because `reactive!` is a `#[macro_export]` macro at the crate root. Same-name module and macro cause resolution conflicts in Rust.
+
+#### SQLite `update_hook` bridge
+
+The `Store` has a `changes: DeferSignal` field wired to rusqlite's `update_hook`. The hook fires synchronously inside each SQL write operation. It calls the DeferSignal trigger, which wakes subscribers via `Notify::notify_one()` (stores a permit, so signals between the reactive body finishing and the await are not lost).
+
+The hook filters by table name — only `messages`, `chat_messages`, and `code_executions` trigger the signal. Title updates, config changes, etc. do not cause unnecessary scheduler wakeups.
+
+rusqlite requires the `hooks` feature for `update_hook`.
+
+#### Completion watcher
+
+When the scheduler starts a turn, it spawns a completion watcher task that:
+1. Awaits the turn's `JoinHandle`
+2. Maps the result to `TurnOutcome` (Complete, ToolUse, MaxTokens, Interrupted, Error)
+3. If interrupted: finalizes the partial assistant message (marks complete, emits StreamDone)
+4. Emits `TurnFinished` on the bus (for TitleActor and frontend)
+5. Clears the shared `AbortHandle`
+6. Sets `turn_active = false` — wakes the scheduler for the next iteration
+
+#### Architecture invariants
+
+- **Event handlers NEVER start turns.** They mutate data. The scheduler reacts.
+- **The scheduler NEVER processes events.** It reads data. The actor processes events.
+- **No imperative `start_turn()`.** If you find yourself writing one, the data model is wrong.
+- **All three deps are tracked unconditionally** — even when short-circuiting on latched or active. This ensures the scheduler wakes on ANY relevant change.
+- **Code execution is inline in the scheduler body** — it runs before checking for undelivered messages. The DB write from inserting the result message triggers the scheduler's next iteration, which sees the undelivered message and starts a turn.
 
 ### Code Execution Runtime
 
@@ -307,3 +373,4 @@ Deno-based code execution is **pure compute** — the Deno process has no direct
 - Code must return a JSON-serializable value. The harness wraps returns through `JSON.stringify()`.
 - Results are stored in `code_executions` table. Status is derived from data: `exit_code IS NULL` = pending, `= 0` = success, `> 0` = failed. No status column.
 - A message is created pointing to the CE row. The message carries `delivered_at` for crash-recovery redelivery tracking.
+- The Deno runtime is owned by the **reactive scheduler** (not the ConversationActor). It is lazily spawned on first code execution and killed when the scheduler task is aborted (actor shutdown).

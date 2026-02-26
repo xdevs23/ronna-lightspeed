@@ -41,8 +41,8 @@ As the project grows, more documentation will be added here. Always check what e
 A desktop app (Tauri) for orchestrating multiple AI coding agents that work together on software projects. Think Codex App meets Claude Code teammates, but multi-model, open, and opinionated.
 
 Key concepts:
-- **Actor model**: Every concern is an entity that owns its state and behavior. Conversations, CER, sessions — all actors with methods, not free functions with IDs
-- **Ronna Lattice**: Reactive event bus. Events carry intent, reactor routes to actors. No imperative call chains
+- **Actor model**: Every concern is an entity that owns its state and behavior. Actors handle events and mutate data. Reactive schedulers watch data and drive work. No imperative call chains
+- **Ronna Lattice**: Dual-layer pipeline. Events for intent propagation (IPC → bus → actor). Data-driven reactivity for scheduling (DB changes → scheduler → turns)
 - **Ronna Context**: Tool-retrieval based project knowledge (agents query, not prompt-stuffed)
 - **Ronna Sandbox**: Bubblewrap isolation per session, escalation model
 - **Session = Worktree**: Every session is a git worktree, never work on main
