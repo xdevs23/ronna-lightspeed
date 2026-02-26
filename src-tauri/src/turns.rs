@@ -10,6 +10,7 @@ use crate::chat::{
     self, BusEvent, InputBlock, MessageStatus, StreamUsage, TurnOutcome,
 };
 use crate::llm::{self, ProviderRegistry};
+use crate::runtime::{self, DenoRuntime, proxy::AppProxyHandler};
 use crate::store::Store;
 
 /// Global event bus — dual-fan-out to frontend (IPC) and backend (broadcast).
@@ -146,6 +147,7 @@ struct ConversationActor {
     mailbox: tokio::sync::mpsc::UnboundedReceiver<BusEvent>,
     abort_handle: Option<AbortHandle>,
     latched: bool,
+    deno: Option<DenoRuntime>,
 }
 
 impl ConversationActor {
@@ -165,12 +167,14 @@ impl ConversationActor {
             BusEvent::UnlatchRequested { .. } | BusEvent::UnlatchAll { .. } => {
                 self.handle_unlatch();
             }
-            BusEvent::TurnFinished { outcome, .. } => self.handle_turn_finished(outcome),
+            BusEvent::TurnFinished { outcome, .. } => {
+                self.handle_turn_finished(outcome).await;
+            }
             BusEvent::CodeExecRequested { exec_id, .. } => {
-                self.handle_code_exec_requested(exec_id).await;
+                self.handle_code_exec_requested(exec_id);
             }
             BusEvent::CodeExecCompleted { exec_id, .. } => {
-                self.handle_code_exec_completed(exec_id).await;
+                self.handle_code_exec_completed(exec_id);
             }
             _ => {}
         }
@@ -294,11 +298,13 @@ impl ConversationActor {
         }
     }
 
-    fn handle_turn_finished(&mut self, outcome: TurnOutcome) {
+    async fn handle_turn_finished(&mut self, outcome: TurnOutcome) {
         self.abort_handle = None;
 
-        if outcome == TurnOutcome::Interrupted {
-            self.finalize_interrupted_message();
+        match outcome {
+            TurnOutcome::Interrupted => self.finalize_interrupted_message(),
+            TurnOutcome::ToolUse => self.execute_pending_code().await,
+            _ => {}
         }
 
         tracing::info!(conversation_id = self.id, ?outcome, "turn finished");
@@ -344,14 +350,121 @@ impl ConversationActor {
         });
     }
 
-    // ── Code execution stubs ────────────────────────────────────────────
+    // ── Code execution ──────────────────────────────────────────────────
 
-    async fn handle_code_exec_requested(&mut self, exec_id: i64) {
-        tracing::info!(conversation_id = self.id, exec_id, "code exec requested (stub)");
+    fn handle_code_exec_requested(&self, exec_id: i64) {
+        tracing::debug!(conversation_id = self.id, exec_id, "code exec queued");
     }
 
-    async fn handle_code_exec_completed(&mut self, exec_id: i64) {
-        tracing::info!(conversation_id = self.id, exec_id, "code exec completed (stub)");
+    fn handle_code_exec_completed(&self, exec_id: i64) {
+        tracing::debug!(conversation_id = self.id, exec_id, "code exec completed");
+    }
+
+    /// Run all pending code executions for this conversation, persist
+    /// results, create a result message, and start a new turn.
+    async fn execute_pending_code(&mut self) {
+        let store = self.app.state::<Store>();
+        let bus = self.app.state::<EventBus>();
+
+        let pending = match store.find_pending_executions(self.id) {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::error!(conversation_id = self.id, error = %e, "failed to load pending executions");
+                return;
+            }
+        };
+
+        if pending.is_empty() {
+            tracing::warn!(conversation_id = self.id, "tool_use turn but no pending executions");
+            return;
+        }
+
+        // Lazily spawn the Deno runtime. Direct field access avoids
+        // borrowing all of `self` so we can use `self.app` in parallel.
+        if self.deno.is_none() {
+            let harness = runtime::harness_path(&self.app);
+            match DenoRuntime::spawn(&harness) {
+                Ok(rt) => {
+                    tracing::info!(conversation_id = self.id, "spawned deno runtime");
+                    self.deno = Some(rt);
+                }
+                Err(e) => {
+                    tracing::error!(conversation_id = self.id, error = %e, "failed to spawn deno runtime");
+                    return;
+                }
+            }
+        }
+        let rt = self.deno.as_mut().unwrap();
+
+        let mut results = Vec::with_capacity(pending.len());
+
+        for exec in &pending {
+            tracing::info!(conversation_id = self.id, exec_id = exec.id, "executing code");
+            let proxy = AppProxyHandler::new(&store, self.id);
+            let exec_id_str = exec.id.to_string();
+            let result = rt.execute(&exec_id_str, &exec.code, &proxy).await;
+
+            match &result {
+                Ok(r) => {
+                    let exit_code = if r.ok { 0 } else { 1 };
+                    let result_json = serde_json::to_string(&r.value).ok();
+                    let _ = store.complete_code_execution(
+                        exec.id,
+                        exit_code,
+                        result_json.as_deref(),
+                        r.error.as_deref(),
+                    );
+                }
+                Err(e) => {
+                    let _ = store.complete_code_execution(
+                        exec.id,
+                        1,
+                        None,
+                        Some(&e.to_string()),
+                    );
+                }
+            }
+
+            bus.send(BusEvent::CodeExecCompleted {
+                conversation_id: self.id,
+                exec_id: exec.id,
+            });
+
+            let text = match result {
+                Ok(r) if r.ok => {
+                    format!("[Code execution completed]\nResult: {}", r.value)
+                }
+                Ok(r) => {
+                    let err = r.error.unwrap_or_default();
+                    format!("[Code execution failed]\nError: {err}\nPartial output: {}", r.value)
+                }
+                Err(e) => {
+                    format!("[Code execution error]\n{e}")
+                }
+            };
+            results.push(text);
+        }
+
+        let combined = results.join("\n\n---\n\n");
+        let message_id = match store.insert_message(self.id, "user", &combined) {
+            Ok(id) => id,
+            Err(e) => {
+                tracing::error!(conversation_id = self.id, error = %e, "failed to insert code result message");
+                return;
+            }
+        };
+
+        bus.send(BusEvent::MessageCreated {
+            conversation_id: self.id,
+            message_id,
+        });
+
+        tracing::info!(
+            conversation_id = self.id,
+            exec_count = pending.len(),
+            "code execution complete, starting next turn"
+        );
+        self.start_turn();
     }
 }
 
@@ -364,6 +477,7 @@ impl PerConversationActor for ConversationActor {
             mailbox: rx,
             abort_handle: None,
             latched: true,
+            deno: None,
         };
         tokio::spawn(actor.run());
         tx

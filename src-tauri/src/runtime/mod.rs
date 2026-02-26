@@ -1,5 +1,4 @@
 pub mod mcp;
-pub mod pool;
 pub mod protocol;
 pub mod proxy;
 
@@ -218,38 +217,6 @@ pub fn harness_path_dev() -> PathBuf {
         .join("runtime")
 }
 
-/// Code Execution Runtime — the shared entry point for all code execution.
-/// Encapsulates the Deno runtime pool and the proxy handler's Store dependency.
-/// MCP, Tauri commands, and future providers all route through here.
-#[derive(Clone)]
-pub struct CodeExecutionRuntime {
-    pool: pool::RuntimePool,
-    store: crate::store::Store,
-}
-
-impl CodeExecutionRuntime {
-    pub fn new(pool: pool::RuntimePool, store: crate::store::Store) -> Self {
-        Self { pool, store }
-    }
-
-    pub async fn execute(
-        &self,
-        conversation_id: i64,
-        code: &str,
-    ) -> Result<ExecResult, RuntimeError> {
-        let mut rt = self.pool.acquire(conversation_id)?;
-        let proxy_handler = proxy::AppProxyHandler::new(&self.store, conversation_id);
-        let exec_id = uuid::Uuid::new_v4().to_string();
-        let result = rt.execute(&exec_id, code, &proxy_handler).await;
-        self.pool.release(conversation_id, rt);
-        result
-    }
-
-    pub fn remove(&self, conversation_id: i64) {
-        self.pool.remove(conversation_id);
-    }
-}
-
 #[derive(Debug, thiserror::Error)]
 pub enum RuntimeError {
     #[error("config: {0}")]
@@ -368,22 +335,4 @@ mod tests {
         assert_eq!(result.value, json!("test_value"));
     }
 
-    #[tokio::test]
-    async fn pool_acquire_release() {
-        let harness = harness_path_dev();
-        let pool = pool::RuntimePool::new(harness);
-
-        let mut rt = pool.acquire(999).unwrap();
-        let result = rt.execute("p1", "return 'pooled'", &TestProxy).await.unwrap();
-        assert_eq!(result.value, json!("pooled"));
-
-        pool.release(999, rt);
-
-        // Re-acquire same conversation — should reuse
-        let mut rt2 = pool.acquire(999).unwrap();
-        let result2 = rt2.execute("p2", "return 'reused'", &TestProxy).await.unwrap();
-        assert_eq!(result2.value, json!("reused"));
-
-        pool.remove(999);
-    }
 }

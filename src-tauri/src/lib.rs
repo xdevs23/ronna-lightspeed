@@ -27,7 +27,6 @@ use platform::Platform;
 use project::tracked::TrackedProject;
 use session::manager::SessionManager;
 use session::types::SessionInfo;
-use runtime::pool::RuntimePool;
 use store::{ProviderInstance, Store};
 use tauri::{Emitter, Manager};
 use turns::EventBus;
@@ -488,34 +487,6 @@ fn load_draft(
         .map_err(|e| e.to_string())
 }
 
-// --- Runtime commands ---
-
-#[derive(serde::Serialize)]
-struct CodeExecResult {
-    ok: bool,
-    value: serde_json::Value,
-    error: Option<String>,
-    console: Vec<serde_json::Value>,
-}
-
-#[tauri::command]
-async fn execute_agent_code(
-    conversation_id: i64,
-    code: String,
-    cer: tauri::State<'_, runtime::CodeExecutionRuntime>,
-) -> Result<CodeExecResult, String> {
-    let exec = cer.execute(conversation_id, &code)
-        .await
-        .map_err(|e| e.to_string())?;
-
-    Ok(CodeExecResult {
-        ok: exec.ok,
-        value: exec.value,
-        error: exec.error,
-        console: vec![],
-    })
-}
-
 // --- Git commands ---
 
 #[tauri::command]
@@ -572,9 +543,6 @@ pub fn run() {
 
             let manager = SessionManager::load(&store);
 
-            let runtime_pool = RuntimePool::new(runtime::harness_path(app.handle()));
-            let cer = runtime::CodeExecutionRuntime::new(runtime_pool, store.clone());
-
             let (mcp_server, mcp_listener) = runtime::mcp::McpServer::bind()
                 .expect("failed to bind MCP server");
 
@@ -588,7 +556,6 @@ pub fn run() {
             app.manage(registry);
             app.manage(manager);
             app.manage(EventBus::new());
-            app.manage(cer);
             app.manage(mcp_server.clone());
 
             mcp_server.set_app(app.handle().clone());
@@ -642,7 +609,6 @@ pub fn run() {
             turns::interrupt_conversation,
             turns::unlatch_conversation,
             turns::unlatch_all,
-            execute_agent_code,
             turns::subscribe_event_bus,
             log_frontend,
         ])
