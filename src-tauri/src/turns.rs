@@ -292,8 +292,20 @@ impl ConversationActor {
     }
 
     fn handle_unlatch(&mut self) {
-        if self.latched {
-            self.latched = false;
+        if !self.latched {
+            return;
+        }
+        self.latched = false;
+
+        let store = self.app.state::<Store>();
+        let has_undelivered = store
+            .find_undelivered_user_messages(self.id)
+            .unwrap_or(false);
+
+        if has_undelivered {
+            tracing::info!(conversation_id = self.id, "unlatched with undelivered messages, resuming turn");
+            self.start_turn();
+        } else {
             tracing::info!(conversation_id = self.id, "unlatched");
         }
     }
@@ -886,6 +898,10 @@ async fn run_chat_stream_inner(
             sid,
         );
     }
+
+    // --- Mark all messages as delivered to the provider ---
+    let delivered_ids: Vec<i64> = db_messages.iter().map(|m| m.id).collect();
+    let _ = store.mark_messages_delivered(&delivered_ids);
 
     // --- User message: sending → sent ---
     if is_user_staged {

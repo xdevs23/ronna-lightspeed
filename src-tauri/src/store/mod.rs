@@ -1351,6 +1351,37 @@ impl Store {
         let rows = stmt.query_map(params![conversation_id], row_to_code_execution)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
+
+    /// Mark a set of messages as delivered to the provider.
+    pub fn mark_messages_delivered(&self, message_ids: &[i64]) -> Result<(), StoreError> {
+        let conn = self.conn()?;
+        let now = chrono::Utc::now().to_rfc3339();
+        for &id in message_ids {
+            conn.execute(
+                "UPDATE messages SET delivered_at = ?1 WHERE id = ?2 AND delivered_at IS NULL",
+                params![now, id],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Find user messages that were never delivered to a provider.
+    pub fn find_undelivered_user_messages(
+        &self,
+        conversation_id: i64,
+    ) -> Result<bool, StoreError> {
+        let conn = self.conn()?;
+        let exists: bool = conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM chat_messages cm
+                JOIN messages m ON m.id = cm.message_id
+                WHERE cm.chat_id = ?1 AND m.role = 'user' AND m.delivered_at IS NULL
+            )",
+            [conversation_id],
+            |row| row.get(0),
+        )?;
+        Ok(exists)
+    }
 }
 
 // ─── Row mapping helpers ────────────────────────────────────────────────
