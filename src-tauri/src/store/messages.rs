@@ -3,6 +3,8 @@ use tracing::warn;
 
 use crate::chat::{ChatMessage, InputBlock, MessageRole, MessageStatus};
 
+use super::PendingToolCall;
+
 use super::blocks::{load_blocks_batch, load_blocks_for_message};
 use super::{Store, StoreError};
 
@@ -288,6 +290,77 @@ impl Store {
             [block_id],
         )?;
         Ok(block_id)
+    }
+
+    pub fn insert_tool_call_block(
+        &self,
+        message_id: i64,
+        position: i64,
+        tool_call_id: &str,
+        name: &str,
+        input: &str,
+    ) -> Result<i64, StoreError> {
+        let conn = self.conn()?;
+        conn.execute(
+            "INSERT INTO message_blocks (message_id, position, block_type) VALUES (?1, ?2, 'tool_call')",
+            params![message_id, position],
+        )?;
+        let block_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO block_tool_call (block_id, tool_call_id, name, input) VALUES (?1, ?2, ?3, ?4)",
+            params![block_id, tool_call_id, name, input],
+        )?;
+        Ok(block_id)
+    }
+
+    pub fn insert_tool_result_block(
+        &self,
+        message_id: i64,
+        position: i64,
+        tool_call_id: &str,
+        content: &str,
+    ) -> Result<i64, StoreError> {
+        let conn = self.conn()?;
+        conn.execute(
+            "INSERT INTO message_blocks (message_id, position, block_type) VALUES (?1, ?2, 'tool_result')",
+            params![message_id, position],
+        )?;
+        let block_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO block_tool_result (block_id, tool_call_id, content) VALUES (?1, ?2, ?3)",
+            params![block_id, tool_call_id, content],
+        )?;
+        Ok(block_id)
+    }
+
+    /// Find tool calls on assistant messages that have no matching tool_result yet.
+    pub fn find_pending_tool_calls(
+        &self,
+        conversation_id: i64,
+    ) -> Result<Vec<PendingToolCall>, StoreError> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT btc.block_id, btc.tool_call_id, btc.name, btc.input
+               FROM chat_messages cm
+               JOIN messages m ON m.id = cm.message_id
+               JOIN message_blocks mb ON mb.message_id = m.id AND mb.block_type = 'tool_call'
+               JOIN block_tool_call btc ON btc.block_id = mb.id
+              WHERE cm.chat_id = ?1 AND m.role = 'assistant'
+                AND NOT EXISTS (
+                    SELECT 1 FROM block_tool_result btr
+                    WHERE btr.tool_call_id = btc.tool_call_id
+                )
+              ORDER BY mb.position",
+        )?;
+        let rows = stmt.query_map(params![conversation_id], |row| {
+            Ok(PendingToolCall {
+                block_id: row.get(0)?,
+                tool_call_id: row.get(1)?,
+                name: row.get(2)?,
+                input: row.get(3)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
     pub fn append_block_text(

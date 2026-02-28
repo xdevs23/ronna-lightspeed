@@ -17,6 +17,14 @@ use rusqlite::Connection;
 
 use crate::reactivity::DeferSignal;
 
+#[derive(Debug, Clone)]
+pub struct PendingToolCall {
+    pub block_id: i64,
+    pub tool_call_id: String,
+    pub name: String,
+    pub input: String,
+}
+
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct CodeExecution {
     pub id: i64,
@@ -83,7 +91,8 @@ impl Store {
             conn.update_hook(Some(
                 move |_: rusqlite::hooks::Action, _: &str, table: &str, _: i64| {
                     match table {
-                        "messages" | "chat_messages" | "code_executions" => trigger(),
+                        "messages" | "chat_messages" | "code_executions"
+                        | "block_tool_call" | "block_tool_result" => trigger(),
                         _ => {}
                     }
                 },
