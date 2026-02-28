@@ -6,18 +6,12 @@ use axum::routing::post;
 use axum::{Json, Router};
 use dashmap::DashMap;
 use serde_json::{json, Value};
-use tauri::Manager;
 use tracing::{info, warn};
-
-use crate::chat::BusEvent;
-use crate::store::Store;
-use crate::turns::EventBus;
 
 // --- MCP server ---
 
 pub struct McpServer {
     tokens: DashMap<String, i64>,
-    app: std::sync::OnceLock<tauri::AppHandle>,
     port: u16,
 }
 
@@ -32,16 +26,10 @@ impl McpServer {
 
         let server = Arc::new(Self {
             tokens: DashMap::new(),
-            app: std::sync::OnceLock::new(),
             port,
         });
 
         Ok((server, listener))
-    }
-
-    /// Provide the AppHandle once Tauri state is fully wired.
-    pub fn set_app(&self, handle: tauri::AppHandle) {
-        let _ = self.app.set(handle);
     }
 
     /// Start serving in the background on the tokio runtime.
@@ -81,13 +69,6 @@ impl McpServer {
         (*entry == conversation_id).then_some(conversation_id)
     }
 
-    fn store(&self) -> Option<tauri::State<'_, Store>> {
-        self.app.get().map(|a| a.state::<Store>())
-    }
-
-    fn bus(&self) -> Option<tauri::State<'_, EventBus>> {
-        self.app.get().map(|a| a.state::<EventBus>())
-    }
 }
 
 // --- Axum router ---
@@ -112,9 +93,6 @@ fn tool_result_text(id: &Value, text: &str) -> Value {
     rpc_ok(id, json!({ "content": [{ "type": "text", "text": text }] }))
 }
 
-fn tool_result_error(id: &Value, text: String) -> Value {
-    rpc_ok(id, json!({ "content": [{ "type": "text", "text": text }], "isError": true }))
-}
 
 // --- Request handler ---
 
@@ -186,41 +164,19 @@ fn execute_code_tool_def() -> Value {
 // --- Tool dispatch (fire-and-forget → Ronna handles execution) ---
 
 fn dispatch_tool_call(
-    server: &McpServer,
+    _server: &McpServer,
     id: &Value,
     params: &Value,
     conversation_id: i64,
 ) -> Value {
-    let tool_name = params["name"].as_str().unwrap_or("");
-    if tool_name != "execute_code" {
-        return rpc_err(id, -32602, &format!("unknown tool: {tool_name}"));
-    }
-
-    let code = match params["arguments"]["code"].as_str() {
-        Some(c) => c,
-        None => return rpc_err(id, -32602, "missing 'code' argument"),
+    let tool_name = match params["name"].as_str() {
+        Some(n) => n,
+        None => return rpc_err(id, -32602, "missing tool name"),
     };
 
-    let store = match server.store() {
-        Some(s) => s,
-        None => return tool_result_error(id, "Server not ready".into()),
-    };
-    let bus = match server.bus() {
-        Some(b) => b,
-        None => return tool_result_error(id, "Server not ready".into()),
-    };
+    info!(tool_name, conversation_id, "MCP tool call acknowledged");
 
-    let exec_id = match store.insert_code_execution(conversation_id, code) {
-        Ok(id) => id,
-        Err(e) => return tool_result_error(id, format!("Failed to persist request: {e}")),
-    };
-
-    bus.send(BusEvent::CodeExecRequested {
-        conversation_id,
-        exec_id,
-    });
-
-    tool_result_text(id, "Code execution request acknowledged. The result will be delivered as a system message.")
+    tool_result_text(id, "Acknowledged. Result will be delivered as a message.")
 }
 
 #[cfg(test)]

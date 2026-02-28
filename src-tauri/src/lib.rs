@@ -559,7 +559,6 @@ pub fn run() {
             app.manage(EventBus::new());
             app.manage(mcp_server.clone());
 
-            mcp_server.set_app(app.handle().clone());
             mcp_server.spawn(mcp_listener);
             turns::spawn_reactor(app.handle().clone());
 
