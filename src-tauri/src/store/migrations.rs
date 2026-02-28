@@ -253,6 +253,26 @@ const MIGRATIONS: &[&str] = &[
     "
     ALTER TABLE messages ADD COLUMN delivered_at TEXT;
     ",
+    // v7: generic tool call queue
+    //
+    // Decoupled from the chat: handlers write results here, the framework
+    // atomically moves them into tool_result blocks and deletes the row.
+    //   result IS NULL → pending (handler hasn't finished)
+    //   result IS NOT NULL → completed (framework should drain)
+    "
+    CREATE TABLE IF NOT EXISTS pending_tool_calls (
+        id              INTEGER PRIMARY KEY,
+        conversation_id INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        tool_call_id    TEXT NOT NULL,
+        name            TEXT NOT NULL,
+        input           TEXT NOT NULL,
+        result          TEXT,
+        created_at      TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_pending_tool_calls_conversation
+        ON pending_tool_calls(conversation_id);
+    ",
 ];
 
 pub fn run(conn: &Connection) -> rusqlite::Result<()> {

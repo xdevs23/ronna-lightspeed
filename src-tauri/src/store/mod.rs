@@ -9,6 +9,7 @@ mod models;
 mod projects;
 mod providers;
 mod sessions;
+mod tool_calls;
 
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -92,7 +93,8 @@ impl Store {
                 move |_: rusqlite::hooks::Action, _: &str, table: &str, _: i64| {
                     match table {
                         "messages" | "chat_messages" | "code_executions"
-                        | "block_tool_call" | "block_tool_result" => trigger(),
+                        | "block_tool_call" | "block_tool_result"
+                        | "pending_tool_calls" => trigger(),
                         _ => {}
                     }
                 },
