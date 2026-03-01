@@ -3,7 +3,7 @@ use rusqlite::{OptionalExtension, params};
 use crate::chat::{DraftBlock, InputBlock};
 
 use super::blocks::resolve_quote_text;
-use super::{Store, StoreError};
+use super::{Store, StoreError, now_iso8601};
 
 impl Store {
     /// Replace the draft for a conversation with the given blocks.
@@ -17,11 +17,12 @@ impl Store {
         let mut conn = self.conn()?;
         let tx = conn.transaction()?;
 
+        let now = now_iso8601();
         tx.execute(
             "INSERT INTO drafts (conversation_id, updated_at)
-             VALUES (?1, datetime('now'))
-             ON CONFLICT(conversation_id) DO UPDATE SET updated_at = datetime('now')",
-            [conversation_id],
+             VALUES (?1, ?2)
+             ON CONFLICT(conversation_id) DO UPDATE SET updated_at = excluded.updated_at",
+            params![conversation_id, now],
         )?;
         let draft_id: i64 = tx.query_row(
             "SELECT id FROM drafts WHERE conversation_id = ?1",
@@ -145,6 +146,7 @@ impl Store {
     /// into message tables in a single transaction. Returns the new message
     /// ID. Deletes the draft. Fails if no draft exists.
     pub fn promote_draft(&self, conversation_id: i64) -> Result<i64, StoreError> {
+        let now = now_iso8601();
         let mut conn = self.conn()?;
         let tx = conn.transaction()?;
 
@@ -154,8 +156,8 @@ impl Store {
             .map_err(|_| StoreError::Sqlite(rusqlite::Error::QueryReturnedNoRows))?;
 
         tx.execute(
-            "INSERT INTO messages (role, status) VALUES ('user', 'staged')",
-            [],
+            "INSERT INTO messages (role, status, created_at) VALUES ('user', 'staged', ?1)",
+            params![now],
         )?;
         let message_id = tx.last_insert_rowid();
 
@@ -174,11 +176,11 @@ impl Store {
                 .collect()
         };
 
-        for (pos, (draft_block_id, block_type)) in block_ids.iter().enumerate() {
+        for (draft_block_id, block_type) in &block_ids {
             tx.execute(
-                "INSERT INTO message_blocks (message_id, position, block_type)
-                 VALUES (?1, ?2, ?3)",
-                params![message_id, pos as i64, block_type],
+                "INSERT INTO message_blocks (message_id, position, block_type, created_at)
+                 VALUES (?1, 0, ?2, ?3)",
+                params![message_id, block_type, now],
             )?;
             let msg_block_id = tx.last_insert_rowid();
 

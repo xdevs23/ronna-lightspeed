@@ -1,6 +1,6 @@
 use rusqlite::{OptionalExtension, params};
 
-use super::{CodeExecution, Store, StoreError};
+use super::{CodeExecution, Store, StoreError, now_iso8601};
 
 impl Store {
     pub fn insert_code_execution(
@@ -11,9 +11,9 @@ impl Store {
     ) -> Result<i64, StoreError> {
         let conn = self.conn()?;
         conn.execute(
-            "INSERT INTO code_executions (conversation_id, code, pending_tool_call_id)
-             VALUES (?1, ?2, ?3)",
-            params![conversation_id, code, pending_tool_call_id],
+            "INSERT INTO code_executions (conversation_id, code, pending_tool_call_id, created_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![conversation_id, code, pending_tool_call_id, now_iso8601()],
         )?;
         Ok(conn.last_insert_rowid())
     }
@@ -29,9 +29,9 @@ impl Store {
         conn.execute(
             "UPDATE code_executions
                 SET exit_code = ?1, result_json = ?2, stderr = ?3,
-                    completed_at = datetime('now')
-              WHERE id = ?4",
-            params![exit_code, result_json, stderr, id],
+                    completed_at = ?4
+              WHERE id = ?5",
+            params![exit_code, result_json, stderr, now_iso8601(), id],
         )?;
         Ok(())
     }

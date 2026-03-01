@@ -21,14 +21,14 @@ use crate::tools;
 /// The Lattice reactor subscribes internally via `subscribe_internal`.
 /// Any backend component can push typed events through `send`, which
 /// fans out to both channels. Events are multiplexed by conversation ID.
-pub(crate) struct EventBus {
+pub struct EventBus {
     ipc: Mutex<Option<tauri::ipc::Channel<serde_json::Value>>>,
     broadcast: tokio::sync::broadcast::Sender<BusEvent>,
     seq: std::sync::atomic::AtomicU64,
 }
 
 impl EventBus {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         let (tx, _) = tokio::sync::broadcast::channel(256);
         Self {
             ipc: Mutex::new(None),
@@ -59,8 +59,10 @@ impl EventBus {
 
     /// Assign a monotonic sequence number and send the event.
     /// Fans out to frontend (IPC) and backend (broadcast). Returns the assigned seq.
-    pub(crate) fn send(&self, event: BusEvent) -> u64 {
+    pub fn send(&self, event: BusEvent) -> u64 {
         let seq = self.seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let label: &'static str = (&event).into();
+        tracing::debug!(seq, event = label, "bus send");
 
         // Backend broadcast — reactor picks this up
         let _ = self.broadcast.send(event.clone());
@@ -161,9 +163,14 @@ impl ConversationActor {
     }
 
     fn handle(&mut self, event: BusEvent) {
+        let label: &'static str = (&event).into();
+        tracing::debug!(conversation_id = self.id, event = label, "actor handle");
         match event {
             BusEvent::DraftPromoted { .. } => self.handle_draft_promoted(),
             BusEvent::MessageAppended { blocks, .. } => self.handle_message_appended(blocks),
+            BusEvent::ToolCallReceived { tool_call_id, name, input, .. } => {
+                self.handle_tool_call_received(&tool_call_id, &name, &input);
+            }
             BusEvent::InterruptRequested { .. } => self.handle_interrupt(),
             BusEvent::UnlatchRequested { .. } | BusEvent::UnlatchAll { .. } => {
                 self.handle_unlatch();
@@ -176,9 +183,9 @@ impl ConversationActor {
     // Each handler mutates data (store + signals). The reactive scheduler
     // detects the change and acts — no imperative start_turn() calls.
 
-    fn handle_draft_promoted(&self) {
+    fn handle_draft_promoted(&mut self) {
         let store = self.app.state::<Store>();
-        let bus = self.app.state::<EventBus>();
+        let bus = self.app.state::<std::sync::Arc<EventBus>>();
 
         let message_id = match store.promote_draft(self.id) {
             Ok(id) => id,
@@ -192,18 +199,23 @@ impl ConversationActor {
             }
         };
 
+        self.write_latched.set(false);
         bus.send(BusEvent::MessageCreated {
             conversation_id: self.id,
             message_id,
         });
     }
 
-    fn handle_message_appended(&self, blocks: Vec<InputBlock>) {
+    fn handle_message_appended(&mut self, blocks: Vec<InputBlock>) {
+        tracing::info!(conversation_id = self.id, block_count = blocks.len(), "appending user message");
         let store = self.app.state::<Store>();
-        let bus = self.app.state::<EventBus>();
+        let bus = self.app.state::<std::sync::Arc<EventBus>>();
 
         let message_id = match store.insert_user_message(self.id, &blocks) {
-            Ok(id) => id,
+            Ok(id) => {
+                tracing::info!(conversation_id = self.id, message_id = id, "user message inserted");
+                id
+            }
             Err(e) => {
                 tracing::error!(conversation_id = self.id, error = %e, "message insert failed");
                 bus.send(BusEvent::StreamError {
@@ -214,10 +226,19 @@ impl ConversationActor {
             }
         };
 
+        self.write_latched.set(false);
         bus.send(BusEvent::MessageCreated {
             conversation_id: self.id,
             message_id,
         });
+    }
+
+    fn handle_tool_call_received(&self, tool_call_id: &str, name: &str, input: &str) {
+        let store = self.app.state::<Store>();
+        match store.enqueue_tool_call(self.id, tool_call_id, name, input) {
+            Ok(id) => tracing::info!(conversation_id = self.id, pending_id = id, name, "tool call enqueued"),
+            Err(e) => tracing::error!(conversation_id = self.id, error = %e, "failed to enqueue tool call"),
+        }
     }
 
     fn handle_interrupt(&self) {
@@ -252,6 +273,7 @@ async fn run_scheduler(
         let active = read_active.get();
         db_changes.react();
 
+        tracing::trace!(conversation_id = conv_id, latched, active, "scheduler tick");
         if !latched && !active {
             schedule_turn(conv_id, &app, &abort_handle, &write_active);
         }
@@ -271,9 +293,11 @@ fn schedule_turn(
         .find_undelivered_user_messages(conv_id)
         .unwrap_or(false);
     if !has_work {
+        tracing::trace!(conversation_id = conv_id, "schedule_turn: no undelivered messages");
         return;
     }
 
+    tracing::info!(conversation_id = conv_id, "schedule_turn: starting turn");
     write_active.set(true);
 
     let app = app.clone();
@@ -286,7 +310,7 @@ fn schedule_turn(
     let write_active = write_active.clone();
     let abort_clone = abort_handle.clone();
     tokio::spawn(async move {
-        let bus = app.state::<EventBus>();
+        let bus = app.state::<std::sync::Arc<EventBus>>();
         let outcome = match join.await {
             Ok(Ok(stop_reason)) => match stop_reason {
                 Some(llm::types::StopReason::EndTurn) | None => TurnOutcome::Complete,
@@ -332,7 +356,7 @@ fn schedule_turn(
 /// Clean up a partial assistant message left by an interrupted turn.
 fn finalize_interrupted_message(app: &tauri::AppHandle, conv_id: i64) {
     let store = app.state::<Store>();
-    let bus = app.state::<EventBus>();
+    let bus = app.state::<std::sync::Arc<EventBus>>();
 
     let messages = match store.list_messages(conv_id) {
         Ok(m) => m,
@@ -448,7 +472,7 @@ impl TitleActor {
     /// Set a volatile title from the first message's text content.
     fn volatile_title(&self, message_id: i64) {
         let store = self.app.state::<Store>();
-        let bus = self.app.state::<EventBus>();
+        let bus = self.app.state::<std::sync::Arc<EventBus>>();
 
         if store.message_count(self.id).unwrap_or(1) != 1 {
             return;
@@ -474,7 +498,7 @@ impl TitleActor {
     async fn derive_title(&self) {
         let store = self.app.state::<Store>();
         let registry = self.app.state::<ProviderRegistry>();
-        let bus = self.app.state::<EventBus>();
+        let bus = self.app.state::<std::sync::Arc<EventBus>>();
 
         let conv = match store.find_conversation(self.id) {
             Ok(Some(c)) if c.title_volatile => c,
@@ -604,15 +628,20 @@ register_actors![ConversationActor, TitleActor];
 /// of every registered actor type. Events are filtered through each actor's
 /// `accepts` gate — actors only receive events they declared interest in.
 pub(crate) fn spawn_reactor(app: tauri::AppHandle) {
-    let bus = app.state::<EventBus>();
+    let bus = app.state::<std::sync::Arc<EventBus>>();
     let mut rx = bus.subscribe_internal();
+    let watcher_app = app.clone();
 
     tauri::async_runtime::spawn(async move {
         let mut routes: HashMap<i64, Vec<ActorEntry>> = HashMap::new();
 
         loop {
             match rx.recv().await {
-                Ok(event) => route_event(&app, &mut routes, event),
+                Ok(event) => {
+                    let label: &'static str = (&event).into();
+                    tracing::debug!(event = label, conv = ?event.conversation_id(), "reactor recv");
+                    route_event(&app, &mut routes, event);
+                }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
                     tracing::warn!(skipped = n, "reactor lagged — events dropped");
                 }
@@ -622,6 +651,34 @@ pub(crate) fn spawn_reactor(app: tauri::AppHandle) {
                 }
             }
         }
+    });
+
+    spawn_block_watcher(watcher_app);
+}
+
+/// Block watcher — emits `BlocksChanged` when message_blocks rows change.
+/// Runs globally (not per-conversation). The update hook provides the rowid,
+/// and we resolve message_id + conversation_id from the DB.
+fn spawn_block_watcher(app: tauri::AppHandle) {
+    let store = app.state::<crate::store::Store>();
+    let bus = app.state::<std::sync::Arc<EventBus>>();
+    let db_changes = store.changes.clone();
+    let store = store.inner().clone();
+    let bus = bus.inner().clone();
+
+    tauri::async_runtime::spawn(async move {
+        reactive!(db_changes, change, {
+            if change.table == "message_blocks" {
+                if let Ok(Some((message_id, conversation_id))) =
+                    store.message_id_for_block(change.rowid)
+                {
+                    bus.send(BusEvent::BlocksChanged {
+                        conversation_id,
+                        message_id,
+                    });
+                }
+            }
+        });
     });
 }
 
@@ -661,7 +718,7 @@ fn route_event(
 #[tauri::command]
 pub(crate) fn subscribe_event_bus(
     channel: tauri::ipc::Channel<serde_json::Value>,
-    bus: tauri::State<'_, EventBus>,
+    bus: tauri::State<'_, std::sync::Arc<EventBus>>,
 ) {
     bus.subscribe(channel);
     tracing::info!("event bus: subscriber connected");
@@ -694,7 +751,7 @@ async fn run_chat_stream_inner(
 ) -> Result<Option<llm::types::StopReason>, String> {
     let store = app.state::<Store>();
     let registry = app.state::<ProviderRegistry>();
-    let bus = app.state::<EventBus>();
+    let bus = app.state::<std::sync::Arc<EventBus>>();
 
     tracing::debug!(conversation_id, "stream: finding conversation");
     let conv = store
@@ -842,13 +899,8 @@ async fn run_chat_stream_inner(
     let mut receiving = false;
     let mut final_stop_reason: Option<llm::types::StopReason> = None;
 
-    // Block tracking — blocks are created dynamically as stream events arrive.
-    // Position increments for each new block so ordering is preserved.
-    let mut next_position: i64 = 0;
-    let mut current_text_block: Option<i64> = None;
-    let mut current_thinking_block: Option<i64> = None;
-    let mut text_block_ids: Vec<i64> = Vec::new();
-    let mut thinking_block_ids: Vec<i64> = Vec::new();
+    // No block-tracking state — each event resolves its target block via
+    // timestamp-ordered DB lookup (most recent block of matching type).
     let mut content_final_received = false;
 
     // Tool use tracking — accumulates the input JSON across deltas.
@@ -864,12 +916,9 @@ async fn run_chat_stream_inner(
             // --- Text blocks ---
 
             Ok(llm::types::StreamEvent::TextBlockStart) => {
-                let block_id = store
-                    .insert_text_block(assistant_id, next_position)
+                store
+                    .insert_text_block(assistant_id)
                     .map_err(|e| e.to_string())?;
-                text_block_ids.push(block_id);
-                current_text_block = Some(block_id);
-                next_position += 1;
 
                 bus.send(BusEvent::TextBlockStart {
                     conversation_id,
@@ -898,26 +947,25 @@ async fn run_chat_stream_inner(
                     );
                 }
 
-                // Lazy text block creation for providers that don't emit TextBlockStart
-                if current_text_block.is_none() {
-                    let block_id = store
-                        .insert_text_block(assistant_id, next_position)
-                        .map_err(|e| e.to_string())?;
-                    text_block_ids.push(block_id);
-                    current_text_block = Some(block_id);
-                    next_position += 1;
+                let (seq, ts) = bus.next_seq();
+                let found = store
+                    .append_to_latest_block(assistant_id, "text", &text, seq as i64, ts as i64)
+                    .map_err(|e| e.to_string())?;
 
+                // Lazy block creation for providers that don't emit TextBlockStart
+                if !found {
+                    store
+                        .insert_text_block(assistant_id)
+                        .map_err(|e| e.to_string())?;
                     bus.send(BusEvent::TextBlockStart {
                         conversation_id,
                         message_id: assistant_id,
                     });
+                    let (seq, ts) = bus.next_seq();
+                    store
+                        .append_to_latest_block(assistant_id, "text", &text, seq as i64, ts as i64)
+                        .map_err(|e| e.to_string())?;
                 }
-
-                let block_id = current_text_block.unwrap();
-                let (seq, ts) = bus.next_seq();
-                store
-                    .append_block_text(block_id, &text, seq as i64, ts as i64)
-                    .map_err(|e| e.to_string())?;
 
                 bus.send(BusEvent::TextDelta {
                     conversation_id,
@@ -949,15 +997,9 @@ async fn run_chat_stream_inner(
                     );
                 }
 
-                let block_id = store
-                    .insert_thinking_block(assistant_id, next_position)
+                store
+                    .insert_thinking_block(assistant_id)
                     .map_err(|e| e.to_string())?;
-                thinking_block_ids.push(block_id);
-                current_thinking_block = Some(block_id);
-                // A new thinking block invalidates the current text block —
-                // the next TextBlockStart or TextDelta will create a new one.
-                current_text_block = None;
-                next_position += 1;
 
                 bus.send(BusEvent::ThinkingBlockStart {
                     conversation_id,
@@ -966,12 +1008,12 @@ async fn run_chat_stream_inner(
             }
 
             Ok(llm::types::StreamEvent::ThinkingDelta { text }) => {
-                if let Some(block_id) = current_thinking_block {
-                    let (seq, ts) = bus.next_seq();
-                    store
-                        .append_block_text(block_id, &text, seq as i64, ts as i64)
-                        .map_err(|e| e.to_string())?;
+                let (seq, ts) = bus.next_seq();
+                let found = store
+                    .append_to_latest_block(assistant_id, "thinking", &text, seq as i64, ts as i64)
+                    .map_err(|e| e.to_string())?;
 
+                if found {
                     bus.send(BusEvent::ThinkingDelta {
                         conversation_id,
                         message_id: assistant_id,
@@ -981,8 +1023,6 @@ async fn run_chat_stream_inner(
             }
 
             Ok(llm::types::StreamEvent::ThinkingEnd) => {
-                current_thinking_block = None;
-
                 bus.send(BusEvent::ThinkingBlockDone {
                     conversation_id,
                     message_id: assistant_id,
@@ -992,27 +1032,16 @@ async fn run_chat_stream_inner(
             // --- Data integrity final persist ---
 
             Ok(llm::types::StreamEvent::ContentFinal { blocks }) => {
-                // Match blocks by type-relative index to their DB block IDs.
-                let mut thinking_idx = 0usize;
-                let mut text_idx = 0usize;
-
+                let now = crate::store::now_iso8601();
                 for block in &blocks {
-                    match block {
-                        llm::types::FinalContentBlock::Thinking { text } => {
-                            if let Some(&block_id) = thinking_block_ids.get(thinking_idx) {
-                                let (seq, ts) = bus.next_seq();
-                                let _ = store.set_block_text(block_id, text, seq as i64, ts as i64);
-                            }
-                            thinking_idx += 1;
-                        }
-                        llm::types::FinalContentBlock::Text { text } => {
-                            if let Some(&block_id) = text_block_ids.get(text_idx) {
-                                let (seq, ts) = bus.next_seq();
-                                let _ = store.set_block_text(block_id, text, seq as i64, ts as i64);
-                            }
-                            text_idx += 1;
-                        }
-                    }
+                    let (block_type, text) = match block {
+                        llm::types::FinalContentBlock::Thinking { text } => ("thinking", text.as_str()),
+                        llm::types::FinalContentBlock::Text { text } => ("text", text.as_str()),
+                    };
+                    let (seq, ts) = bus.next_seq();
+                    let _ = store.set_latest_block_text(
+                        assistant_id, block_type, text, seq as i64, ts as i64, Some(&now),
+                    );
                 }
                 content_final_received = true;
                 tracing::debug!(conversation_id, "stream: ContentFinal persisted");
@@ -1022,11 +1051,11 @@ async fn run_chat_stream_inner(
                 // Fallback for providers that emit TextFinal (result event).
                 // Only persist if ContentFinal wasn't received (avoid double-write).
                 if !content_final_received {
-                    if let Some(&block_id) = text_block_ids.last() {
-                        tracing::debug!(conversation_id, len = text.len(), "stream: TextFinal fallback persist");
-                        let (seq, ts) = bus.next_seq();
-                        let _ = store.set_block_text(block_id, &text, seq as i64, ts as i64);
-                    }
+                    tracing::debug!(conversation_id, len = text.len(), "stream: TextFinal fallback persist");
+                    let (seq, ts) = bus.next_seq();
+                    let _ = store.set_latest_block_text(
+                        assistant_id, "text", &text, seq as i64, ts as i64, None,
+                    );
                 }
             }
 
@@ -1071,13 +1100,9 @@ async fn run_chat_stream_inner(
             // --- Tool use blocks ---
 
             Ok(llm::types::StreamEvent::ToolUseStart { id, name }) => {
-                // A new tool use block invalidates the current text block
-                current_text_block = None;
-
                 let block_id = store
-                    .insert_tool_call_block(assistant_id, next_position, &id, &name, "")
+                    .insert_tool_call_block(assistant_id, &id, &name, "")
                     .map_err(|e| e.to_string())?;
-                next_position += 1;
                 current_tool_call = Some((block_id, id, name, String::new()));
             }
 
@@ -1089,12 +1114,14 @@ async fn run_chat_stream_inner(
 
             Ok(llm::types::StreamEvent::ToolUseEnd) => {
                 if let Some((block_id, tool_call_id, name, input_json)) = current_tool_call.take() {
-                    // Finalize the block with accumulated input
                     let _ = store.update_tool_call_block_input(block_id, &input_json);
 
-                    // Enqueue for the tool framework — the dispatcher reactive loop
-                    // picks this up and routes to the appropriate handler.
-                    let _ = store.enqueue_tool_call(conversation_id, &tool_call_id, &name, &input_json);
+                    bus.send(BusEvent::ToolCallReceived {
+                        conversation_id,
+                        tool_call_id,
+                        name,
+                        input: input_json,
+                    });
                 }
             }
 
@@ -1127,7 +1154,7 @@ async fn run_chat_stream_inner(
 #[tauri::command]
 pub(crate) fn interrupt_conversation(
     conversation_id: i64,
-    bus: tauri::State<'_, EventBus>,
+    bus: tauri::State<'_, std::sync::Arc<EventBus>>,
 ) -> Result<(), String> {
     bus.send(BusEvent::InterruptRequested { conversation_id });
     Ok(())
@@ -1137,7 +1164,7 @@ pub(crate) fn interrupt_conversation(
 #[tauri::command]
 pub(crate) fn unlatch_conversation(
     conversation_id: i64,
-    bus: tauri::State<'_, EventBus>,
+    bus: tauri::State<'_, std::sync::Arc<EventBus>>,
 ) -> Result<(), String> {
     bus.send(BusEvent::UnlatchRequested { conversation_id });
     Ok(())
@@ -1146,7 +1173,7 @@ pub(crate) fn unlatch_conversation(
 /// IPC: unlatch all conversations at once.
 #[tauri::command]
 pub(crate) fn unlatch_all(
-    bus: tauri::State<'_, EventBus>,
+    bus: tauri::State<'_, std::sync::Arc<EventBus>>,
 ) -> Result<(), String> {
     bus.send(BusEvent::UnlatchAll {});
     Ok(())
@@ -1159,7 +1186,7 @@ pub(crate) fn unlatch_all(
 #[tauri::command]
 pub(crate) fn promote_draft(
     conversation_id: i64,
-    bus: tauri::State<'_, EventBus>,
+    bus: tauri::State<'_, std::sync::Arc<EventBus>>,
 ) -> Result<(), String> {
     bus.send(BusEvent::DraftPromoted { conversation_id });
     Ok(())
@@ -1173,7 +1200,7 @@ pub(crate) fn promote_draft(
 pub(crate) fn append_user_message(
     conversation_id: i64,
     blocks: Vec<InputBlock>,
-    bus: tauri::State<'_, EventBus>,
+    bus: tauri::State<'_, std::sync::Arc<EventBus>>,
 ) -> Result<(), String> {
     bus.send(BusEvent::MessageAppended {
         conversation_id,

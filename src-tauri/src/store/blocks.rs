@@ -24,7 +24,7 @@ const BLOCKS_QUERY: &str =
 
 pub(super) fn load_blocks_for_message(conn: &Connection, message_id: i64) -> Result<Vec<Block>, StoreError> {
     let mut stmt = conn.prepare(&format!(
-        "{BLOCKS_QUERY} WHERE mb.message_id = ?1 ORDER BY mb.position"
+        "{BLOCKS_QUERY} WHERE mb.message_id = ?1 ORDER BY mb.created_at, mb.id"
     ))?;
     let mut blocks: Vec<Block> = stmt
         .query_map([message_id], row_to_block)?
@@ -49,7 +49,7 @@ pub(super) fn load_blocks_batch(
         .join(",");
 
     let sql = format!(
-        "{BLOCKS_QUERY} WHERE mb.message_id IN ({placeholders}) ORDER BY mb.message_id, mb.position"
+        "{BLOCKS_QUERY} WHERE mb.message_id IN ({placeholders}) ORDER BY mb.message_id, mb.created_at, mb.id"
     );
 
     let mut stmt = conn.prepare(&sql)?;
@@ -137,7 +137,7 @@ pub(super) fn resolve_quote_text(conn: &Connection, message_id: i64, start: i64,
              FROM message_blocks mb
              JOIN block_text bt ON bt.block_id = mb.id
              WHERE mb.message_id = ?1 AND mb.block_type = 'text'
-             ORDER BY mb.position",
+             ORDER BY mb.created_at, mb.id",
         )
         .and_then(|mut stmt| {
             let parts: Vec<String> = stmt

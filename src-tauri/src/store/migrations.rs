@@ -282,6 +282,28 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE code_executions ADD COLUMN pending_tool_call_id INTEGER
         REFERENCES pending_tool_calls(id) ON DELETE SET NULL;
     ",
+    // v9: tool call lifecycle timestamps
+    //
+    //   started_at IS NULL → new (not yet picked up)
+    //   started_at IS NOT NULL AND result IS NULL AND error IS NULL → in progress
+    //   result IS NOT NULL → succeeded
+    //   error IS NOT NULL → failed
+    //   completed_at records when result/error was written
+    "
+    ALTER TABLE pending_tool_calls ADD COLUMN started_at TEXT;
+    ALTER TABLE pending_tool_calls ADD COLUMN error TEXT;
+    ALTER TABLE pending_tool_calls ADD COLUMN completed_at TEXT;
+    ",
+    // v10: temporal block ordering
+    //
+    // message_blocks gains a created_at timestamp for render-time ordering.
+    // This replaces the position column — position stays in the schema
+    // (NOT NULL, can't drop in SQLite) but is always set to 0 going forward.
+    "
+    ALTER TABLE message_blocks ADD COLUMN created_at TEXT NOT NULL DEFAULT '';
+    DROP INDEX IF EXISTS idx_message_blocks_message;
+    CREATE INDEX idx_message_blocks_message ON message_blocks(message_id, created_at);
+    ",
 ];
 
 pub fn run(conn: &Connection) -> rusqlite::Result<()> {

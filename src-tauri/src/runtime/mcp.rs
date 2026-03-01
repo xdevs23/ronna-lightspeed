@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::extract::State;
@@ -8,28 +9,61 @@ use dashmap::DashMap;
 use serde_json::{json, Value};
 use tracing::{info, warn};
 
+use crate::chat::BusEvent;
+use crate::turns::EventBus;
+
 // --- MCP server ---
+
+const SERVER_NAME: &str = "ronna";
 
 pub struct McpServer {
     tokens: DashMap<String, i64>,
+    /// MCP-prefixed name → canonical tool name (e.g. "mcp__ronna__execute_code" → "execute_code")
+    tool_aliases: HashMap<String, String>,
+    bus: Arc<EventBus>,
     port: u16,
 }
 
 impl McpServer {
     /// Bind synchronously to get an OS-assigned port. Call `spawn` to start serving.
-    pub fn bind() -> std::io::Result<(Arc<Self>, std::net::TcpListener)> {
+    ///
+    /// `tool_names` are the canonical tool names from the ToolRegistry.
+    /// The alias map is built automatically: `mcp__ronna__<name>` → `<name>`.
+    pub fn bind(
+        tool_names: impl Iterator<Item = impl AsRef<str>>,
+        bus: Arc<EventBus>,
+    ) -> std::io::Result<(Arc<Self>, std::net::TcpListener)> {
         let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
         let port = listener.local_addr()?.port();
         listener.set_nonblocking(true)?;
 
         info!(port, "MCP server bound");
 
+        let tool_aliases = tool_names
+            .map(|name| {
+                let name = name.as_ref().to_string();
+                let prefixed = format!("mcp__{SERVER_NAME}__{name}");
+                (prefixed, name)
+            })
+            .collect();
+
         let server = Arc::new(Self {
             tokens: DashMap::new(),
+            tool_aliases,
+            bus,
             port,
         });
 
         Ok((server, listener))
+    }
+
+    /// Resolve an MCP-prefixed tool name to its canonical form.
+    /// Returns the canonical name if known, or the original name unchanged.
+    pub fn canonical_tool_name<'a>(&'a self, name: &'a str) -> &'a str {
+        self.tool_aliases
+            .get(name)
+            .map(|s| s.as_str())
+            .unwrap_or(name)
     }
 
     /// Start serving in the background on the tokio runtime.
@@ -164,17 +198,32 @@ fn execute_code_tool_def() -> Value {
 // --- Tool dispatch (fire-and-forget → Ronna handles execution) ---
 
 fn dispatch_tool_call(
-    _server: &McpServer,
+    server: &McpServer,
     id: &Value,
     params: &Value,
     conversation_id: i64,
 ) -> Value {
-    let tool_name = match params["name"].as_str() {
+    let raw_name = match params["name"].as_str() {
         Some(n) => n,
         None => return rpc_err(id, -32602, "missing tool name"),
     };
 
-    info!(tool_name, conversation_id, "MCP tool call acknowledged");
+    let name = server.canonical_tool_name(raw_name);
+    let tool_call_id = params["_meta"]["progressToken"]
+        .as_str()
+        .or_else(|| params["callId"].as_str())
+        .unwrap_or("")
+        .to_string();
+    let input = params["arguments"].to_string();
+
+    info!(name, conversation_id, "MCP tool call received");
+
+    server.bus.send(BusEvent::ToolCallReceived {
+        conversation_id,
+        tool_call_id,
+        name: name.to_owned(),
+        input,
+    });
 
     tool_result_text(id, "Acknowledged. Result will be delivered as a message.")
 }
@@ -185,7 +234,8 @@ mod tests {
     use serde_json::json;
 
     fn setup() -> (Arc<McpServer>, u16) {
-        let (server, listener) = McpServer::bind().unwrap();
+        let bus = Arc::new(EventBus::new());
+        let (server, listener) = McpServer::bind(["execute_code"].into_iter(), bus).unwrap();
         let port = server.port();
         server.spawn(listener);
 

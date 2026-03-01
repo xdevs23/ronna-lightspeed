@@ -1,15 +1,19 @@
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 
-use super::{Store, StoreError};
+use super::{Store, StoreError, now_iso8601};
 
-/// A completed tool call ready to be drained into the chat.
+/// A pending tool call row from the work queue.
 #[derive(Debug, Clone)]
-pub struct CompletedToolCall {
+pub struct PendingToolCallRow {
     pub id: i64,
     pub conversation_id: i64,
     pub tool_call_id: String,
     pub name: String,
-    pub result: String,
+    pub input: String,
+    pub result: Option<String>,
+    pub error: Option<String>,
+    pub started_at: Option<String>,
+    pub completed_at: Option<String>,
 }
 
 impl Store {
@@ -23,66 +27,97 @@ impl Store {
     ) -> Result<i64, StoreError> {
         let conn = self.conn()?;
         conn.execute(
-            "INSERT INTO pending_tool_calls (conversation_id, tool_call_id, name, input)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![conversation_id, tool_call_id, name, input],
+            "INSERT INTO pending_tool_calls (conversation_id, tool_call_id, name, input, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![conversation_id, tool_call_id, name, input, now_iso8601()],
         )?;
         Ok(conn.last_insert_rowid())
     }
 
-    /// Handler writes its result back to the queue row.
-    pub fn complete_tool_call(&self, id: i64, result: &str) -> Result<(), StoreError> {
-        let conn = self.conn()?;
-        conn.execute(
-            "UPDATE pending_tool_calls SET result = ?1 WHERE id = ?2",
-            params![result, id],
-        )?;
-        Ok(())
+    /// Find new tool calls that haven't been started yet.
+    pub fn find_new_tool_calls(&self, conversation_id: i64) -> Result<Vec<PendingToolCallRow>, StoreError> {
+        self.find_tool_calls_where(conversation_id, "started_at IS NULL")
     }
 
-    /// Find tool calls with results ready to be drained into the chat.
-    pub fn find_completed_tool_calls(
-        &self,
-        conversation_id: i64,
-    ) -> Result<Vec<CompletedToolCall>, StoreError> {
+    /// Find tool calls that are in progress (started but not completed).
+    pub fn find_in_progress_tool_calls(&self, conversation_id: i64) -> Result<Vec<PendingToolCallRow>, StoreError> {
+        self.find_tool_calls_where(conversation_id, "started_at IS NOT NULL AND result IS NULL AND error IS NULL")
+    }
+
+    /// Find tool calls that have completed (succeeded or failed).
+    pub fn find_finished_tool_calls(&self, conversation_id: i64) -> Result<Vec<PendingToolCallRow>, StoreError> {
+        self.find_tool_calls_where(conversation_id, "result IS NOT NULL OR error IS NOT NULL")
+    }
+
+    fn find_tool_calls_where(&self, conversation_id: i64, condition: &str) -> Result<Vec<PendingToolCallRow>, StoreError> {
         let conn = self.conn()?;
-        let mut stmt = conn.prepare(
-            "SELECT id, conversation_id, tool_call_id, name, result
+        let sql = format!(
+            "SELECT id, conversation_id, tool_call_id, name, input, result, error, started_at, completed_at
                FROM pending_tool_calls
-              WHERE conversation_id = ?1 AND result IS NOT NULL
-              ORDER BY id",
-        )?;
+              WHERE conversation_id = ?1 AND ({condition})
+              ORDER BY id"
+        );
+        let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(params![conversation_id], |row| {
-            Ok(CompletedToolCall {
+            Ok(PendingToolCallRow {
                 id: row.get(0)?,
                 conversation_id: row.get(1)?,
                 tool_call_id: row.get(2)?,
                 name: row.get(3)?,
-                result: row.get(4)?,
+                input: row.get(4)?,
+                result: row.get(5)?,
+                error: row.get(6)?,
+                started_at: row.get(7)?,
+                completed_at: row.get(8)?,
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
-    /// Find tool calls still waiting for a handler to complete them.
-    pub fn find_pending_tool_call_queue(
-        &self,
-        conversation_id: i64,
-    ) -> Result<Vec<(i64, String, String, String)>, StoreError> {
+    /// Find the latest assistant message in a conversation.
+    pub fn find_latest_assistant_message(&self, conversation_id: i64) -> Result<Option<i64>, StoreError> {
         let conn = self.conn()?;
         let mut stmt = conn.prepare(
-            "SELECT id, tool_call_id, name, input
-               FROM pending_tool_calls
-              WHERE conversation_id = ?1 AND result IS NULL
-              ORDER BY id",
+            "SELECT m.id FROM messages m
+               JOIN chat_messages cm ON cm.message_id = m.id
+              WHERE cm.conversation_id = ?1 AND m.role = 'assistant'
+              ORDER BY m.id DESC LIMIT 1",
         )?;
-        let rows = stmt.query_map(params![conversation_id], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-        })?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+        let id = stmt.query_row(params![conversation_id], |row| row.get(0)).optional()?;
+        Ok(id)
     }
 
-    /// Atomically remove a drained pending row.
+    /// Mark a tool call as started.
+    pub fn mark_tool_call_started(&self, id: i64) -> Result<(), StoreError> {
+        let conn = self.conn()?;
+        conn.execute(
+            "UPDATE pending_tool_calls SET started_at = ?1 WHERE id = ?2",
+            params![now_iso8601(), id],
+        )?;
+        Ok(())
+    }
+
+    /// Write the result of a successful tool call.
+    pub fn complete_tool_call(&self, id: i64, result: &str) -> Result<(), StoreError> {
+        let conn = self.conn()?;
+        conn.execute(
+            "UPDATE pending_tool_calls SET result = ?1, completed_at = ?2 WHERE id = ?3",
+            params![result, now_iso8601(), id],
+        )?;
+        Ok(())
+    }
+
+    /// Write an error for a failed tool call.
+    pub fn fail_tool_call(&self, id: i64, error: &str) -> Result<(), StoreError> {
+        let conn = self.conn()?;
+        conn.execute(
+            "UPDATE pending_tool_calls SET error = ?1, completed_at = ?2 WHERE id = ?3",
+            params![error, now_iso8601(), id],
+        )?;
+        Ok(())
+    }
+
+    /// Remove a fully processed pending row.
     pub fn delete_pending_tool_call(&self, id: i64) -> Result<(), StoreError> {
         let conn = self.conn()?;
         conn.execute("DELETE FROM pending_tool_calls WHERE id = ?1", [id])?;

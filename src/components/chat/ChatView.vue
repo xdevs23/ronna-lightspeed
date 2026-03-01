@@ -17,6 +17,7 @@ import ForkMenu from './ForkMenu.vue'
 import ChatComposer from './ChatComposer.vue'
 import SelectionPopover from './SelectionPopover.vue'
 import ThinkingBlock from './ThinkingBlock.vue'
+import ToolCallBlock from './ToolCallBlock.vue'
 
 const chat = useChatStore()
 const settings = useSettingsStore()
@@ -188,8 +189,11 @@ function onForkNewThread(messageId: number, opts: { background?: boolean }) {
           :key="msg.id"
           class="group/msg"
         >
+          <!-- Tool result messages are invisible plumbing — skip rendering -->
+          <template v-if="msg.role === 'user' && msg.blocks.every(b => b.type === 'tool_result')" />
+
           <!-- User message -->
-          <div v-if="msg.role === 'user'" class="flex flex-col items-end gap-1" :data-message-id="msg.id">
+          <div v-else-if="msg.role === 'user'" class="flex flex-col items-end gap-1" :data-message-id="msg.id">
             <!-- Inline edit mode -->
             <InlineEdit
               v-if="editingMessageId === msg.id"
@@ -245,6 +249,13 @@ function onForkNewThread(messageId: number, opts: { background?: boolean }) {
                   :content="block.content"
                   :title="block.title"
                   :done="true"
+                />
+                <ToolCallBlock
+                  v-else-if="block.type === 'tool_call'"
+                  :name="block.name"
+                  :input="block.input"
+                  :result="chat.toolResults.get(block.tool_call_id)"
+                  :collapsed="chat.collapsedToolCalls.has(block.tool_call_id)"
                 />
                 <div
                   v-else-if="block.type === 'text'"

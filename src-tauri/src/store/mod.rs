@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use rusqlite::Connection;
 
-use crate::reactivity::DeferSignal;
+use crate::reactivity::ChangeLog;
 
 #[derive(Debug, Clone)]
 pub struct PendingToolCall {
@@ -63,9 +63,9 @@ pub enum StoreError {
 #[derive(Clone)]
 pub struct Store {
     conn: Arc<Mutex<Connection>>,
-    /// Fires whenever a relevant table changes (messages, chat_messages,
-    /// code_executions). Backed by rusqlite's `update_hook`.
-    pub changes: DeferSignal,
+    /// Fires whenever a relevant table changes. Backed by rusqlite's
+    /// `update_hook`. Carries `(action, table, rowid)` per change.
+    pub changes: ChangeLog,
 }
 
 impl Store {
@@ -89,13 +89,13 @@ impl Store {
 
         migrations::run(&conn)?;
 
-        let changes = DeferSignal::new(|trigger| {
+        let changes = ChangeLog::new(|push| {
             conn.update_hook(Some(
-                move |_: rusqlite::hooks::Action, _: &str, table: &str, _: i64| {
+                move |action: rusqlite::hooks::Action, _: &str, table: &str, rowid: i64| {
                     match table {
                         "messages" | "chat_messages" | "code_executions"
-                        | "block_tool_call" | "block_tool_result"
-                        | "pending_tool_calls" => trigger(),
+                        | "message_blocks" | "block_tool_call" | "block_tool_result"
+                        | "pending_tool_calls" => push(action as i32, table, rowid),
                         _ => {}
                     }
                 },
@@ -127,6 +127,14 @@ impl Store {
         let conn = self.conn()?;
         f(&conn)
     }
+}
+
+/// ISO 8601 timestamp with local timezone offset.
+/// e.g. `2026-03-01T19:17:09.524+02:00`
+pub(crate) fn now_iso8601() -> String {
+    chrono::Local::now()
+        .fixed_offset()
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, false)
 }
 
 fn path_to_str(path: &Path) -> Result<&str, StoreError> {
@@ -349,8 +357,8 @@ mod tests {
         assert!(s.find_message(m1).unwrap().unwrap().blocks.is_empty());
 
         // Insert thinking block, then text block
-        let tb = s.insert_thinking_block(m1, 0).unwrap();
-        let xb = s.insert_text_block(m1, 1).unwrap();
+        let tb = s.insert_thinking_block(m1).unwrap();
+        let xb = s.insert_text_block(m1).unwrap();
 
         // Append to thinking block
         s.append_block_text(tb, "hmm", 1, 1).unwrap();
@@ -387,10 +395,10 @@ mod tests {
         let m1 = s.insert_message(c1, "assistant", "").unwrap();
 
         // Simulate: thinking → text → thinking → text
-        let _tb1 = s.insert_thinking_block(m1, 0).unwrap();
-        let _xb1 = s.insert_text_block(m1, 1).unwrap();
-        let _tb2 = s.insert_thinking_block(m1, 2).unwrap();
-        let _xb2 = s.insert_text_block(m1, 3).unwrap();
+        let _tb1 = s.insert_thinking_block(m1).unwrap();
+        let _xb1 = s.insert_text_block(m1).unwrap();
+        let _tb2 = s.insert_thinking_block(m1).unwrap();
+        let _xb2 = s.insert_text_block(m1).unwrap();
 
         let msg = s.find_message(m1).unwrap().unwrap();
         assert_eq!(msg.blocks.len(), 4);

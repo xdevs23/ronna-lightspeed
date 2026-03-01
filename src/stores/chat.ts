@@ -31,6 +31,42 @@ export const useChatStore = defineStore('chat', () => {
       : null,
   )
 
+  /** Map tool_call_id → tool_result content for the active conversation. */
+  const toolResults = computed(() => {
+    const map = new Map<string, string>()
+    for (const msg of activeMessages.value) {
+      for (const block of msg.blocks) {
+        if (block.type === 'tool_result') {
+          map.set(block.tool_call_id, block.content)
+        }
+      }
+    }
+    return map
+  })
+
+  /** Set of tool_call_ids that have a subsequent non-tool message after them. */
+  const collapsedToolCalls = computed(() => {
+    const set = new Set<string>()
+    const msgs = activeMessages.value
+    const openToolCallIds: string[] = []
+
+    for (const msg of msgs) {
+      let hasNonToolContent = false
+      for (const block of msg.blocks) {
+        if (block.type === 'tool_call') {
+          openToolCallIds.push(block.tool_call_id)
+        } else if (block.type !== 'tool_result') {
+          hasNonToolContent = true
+        }
+      }
+      if (hasNonToolContent && openToolCallIds.length > 0) {
+        for (const id of openToolCallIds) set.add(id)
+        openToolCallIds.length = 0
+      }
+    }
+    return set
+  })
+
   const activeMessages = computed(() =>
     activeConversationId.value
       ? messageCache.get(activeConversationId.value) ?? []
@@ -335,6 +371,24 @@ export const useChatStore = defineStore('chat', () => {
         break
       }
 
+      case 'blocks_changed': {
+        const cached = messageCache.get(event.conversation_id)
+        if (!cached) break
+        const idx = cached.findIndex((m) => m.id === event.message_id)
+        if (idx < 0) break
+        tauri.findMessage(event.message_id).then((msg) => {
+          if (!msg) return
+          const current = messageCache.get(event.conversation_id)
+          if (!current) return
+          const i = current.findIndex((m) => m.id === event.message_id)
+          if (i < 0) return
+          const updated = [...current]
+          updated[i] = { ...current[i]!, blocks: msg.blocks }
+          messageCache.set(event.conversation_id, updated)
+        })
+        break
+      }
+
       case 'stream_error': {
         flush(event.conversation_id)
         streamErrors.set(event.conversation_id, event.error)
@@ -384,6 +438,8 @@ export const useChatStore = defineStore('chat', () => {
     streamingConversations,
     streamErrors,
     branchPoints,
+    toolResults,
+    collapsedToolCalls,
     ensureLoaded,
     selectConversation,
     create,

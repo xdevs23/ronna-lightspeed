@@ -68,6 +68,11 @@ impl ToolRegistry {
         self.handlers.get(name).map(|h| h.as_ref())
     }
 
+    /// Canonical tool names — used by MCP to build its alias map.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.handlers.keys().map(|s| s.as_str())
+    }
+
     /// Collect LLM-facing tool definitions from all registered handlers.
     pub fn definitions(&self) -> Vec<ToolDefinition> {
         self.handlers.values().map(|h| h.definition()).collect()
@@ -81,60 +86,105 @@ impl ToolRegistry {
     }
 }
 
-/// Dispatch pending queue rows to tool handlers.
+// ─── Tool call lifecycle ────────────────────────────────────────────────────
+//
+// Phase 1 (accept):    new row (started_at IS NULL) → persist block_tool_call → set started_at
+// Phase 2 (execute):   in-progress row → handler executes → write result/error + completed_at
+// Phase 3 (finalize):  finished row → persist block_tool_result → delete row
+
+/// Phase 1: Accept new tool calls.
 ///
-/// For each pending row, calls the handler. If the handler completes
-/// synchronously (`Done`), writes the result to the queue immediately.
-/// If `Pending`, leaves the row — the handler's backing system will
-/// write the result later.
-pub async fn dispatch_pending(conv_id: i64, app: &tauri::AppHandle, registry: &ToolRegistry) {
+/// For each new pending row, persists a `block_tool_call` on the assistant
+/// message so the UI can show the tool call was initiated, then marks the
+/// row as started.
+fn accept_new_tool_calls(conv_id: i64, app: &tauri::AppHandle) {
     let store = app.state::<Store>();
 
-    let pending = match store.find_pending_tool_call_queue(conv_id) {
-        Ok(p) if !p.is_empty() => p,
+    let rows = match store.find_new_tool_calls(conv_id) {
+        Ok(r) if !r.is_empty() => r,
         _ => return,
     };
 
-    for (id, tool_call_id, name, input) in pending {
-        let handler = match registry.get(&name) {
+    for row in &rows {
+        let assistant_id = match store.find_latest_assistant_message(conv_id) {
+            Ok(Some(id)) => id,
+            Ok(None) => {
+                warn!(conv_id, "no assistant message found for tool call block");
+                continue;
+            }
+            Err(e) => {
+                warn!(error = %e, conv_id, "failed to find assistant message");
+                continue;
+            }
+        };
+
+        let _ = store.insert_tool_call_block(assistant_id, &row.tool_call_id, &row.name, &row.input);
+
+        if let Err(e) = store.mark_tool_call_started(row.id) {
+            warn!(error = %e, id = row.id, "failed to mark tool call started");
+        } else {
+            info!(conv_id, name = %row.name, id = row.id, "tool call accepted");
+        }
+    }
+}
+
+/// Phase 2: Execute in-progress tool calls.
+///
+/// For each started-but-not-completed row, dispatches to the appropriate
+/// handler. Synchronous results are written immediately. Async handlers
+/// write results through their own reactive loops.
+async fn execute_tool_calls(conv_id: i64, app: &tauri::AppHandle, registry: &ToolRegistry) {
+    let store = app.state::<Store>();
+
+    let rows = match store.find_in_progress_tool_calls(conv_id) {
+        Ok(r) if !r.is_empty() => r,
+        _ => return,
+    };
+
+    for row in rows {
+        let handler = match registry.get(&row.name) {
             Some(h) => h,
             None => {
-                warn!(name, "no handler registered for tool");
-                let _ = store.complete_tool_call(id, &format!("unknown tool: {name}"));
+                warn!(name = %row.name, "no handler registered for tool");
+                let _ = store.fail_tool_call(row.id, &format!("unknown tool: {}", row.name));
                 continue;
             }
         };
 
         let ctx = ToolContext {
             conversation_id: conv_id,
-            tool_call_id: &tool_call_id,
-            pending_tool_call_id: id,
+            tool_call_id: &row.tool_call_id,
+            pending_tool_call_id: row.id,
             app,
         };
 
-        info!(name, conv_id, "dispatching tool call");
-        let outcome = handler.execute(&input, ctx).await;
+        info!(name = %row.name, conv_id, "executing tool call");
+        let outcome = handler.execute(&row.input, ctx).await;
 
         if let ToolOutcome::Done(result) = outcome {
-            let _ = store.complete_tool_call(id, &result);
+            let _ = store.complete_tool_call(row.id, &result);
         }
     }
 }
 
-/// Drain completed queue rows into chat tool_result blocks.
+/// Phase 3: Finalize completed tool calls.
 ///
-/// For each completed row, atomically inserts a tool_result_block
-/// on a user message and deletes the queue row.
-pub fn drain_completed(conv_id: i64, app: &tauri::AppHandle) {
+/// For each finished row (result or error), persists a `block_tool_result`
+/// on a user message, emits `MessageCreated`, and deletes the pending row.
+fn finalize_tool_calls(conv_id: i64, app: &tauri::AppHandle) {
     let store = app.state::<Store>();
-    let bus = app.state::<EventBus>();
+    let bus = app.state::<std::sync::Arc<EventBus>>();
 
-    let completed = match store.find_completed_tool_calls(conv_id) {
-        Ok(c) if !c.is_empty() => c,
+    let rows = match store.find_finished_tool_calls(conv_id) {
+        Ok(r) if !r.is_empty() => r,
         _ => return,
     };
 
-    for call in &completed {
+    for row in &rows {
+        let content = row.result.as_deref()
+            .or(row.error.as_deref())
+            .unwrap_or("");
+
         let message_id = match store.insert_message(conv_id, "user", "") {
             Ok(id) => id,
             Err(e) => {
@@ -143,8 +193,8 @@ pub fn drain_completed(conv_id: i64, app: &tauri::AppHandle) {
             }
         };
 
-        let _ = store.insert_tool_result_block(message_id, 0, &call.tool_call_id, &call.result);
-        let _ = store.delete_pending_tool_call(call.id);
+        let _ = store.insert_tool_result_block(message_id, &row.tool_call_id, content);
+        let _ = store.delete_pending_tool_call(row.id);
 
         bus.send(BusEvent::MessageCreated {
             conversation_id: conv_id,
@@ -152,21 +202,19 @@ pub fn drain_completed(conv_id: i64, app: &tauri::AppHandle) {
         });
     }
 
-    info!(conv_id, count = completed.len(), "drained tool results");
+    info!(conv_id, count = rows.len(), "finalized tool calls");
 }
 
 // ─── Reactive loops ─────────────────────────────────────────────────────────
 
 /// Spawn the independent reactive loops that drive the tool pipeline for a
 /// single conversation. Returns handles so the caller can abort on shutdown.
-///
-/// Generic framework loops (dispatcher + drainer) live here. Handler-specific
-/// loops are spawned by querying each registered handler's `spawn_reactor`.
 pub fn spawn_pipeline(conv_id: i64, app: tauri::AppHandle) -> Vec<JoinHandle<()>> {
     let registry = app.state::<ToolRegistry>();
     let mut handles = vec![
-        tokio::spawn(run_dispatcher(conv_id, app.clone())),
-        tokio::spawn(run_drainer(conv_id, app.clone())),
+        tokio::spawn(run_acceptor(conv_id, app.clone())),
+        tokio::spawn(run_executor(conv_id, app.clone())),
+        tokio::spawn(run_finalizer(conv_id, app.clone())),
     ];
     for handler in registry.handlers.values() {
         if let Some(h) = handler.spawn_reactor(conv_id, app.clone()) {
@@ -176,27 +224,33 @@ pub fn spawn_pipeline(conv_id: i64, app: tauri::AppHandle) -> Vec<JoinHandle<()>
     handles
 }
 
-/// Watches `pending_tool_calls` for unhandled rows and dispatches them to
-/// registered tool handlers.
-async fn run_dispatcher(conv_id: i64, app: tauri::AppHandle) {
+async fn run_acceptor(conv_id: i64, app: tauri::AppHandle) {
+    let store = app.state::<Store>();
+    let db_changes = store.changes.clone();
+
+    reactive! {
+        db_changes.react();
+        accept_new_tool_calls(conv_id, &app);
+    }
+}
+
+async fn run_executor(conv_id: i64, app: tauri::AppHandle) {
     let store = app.state::<Store>();
     let registry = app.state::<ToolRegistry>();
     let db_changes = store.changes.clone();
 
     reactive! {
         db_changes.react();
-        dispatch_pending(conv_id, &app, &registry).await;
+        execute_tool_calls(conv_id, &app, &registry).await;
     }
 }
 
-/// Watches `pending_tool_calls` for completed rows and moves results into
-/// the chat as tool_result blocks.
-async fn run_drainer(conv_id: i64, app: tauri::AppHandle) {
+async fn run_finalizer(conv_id: i64, app: tauri::AppHandle) {
     let store = app.state::<Store>();
     let db_changes = store.changes.clone();
 
     reactive! {
         db_changes.react();
-        drain_completed(conv_id, &app);
+        finalize_tool_calls(conv_id, &app);
     }
 }

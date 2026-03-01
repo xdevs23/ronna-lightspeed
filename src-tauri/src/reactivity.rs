@@ -169,36 +169,125 @@ impl Clone for DeferSignal {
     }
 }
 
+// ─── ChangeLog ─────────────────────────────────────────────────────────
+
+/// A change event from SQLite's update hook.
+#[derive(Debug, Clone)]
+pub struct ChangeEvent {
+    pub action: i32, // 9 = DELETE, 18 = INSERT, 23 = UPDATE (rusqlite Action repr)
+    pub table: String,
+    pub rowid: i64,
+}
+
+/// A reactive dependency that buffers change metadata from an external
+/// source. Combines `DeferSignal` (wake subscribers) with a payload
+/// buffer (what changed). Used by the `reactive!(source)` macro form.
+pub struct ChangeLog {
+    subscribers: Subscribers,
+    buffer: Arc<Mutex<Vec<ChangeEvent>>>,
+}
+
+impl ChangeLog {
+    /// Create a change log. The `setup` closure receives a push callback —
+    /// call it with change metadata whenever the external source mutates.
+    ///
+    /// ```ignore
+    /// let db_changes = ChangeLog::new(|push| {
+    ///     conn.update_hook(Some(move |action, _db, table, rowid| {
+    ///         push(action as i32, table, rowid);
+    ///     }));
+    /// });
+    /// ```
+    pub fn new<F>(setup: F) -> Self
+    where
+        F: FnOnce(Arc<dyn Fn(i32, &str, i64) + Send + Sync>),
+    {
+        let subscribers: Subscribers = Arc::new(Mutex::new(Vec::new()));
+        let buffer: Arc<Mutex<Vec<ChangeEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let push = {
+            let subs = Arc::clone(&subscribers);
+            let buf = Arc::clone(&buffer);
+            Arc::new(move |action: i32, table: &str, rowid: i64| {
+                buf.lock().unwrap().push(ChangeEvent {
+                    action,
+                    table: table.to_owned(),
+                    rowid,
+                });
+                wake(&subs);
+            })
+        };
+        setup(push);
+        Self { subscribers, buffer }
+    }
+
+    /// Drain accumulated changes and subscribe for future ones.
+    /// Called internally by `reactive!(source) { body }`.
+    pub fn drain(&self) -> Vec<ChangeEvent> {
+        track(&self.subscribers);
+        std::mem::take(&mut *self.buffer.lock().unwrap())
+    }
+
+    /// Declare a dependency without consuming changes.
+    /// For loops that don't need the payload.
+    pub fn react(&self) {
+        track(&self.subscribers);
+    }
+}
+
+impl Clone for ChangeLog {
+    fn clone(&self) -> Self {
+        Self {
+            subscribers: Arc::clone(&self.subscribers),
+            buffer: Arc::clone(&self.buffer),
+        }
+    }
+}
+
 // ─── reactive! ──────────────────────────────────────────────────────────
 
-/// Run a reactive loop. The closure executes, and every `.get()` or
-/// `.react()` call inside it subscribes the scope. After the closure
-/// returns, the loop awaits any dependency change, then re-runs.
-/// Dependencies are re-tracked each iteration.
+/// Run a reactive loop. Two forms:
 ///
+/// **Signal-only** — body re-runs on any tracked dependency change:
 /// ```ignore
 /// reactive! {
-///     if !latched.get() {
-///         // do work
-///     }
+///     if !latched.get() { /* ... */ }
 ///     db_changes.react();
 /// }
 /// ```
+///
+/// **Change-driven** — body runs once per `ChangeEvent` from a `ChangeLog`.
+/// The caller names the loop variable:
+/// ```ignore
+/// reactive!(db_changes, change, {
+///     if change.table == "message_blocks" {
+///         // handle block change
+///     }
+/// });
+/// ```
 #[macro_export]
 macro_rules! reactive {
+    ($source:expr, $change:ident, $($body:tt)*) => {
+        loop {
+            let scope = ::std::sync::Arc::new(::tokio::sync::Notify::new());
+            $crate::reactivity::SCOPE
+                .scope(::std::sync::Arc::clone(&scope), async {
+                    for $change in $source.drain() {
+                        let _ = &$change;
+                        $($body)*
+                    }
+                })
+                .await;
+            scope.notified().await;
+        }
+    };
     ($($body:tt)*) => {
         loop {
             let scope = ::std::sync::Arc::new(::tokio::sync::Notify::new());
-            // Run the body with scope tracking. Every .get() / .react()
-            // subscribes this scope's Notify on the signal's subscriber list.
             $crate::reactivity::SCOPE
                 .scope(::std::sync::Arc::clone(&scope), async {
                     $($body)*
                 })
                 .await;
-            // Await any tracked dependency to fire.
-            // notify_one() stores a permit, so signals that fire between
-            // the closure finishing and this await are not lost.
             scope.notified().await;
         }
     };

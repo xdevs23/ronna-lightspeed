@@ -114,18 +114,9 @@ impl NdjsonParser {
                         vec![Ok(StreamEvent::ThinkingStart)]
                     }
                     "tool_use" => {
+                        // CC handles tool calls via MCP — skip stream-side tool events.
                         self.active_block = ActiveBlock::ToolUse;
-                        let (Some(id), Some(name)) = (
-                            event["content_block"]["id"].as_str(),
-                            event["content_block"]["name"].as_str(),
-                        ) else {
-                            warn!("claude ndjson: tool_use content_block_start missing id or name");
-                            return vec![];
-                        };
-                        vec![Ok(StreamEvent::ToolUseStart {
-                            id: id.to_string(),
-                            name: name.to_string(),
-                        })]
+                        vec![]
                     }
                     other => {
                         self.active_block = ActiveBlock::None;
@@ -156,11 +147,8 @@ impl NdjsonParser {
                         vec![Ok(StreamEvent::ThinkingDelta { text: text.to_string() })]
                     }
                     "input_json_delta" => {
-                        let Some(json) = event["delta"]["partial_json"].as_str() else {
-                            warn!("claude ndjson: input_json_delta missing delta.partial_json");
-                            return vec![];
-                        };
-                        vec![Ok(StreamEvent::ToolUseInputDelta { json: json.to_string() })]
+                        // CC handles tool calls via MCP — skip stream-side tool events.
+                        vec![]
                     }
                     other => {
                         info!(delta_type = other, "claude stream: skipping unknown content_block_delta");
@@ -173,7 +161,7 @@ impl NdjsonParser {
                 let prev = self.active_block;
                 self.active_block = ActiveBlock::None;
                 match prev {
-                    ActiveBlock::ToolUse => vec![Ok(StreamEvent::ToolUseEnd)],
+                    ActiveBlock::ToolUse => vec![],
                     ActiveBlock::Thinking => vec![Ok(StreamEvent::ThinkingEnd)],
                     _ => vec![],
                 }

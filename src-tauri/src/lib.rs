@@ -545,8 +545,13 @@ pub fn run() {
 
             let manager = SessionManager::load(&store);
 
-            let (mcp_server, mcp_listener) = runtime::mcp::McpServer::bind()
-                .expect("failed to bind MCP server");
+            let bus = std::sync::Arc::new(EventBus::new());
+
+            let tool_registry = tools::ToolRegistry::with_builtins();
+            let (mcp_server, mcp_listener) = runtime::mcp::McpServer::bind(
+                tool_registry.names(),
+                bus.clone(),
+            ).expect("failed to bind MCP server");
 
             let registry = build_registry(mcp_server.clone());
             store.with_conn(|conn| {
@@ -557,8 +562,8 @@ pub fn run() {
             app.manage(store);
             app.manage(registry);
             app.manage(manager);
-            app.manage(EventBus::new());
-            app.manage(tools::ToolRegistry::with_builtins());
+            app.manage(bus);
+            app.manage(tool_registry);
             app.manage(mcp_server.clone());
 
             mcp_server.spawn(mcp_listener);

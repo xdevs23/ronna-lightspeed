@@ -164,7 +164,7 @@ pub struct StreamUsage {
     pub output_tokens: u32,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, strum::IntoStaticStr)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum BusEvent {
     MessageCreated {
@@ -211,6 +211,18 @@ pub enum BusEvent {
         conversation_id: i64,
         message_id: i64,
     },
+    ToolCallReceived {
+        conversation_id: i64,
+        tool_call_id: String,
+        name: String,
+        input: String,
+    },
+    /// Data-plane notification: blocks on a message changed in the DB.
+    /// Frontend re-fetches the message's blocks.
+    BlocksChanged {
+        conversation_id: i64,
+        message_id: i64,
+    },
     // ─── Intent events (IPC → reactor) ─────────────────────────────────
 
     DraftPromoted {
@@ -253,6 +265,8 @@ impl BusEvent {
             | Self::ThinkingDelta { conversation_id, .. }
             | Self::ThinkingBlockDone { conversation_id, .. }
             | Self::TextBlockStart { conversation_id, .. }
+            | Self::ToolCallReceived { conversation_id, .. }
+            | Self::BlocksChanged { conversation_id, .. }
             | Self::DraftPromoted { conversation_id, .. }
             | Self::MessageAppended { conversation_id, .. }
             | Self::InterruptRequested { conversation_id, .. }

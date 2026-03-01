@@ -117,12 +117,12 @@ impl Store {
             .map_err(|e| StoreError::Sqlite(rusqlite::Error::ToSqlConversionFailure(Box::new(e))))?;
         let conn = self.conn()?;
         conn.execute(
-            "INSERT INTO provider_cache (message_id, provider_type, representation)
-             VALUES (?1, ?2, ?3)
+            "INSERT INTO provider_cache (message_id, provider_type, representation, cached_at)
+             VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(message_id, provider_type) DO UPDATE SET
                representation = excluded.representation,
-               cached_at = datetime('now')",
-            params![message_id, provider_type, json],
+               cached_at = excluded.cached_at",
+            params![message_id, provider_type, json, super::now_iso8601()],
         )?;
         Ok(())
     }

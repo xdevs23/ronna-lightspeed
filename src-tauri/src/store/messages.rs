@@ -6,7 +6,7 @@ use crate::chat::{ChatMessage, InputBlock, MessageRole, MessageStatus};
 use super::PendingToolCall;
 
 use super::blocks::{load_blocks_batch, load_blocks_for_message};
-use super::{Store, StoreError};
+use super::{Store, StoreError, now_iso8601};
 
 impl Store {
     /// Insert a message with a single text block. Convenience for the common
@@ -21,12 +21,13 @@ impl Store {
             "assistant" => "created",
             _ => "staged",
         };
+        let now = now_iso8601();
         let mut conn = self.conn()?;
         let tx = conn.transaction()?;
 
         tx.execute(
-            "INSERT INTO messages (role, status) VALUES (?1, ?2)",
-            (role, status),
+            "INSERT INTO messages (role, status, created_at) VALUES (?1, ?2, ?3)",
+            params![role, status, now],
         )?;
         let message_id = tx.last_insert_rowid();
 
@@ -40,8 +41,8 @@ impl Store {
         // stream events arrive (thinking, text, tool_use can interleave).
         if !content.is_empty() {
             tx.execute(
-                "INSERT INTO message_blocks (message_id, position, block_type) VALUES (?1, 0, 'text')",
-                [message_id],
+                "INSERT INTO message_blocks (message_id, position, block_type, created_at) VALUES (?1, 0, 'text', ?2)",
+                params![message_id, now],
             )?;
             let block_id = tx.last_insert_rowid();
 
@@ -62,12 +63,13 @@ impl Store {
         chat_id: i64,
         blocks: &[InputBlock],
     ) -> Result<i64, StoreError> {
+        let now = now_iso8601();
         let mut conn = self.conn()?;
         let tx = conn.transaction()?;
 
         tx.execute(
-            "INSERT INTO messages (role, status) VALUES ('user', 'staged')",
-            [],
+            "INSERT INTO messages (role, status, created_at) VALUES ('user', 'staged', ?1)",
+            params![now],
         )?;
         let message_id = tx.last_insert_rowid();
 
@@ -76,12 +78,12 @@ impl Store {
             (chat_id, message_id),
         )?;
 
-        for (pos, block) in blocks.iter().enumerate() {
+        for block in blocks {
             match block {
                 InputBlock::Text { content } => {
                     tx.execute(
-                        "INSERT INTO message_blocks (message_id, position, block_type) VALUES (?1, ?2, 'text')",
-                        params![message_id, pos as i64],
+                        "INSERT INTO message_blocks (message_id, position, block_type, created_at) VALUES (?1, 0, 'text', ?2)",
+                        params![message_id, now],
                     )?;
                     let block_id = tx.last_insert_rowid();
                     tx.execute(
@@ -91,8 +93,8 @@ impl Store {
                 }
                 InputBlock::Quote { quoted_message_id, substring_start, substring_end } => {
                     tx.execute(
-                        "INSERT INTO message_blocks (message_id, position, block_type) VALUES (?1, ?2, 'quote')",
-                        params![message_id, pos as i64],
+                        "INSERT INTO message_blocks (message_id, position, block_type, created_at) VALUES (?1, 0, 'quote', ?2)",
+                        params![message_id, now],
                     )?;
                     let block_id = tx.last_insert_rowid();
                     tx.execute(
@@ -224,7 +226,7 @@ impl Store {
                  WHERE block_id = (
                      SELECT mb.id FROM message_blocks mb
                      WHERE mb.message_id = ?2 AND mb.block_type = 'text'
-                     ORDER BY mb.position LIMIT 1
+                     ORDER BY mb.created_at, mb.id LIMIT 1
                  )",
                 params![text, id],
             )?;
@@ -252,7 +254,7 @@ impl Store {
                  WHERE block_id = (
                      SELECT mb.id FROM message_blocks mb
                      WHERE mb.message_id = ?2 AND mb.block_type = 'text'
-                     ORDER BY mb.position LIMIT 1
+                     ORDER BY mb.created_at, mb.id LIMIT 1
                  )",
                 params![text, id],
             )?;
@@ -264,11 +266,119 @@ impl Store {
 
     // ─── Block-level operations (dynamic block creation for streaming) ──
 
-    pub fn insert_text_block(&self, message_id: i64, position: i64) -> Result<i64, StoreError> {
+    /// Append text to the most recent block of `block_type` on a message.
+    /// The target block is resolved via subquery — no caller-side lookup needed.
+    /// Returns `true` if a block was found and updated, `false` if no block of
+    /// that type exists (caller should create one).
+    pub fn append_to_latest_block(
+        &self,
+        message_id: i64,
+        block_type: &str,
+        text: &str,
+        seq: i64,
+        ts: i64,
+    ) -> Result<bool, StoreError> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+
+        let updated = tx.execute(
+            "UPDATE messages SET seq = ?1, ts = ?2
+             WHERE id = ?3 AND (seq < ?1 OR ts < ?2)",
+            params![seq, ts, message_id],
+        )?;
+        if updated == 0 {
+            tx.commit()?;
+            return Ok(false);
+        }
+
+        let table = match block_type {
+            "thinking" => "block_thinking",
+            _ => "block_text",
+        };
+        let rows = tx.execute(
+            &format!(
+                "UPDATE {table} SET content = content || ?1
+                 WHERE block_id = (
+                     SELECT id FROM message_blocks
+                     WHERE message_id = ?2 AND block_type = ?3
+                     ORDER BY created_at DESC, id DESC LIMIT 1
+                 )"
+            ),
+            params![text, message_id, block_type],
+        )?;
+
+        tx.commit()?;
+        Ok(rows > 0)
+    }
+
+    /// Overwrite the text of the most recent block of `block_type` on a message.
+    /// When `before_ts` is set, only considers blocks created at or before that
+    /// timestamp — used by ContentFinal to target the correct segment.
+    pub fn set_latest_block_text(
+        &self,
+        message_id: i64,
+        block_type: &str,
+        text: &str,
+        seq: i64,
+        ts: i64,
+        before_ts: Option<&str>,
+    ) -> Result<(), StoreError> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+
+        let updated = tx.execute(
+            "UPDATE messages SET seq = ?1, ts = ?2
+             WHERE id = ?3 AND (seq < ?1 OR ts < ?2)",
+            params![seq, ts, message_id],
+        )?;
+        if updated == 0 {
+            tx.commit()?;
+            return Ok(());
+        }
+
+        let table = match block_type {
+            "thinking" => "block_thinking",
+            _ => "block_text",
+        };
+
+        match before_ts {
+            Some(before) => {
+                tx.execute(
+                    &format!(
+                        "UPDATE {table} SET content = ?1
+                         WHERE block_id = (
+                             SELECT id FROM message_blocks
+                             WHERE message_id = ?2 AND block_type = ?3 AND created_at <= ?4
+                             ORDER BY created_at DESC, id DESC LIMIT 1
+                         )"
+                    ),
+                    params![text, message_id, block_type, before],
+                )?;
+            }
+            None => {
+                tx.execute(
+                    &format!(
+                        "UPDATE {table} SET content = ?1
+                         WHERE block_id = (
+                             SELECT id FROM message_blocks
+                             WHERE message_id = ?2 AND block_type = ?3
+                             ORDER BY created_at DESC, id DESC LIMIT 1
+                         )"
+                    ),
+                    params![text, message_id, block_type],
+                )?;
+            }
+        }
+
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn insert_text_block(&self, message_id: i64) -> Result<i64, StoreError> {
         let conn = self.conn()?;
         conn.execute(
-            "INSERT INTO message_blocks (message_id, position, block_type) VALUES (?1, ?2, 'text')",
-            params![message_id, position],
+            "INSERT INTO message_blocks (message_id, position, block_type, created_at) VALUES (?1, 0, 'text', ?2)",
+            params![message_id, now_iso8601()],
         )?;
         let block_id = conn.last_insert_rowid();
         conn.execute(
@@ -278,11 +388,11 @@ impl Store {
         Ok(block_id)
     }
 
-    pub fn insert_thinking_block(&self, message_id: i64, position: i64) -> Result<i64, StoreError> {
+    pub fn insert_thinking_block(&self, message_id: i64) -> Result<i64, StoreError> {
         let conn = self.conn()?;
         conn.execute(
-            "INSERT INTO message_blocks (message_id, position, block_type) VALUES (?1, ?2, 'thinking')",
-            params![message_id, position],
+            "INSERT INTO message_blocks (message_id, position, block_type, created_at) VALUES (?1, 0, 'thinking', ?2)",
+            params![message_id, now_iso8601()],
         )?;
         let block_id = conn.last_insert_rowid();
         conn.execute(
@@ -295,15 +405,14 @@ impl Store {
     pub fn insert_tool_call_block(
         &self,
         message_id: i64,
-        position: i64,
         tool_call_id: &str,
         name: &str,
         input: &str,
     ) -> Result<i64, StoreError> {
         let conn = self.conn()?;
         conn.execute(
-            "INSERT INTO message_blocks (message_id, position, block_type) VALUES (?1, ?2, 'tool_call')",
-            params![message_id, position],
+            "INSERT INTO message_blocks (message_id, position, block_type, created_at) VALUES (?1, 0, 'tool_call', ?2)",
+            params![message_id, now_iso8601()],
         )?;
         let block_id = conn.last_insert_rowid();
         conn.execute(
@@ -329,14 +438,13 @@ impl Store {
     pub fn insert_tool_result_block(
         &self,
         message_id: i64,
-        position: i64,
         tool_call_id: &str,
         content: &str,
     ) -> Result<i64, StoreError> {
         let conn = self.conn()?;
         conn.execute(
-            "INSERT INTO message_blocks (message_id, position, block_type) VALUES (?1, ?2, 'tool_result')",
-            params![message_id, position],
+            "INSERT INTO message_blocks (message_id, position, block_type, created_at) VALUES (?1, 0, 'tool_result', ?2)",
+            params![message_id, now_iso8601()],
         )?;
         let block_id = conn.last_insert_rowid();
         conn.execute(
@@ -363,7 +471,7 @@ impl Store {
                     SELECT 1 FROM block_tool_result btr
                     WHERE btr.tool_call_id = btc.tool_call_id
                 )
-              ORDER BY mb.position",
+              ORDER BY mb.created_at, mb.id",
         )?;
         let rows = stmt.query_map(params![conversation_id], |row| {
             Ok(PendingToolCall {
@@ -460,6 +568,23 @@ impl Store {
         Ok(count as usize)
     }
 
+    /// Resolve a message_blocks rowid to its (message_id, conversation_id).
+    /// Used by the block watcher to map DB change events to bus events.
+    pub fn message_id_for_block(&self, block_rowid: i64) -> Result<Option<(i64, i64)>, StoreError> {
+        let conn = self.conn()?;
+        conn.query_row(
+            "SELECT mb.message_id, cm.chat_id
+             FROM message_blocks mb
+             JOIN chat_messages cm ON cm.message_id = mb.message_id
+             WHERE mb.id = ?1
+             LIMIT 1",
+            [block_rowid],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
     // ─── Cleanup & delivery ─────────────────────────────────────────────
 
     pub fn gc_orphan_messages(&self) -> Result<u64, StoreError> {
@@ -473,7 +598,7 @@ impl Store {
 
     pub fn mark_messages_delivered(&self, message_ids: &[i64]) -> Result<(), StoreError> {
         let conn = self.conn()?;
-        let now = chrono::Utc::now().to_rfc3339();
+        let now = now_iso8601();
         for &id in message_ids {
             conn.execute(
                 "UPDATE messages SET delivered_at = ?1 WHERE id = ?2 AND delivered_at IS NULL",

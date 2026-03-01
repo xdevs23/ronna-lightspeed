@@ -39,6 +39,7 @@ tokio-stream = { version = "0.1", features = ["io-util"] }
 async-trait = "0.1"
 axum = "0.8"
 dashmap = "6"
+strum = { version = "0.28.0", features = ["derive"] }
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
