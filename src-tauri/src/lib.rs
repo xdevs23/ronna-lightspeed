@@ -15,6 +15,7 @@ pub mod sandbox;
 pub mod session;
 pub mod skills;
 pub mod store;
+pub mod tools;
 pub mod turns;
 pub mod worktree;
 mod platform;
