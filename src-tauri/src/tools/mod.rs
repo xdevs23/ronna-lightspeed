@@ -2,23 +2,34 @@ mod execute_code;
 
 use std::collections::HashMap;
 
-/// The result of a tool handler execution.
-pub struct ToolResult {
-    pub ok: bool,
-    pub output: String,
+use tauri::Manager;
+use tracing::{info, warn};
+
+use crate::chat::BusEvent;
+use crate::store::Store;
+use crate::turns::EventBus;
+
+/// The outcome of a tool handler invocation.
+pub enum ToolOutcome {
+    /// Handler completed synchronously. Result is ready.
+    Done(String),
+    /// Handler enqueued work in a backing store. The backing system
+    /// will call `complete_tool_call` when the work finishes.
+    Pending,
 }
 
 /// Context passed to tool handlers for execution.
 pub struct ToolContext<'a> {
     pub conversation_id: i64,
     pub tool_call_id: &'a str,
+    pub pending_tool_call_id: i64,
     pub app: &'a tauri::AppHandle,
 }
 
 /// A tool handler knows how to execute one kind of tool call.
 #[async_trait::async_trait]
 pub trait ToolHandler: Send + Sync {
-    async fn execute(&self, input: &str, ctx: ToolContext<'_>) -> ToolResult;
+    async fn execute(&self, input: &str, ctx: ToolContext<'_>) -> ToolOutcome;
 }
 
 /// Registry of tool handlers keyed by tool name.
@@ -47,4 +58,78 @@ impl ToolRegistry {
         reg.register("execute_code", execute_code::ExecuteCodeHandler);
         reg
     }
+}
+
+/// Dispatch pending queue rows to tool handlers.
+///
+/// For each pending row, calls the handler. If the handler completes
+/// synchronously (`Done`), writes the result to the queue immediately.
+/// If `Pending`, leaves the row — the handler's backing system will
+/// write the result later.
+pub async fn dispatch_pending(conv_id: i64, app: &tauri::AppHandle, registry: &ToolRegistry) {
+    let store = app.state::<Store>();
+
+    let pending = match store.find_pending_tool_call_queue(conv_id) {
+        Ok(p) if !p.is_empty() => p,
+        _ => return,
+    };
+
+    for (id, tool_call_id, name, input) in pending {
+        let handler = match registry.get(&name) {
+            Some(h) => h,
+            None => {
+                warn!(name, "no handler registered for tool");
+                let _ = store.complete_tool_call(id, &format!("unknown tool: {name}"));
+                continue;
+            }
+        };
+
+        let ctx = ToolContext {
+            conversation_id: conv_id,
+            tool_call_id: &tool_call_id,
+            pending_tool_call_id: id,
+            app,
+        };
+
+        info!(name, conv_id, "dispatching tool call");
+        let outcome = handler.execute(&input, ctx).await;
+
+        if let ToolOutcome::Done(result) = outcome {
+            let _ = store.complete_tool_call(id, &result);
+        }
+    }
+}
+
+/// Drain completed queue rows into chat tool_result blocks.
+///
+/// For each completed row, atomically inserts a tool_result_block
+/// on a user message and deletes the queue row.
+pub fn drain_completed(conv_id: i64, app: &tauri::AppHandle) {
+    let store = app.state::<Store>();
+    let bus = app.state::<EventBus>();
+
+    let completed = match store.find_completed_tool_calls(conv_id) {
+        Ok(c) if !c.is_empty() => c,
+        _ => return,
+    };
+
+    for call in &completed {
+        let message_id = match store.insert_message(conv_id, "user", "") {
+            Ok(id) => id,
+            Err(e) => {
+                warn!(error = %e, "failed to insert tool result message");
+                continue;
+            }
+        };
+
+        let _ = store.insert_tool_result_block(message_id, 0, &call.tool_call_id, &call.result);
+        let _ = store.delete_pending_tool_call(call.id);
+
+        bus.send(BusEvent::MessageCreated {
+            conversation_id: conv_id,
+            message_id,
+        });
+    }
+
+    info!(conv_id, count = completed.len(), "drained tool results");
 }
