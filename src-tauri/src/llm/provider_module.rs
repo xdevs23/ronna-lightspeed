@@ -8,7 +8,7 @@ use crate::chat::Block;
 use crate::store::StoreError;
 
 use super::render;
-use super::types::{EventStream, LlmError, Message, MessageContent, ModelInfo};
+use super::types::{EventStream, LlmError, Message, MessageContent, ModelInfo, ToolDefinition};
 
 /// Provider-specific context passed to stream operations.
 /// The caller reads config + session state from the DB and packs it here.
@@ -18,6 +18,7 @@ pub struct StreamContext {
     pub messages: Vec<Message>,
     pub model: String,
     pub session_id: Option<String>,
+    pub tools: Vec<ToolDefinition>,
 }
 
 /// Result from a stream operation — carries the event stream plus any

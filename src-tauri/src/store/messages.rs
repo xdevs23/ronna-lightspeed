@@ -313,6 +313,19 @@ impl Store {
         Ok(block_id)
     }
 
+    pub fn update_tool_call_block_input(
+        &self,
+        block_id: i64,
+        input: &str,
+    ) -> Result<(), StoreError> {
+        let conn = self.conn()?;
+        conn.execute(
+            "UPDATE block_tool_call SET input = ?1 WHERE block_id = ?2",
+            params![input, block_id],
+        )?;
+        Ok(())
+    }
+
     pub fn insert_tool_result_block(
         &self,
         message_id: i64,

@@ -379,6 +379,47 @@ impl ProviderModule for AnthropicModule {
         Some("claude-haiku-4-5-20251001")
     }
 
+    fn render_message(&self, blocks: &[crate::chat::Block]) -> MessageContent {
+        use crate::chat::Block;
+
+        let has_tool_blocks = blocks.iter().any(|b| matches!(b, Block::ToolCall { .. } | Block::ToolResult { .. }));
+
+        if !has_tool_blocks {
+            return super::render::render_blocks_to_text(blocks);
+        }
+
+        let parts: Vec<ContentPart> = blocks
+            .iter()
+            .filter_map(|block| match block {
+                Block::Text { content, .. } => Some(ContentPart::Text { text: content.clone() }),
+                Block::ToolCall { tool_call_id, name, input, .. } => {
+                    let input_value = serde_json::from_str(input)
+                        .unwrap_or(Value::String(input.clone()));
+                    Some(ContentPart::ToolUse {
+                        id: tool_call_id.clone(),
+                        name: name.clone(),
+                        input: input_value,
+                    })
+                }
+                Block::ToolResult { tool_call_id, content, .. } => {
+                    Some(ContentPart::ToolResult {
+                        tool_use_id: tool_call_id.clone(),
+                        content: content.clone(),
+                    })
+                }
+                Block::Thinking { .. } => None,
+                Block::Quote { text, .. } => Some(ContentPart::Text {
+                    text: super::render::render_quote(text),
+                }),
+                Block::Code { language, content, .. } => Some(ContentPart::Text {
+                    text: super::render::render_code(language.as_deref(), content),
+                }),
+            })
+            .collect();
+
+        MessageContent::Parts(parts)
+    }
+
     fn initialize_storage(&self, conn: &Connection) -> Result<(), StoreError> {
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS provider_anthropic (
@@ -461,8 +502,8 @@ impl ProviderModule for AnthropicModule {
             let request = CompletionRequest {
                 model: ctx.model,
                 messages: ctx.messages,
-                tools: vec![],
-                max_tokens: 4096,
+                tools: ctx.tools,
+                max_tokens: u32::MAX,
                 temperature: None,
                 stream: true,
             };

@@ -573,8 +573,8 @@ impl ProviderModule for OpenAiModule {
             let request = CompletionRequest {
                 model: ctx.model,
                 messages: ctx.messages,
-                tools: vec![],
-                max_tokens: 4096,
+                tools: ctx.tools.clone(),
+                max_tokens: u32::MAX,
                 temperature: None,
                 stream: true,
             };
@@ -672,8 +672,8 @@ impl ProviderModule for OpenRouterModule {
             let request = CompletionRequest {
                 model: ctx.model,
                 messages: ctx.messages,
-                tools: vec![],
-                max_tokens: 4096,
+                tools: ctx.tools.clone(),
+                max_tokens: u32::MAX,
                 temperature: None,
                 stream: true,
             };

@@ -543,6 +543,7 @@ impl TitleActor {
                 messages: llm_messages,
                 model: title_model,
                 session_id: None,
+                tools: vec![],
             })
             .await
         {
@@ -791,6 +792,7 @@ async fn run_chat_stream_inner(
             messages: llm_messages,
             model: conv.model.external_id,
             session_id,
+            tools: app.state::<tools::ToolRegistry>().definitions(),
         })
         .await
         .map_err(|e| e.to_string())?;
@@ -848,6 +850,10 @@ async fn run_chat_stream_inner(
     let mut text_block_ids: Vec<i64> = Vec::new();
     let mut thinking_block_ids: Vec<i64> = Vec::new();
     let mut content_final_received = false;
+
+    // Tool use tracking — accumulates the input JSON across deltas.
+    // On ToolUseEnd the block is finalized and a pending_tool_calls row is enqueued.
+    let mut current_tool_call: Option<(i64, String, String, String)> = None; // (block_id, tool_call_id, name, input_json)
 
     while let Some(event) = events.next().await {
         match event {
@@ -1062,9 +1068,36 @@ async fn run_chat_stream_inner(
                 });
                 return Err(e.to_string());
             }
-            other => {
-                tracing::debug!(conversation_id, event = ?other, "unhandled stream event");
+            // --- Tool use blocks ---
+
+            Ok(llm::types::StreamEvent::ToolUseStart { id, name }) => {
+                // A new tool use block invalidates the current text block
+                current_text_block = None;
+
+                let block_id = store
+                    .insert_tool_call_block(assistant_id, next_position, &id, &name, "")
+                    .map_err(|e| e.to_string())?;
+                next_position += 1;
+                current_tool_call = Some((block_id, id, name, String::new()));
             }
+
+            Ok(llm::types::StreamEvent::ToolUseInputDelta { json }) => {
+                if let Some((_, _, _, ref mut input_buf)) = current_tool_call {
+                    input_buf.push_str(&json);
+                }
+            }
+
+            Ok(llm::types::StreamEvent::ToolUseEnd) => {
+                if let Some((block_id, tool_call_id, name, input_json)) = current_tool_call.take() {
+                    // Finalize the block with accumulated input
+                    let _ = store.update_tool_call_block_input(block_id, &input_json);
+
+                    // Enqueue for the tool framework — the dispatcher reactive loop
+                    // picks this up and routes to the appropriate handler.
+                    let _ = store.enqueue_tool_call(conversation_id, &tool_call_id, &name, &input_json);
+                }
+            }
+
         }
     }
 

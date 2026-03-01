@@ -7,6 +7,7 @@ use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
 use crate::chat::BusEvent;
+use crate::llm::types::ToolDefinition;
 use crate::reactive;
 use crate::store::Store;
 use crate::turns::EventBus;
@@ -35,6 +36,9 @@ pub struct ToolContext<'a> {
 /// framework spawns these alongside its own generic loops.
 #[async_trait::async_trait]
 pub trait ToolHandler: Send + Sync {
+    /// The LLM-facing definition: name, description, and JSON Schema parameters.
+    fn definition(&self) -> ToolDefinition;
+
     async fn execute(&self, input: &str, ctx: ToolContext<'_>) -> ToolOutcome;
 
     /// Spawn a per-conversation reactive loop for this handler.
@@ -62,6 +66,11 @@ impl ToolRegistry {
 
     pub fn get(&self, name: &str) -> Option<&dyn ToolHandler> {
         self.handlers.get(name).map(|h| h.as_ref())
+    }
+
+    /// Collect LLM-facing tool definitions from all registered handlers.
+    pub fn definitions(&self) -> Vec<ToolDefinition> {
+        self.handlers.values().map(|h| h.definition()).collect()
     }
 
     /// Build a registry with all built-in tool handlers.

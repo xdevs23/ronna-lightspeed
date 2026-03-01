@@ -2,6 +2,7 @@ use tauri::Manager;
 use tokio::task::JoinHandle;
 use tracing::info;
 
+use crate::llm::types::ToolDefinition;
 use crate::reactive;
 use crate::runtime::{self, DenoRuntime, proxy::AppProxyHandler};
 use crate::store::Store;
@@ -17,6 +18,25 @@ pub struct ExecuteCodeHandler;
 
 #[async_trait::async_trait]
 impl ToolHandler for ExecuteCodeHandler {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "execute_code".into(),
+            description: "Execute TypeScript code in a sandboxed Deno runtime. \
+                          Returns the result of the last expression."
+                .into(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "code": {
+                        "type": "string",
+                        "description": "The TypeScript code to execute"
+                    }
+                },
+                "required": ["code"]
+            }),
+        }
+    }
+
     async fn execute(&self, input: &str, ctx: ToolContext<'_>) -> ToolOutcome {
         let code = match serde_json::from_str::<serde_json::Value>(input)
             .ok()
