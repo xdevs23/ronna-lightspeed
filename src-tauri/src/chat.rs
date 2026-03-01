@@ -230,14 +230,6 @@ pub enum BusEvent {
 
     // ─── Lattice events (reactive pipeline) ───────────────────────────
 
-    CodeExecRequested {
-        conversation_id: i64,
-        exec_id: i64,
-    },
-    CodeExecCompleted {
-        conversation_id: i64,
-        exec_id: i64,
-    },
     TurnRequested {
         conversation_id: i64,
     },
@@ -265,8 +257,6 @@ impl BusEvent {
             | Self::MessageAppended { conversation_id, .. }
             | Self::InterruptRequested { conversation_id, .. }
             | Self::UnlatchRequested { conversation_id, .. }
-            | Self::CodeExecRequested { conversation_id, .. }
-            | Self::CodeExecCompleted { conversation_id, .. }
             | Self::TurnRequested { conversation_id, .. }
             | Self::TurnFinished { conversation_id, .. } => Some(*conversation_id),
 

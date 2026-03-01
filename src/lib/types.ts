@@ -244,8 +244,6 @@ export type BusEvent = { seq: number; ts: number } & (
   | { type: 'unlatch_requested'; conversation_id: number }
   | { type: 'unlatch_all' }
   // Lattice events (reactive pipeline)
-  | { type: 'code_exec_requested'; conversation_id: number; exec_id: number }
-  | { type: 'code_exec_completed'; conversation_id: number; exec_id: number }
   | { type: 'turn_requested'; conversation_id: number }
   | { type: 'turn_finished'; conversation_id: number; outcome: TurnOutcome }
 )

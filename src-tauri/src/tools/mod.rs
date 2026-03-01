@@ -3,9 +3,11 @@ mod execute_code;
 use std::collections::HashMap;
 
 use tauri::Manager;
+use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
 use crate::chat::BusEvent;
+use crate::reactive;
 use crate::store::Store;
 use crate::turns::EventBus;
 
@@ -27,9 +29,19 @@ pub struct ToolContext<'a> {
 }
 
 /// A tool handler knows how to execute one kind of tool call.
+///
+/// Handlers that need a per-conversation reactive loop (e.g. a background
+/// executor) override `spawn_reactor` to return a `JoinHandle`. The
+/// framework spawns these alongside its own generic loops.
 #[async_trait::async_trait]
 pub trait ToolHandler: Send + Sync {
     async fn execute(&self, input: &str, ctx: ToolContext<'_>) -> ToolOutcome;
+
+    /// Spawn a per-conversation reactive loop for this handler.
+    /// Default: no loop needed.
+    fn spawn_reactor(&self, _conv_id: i64, _app: tauri::AppHandle) -> Option<JoinHandle<()>> {
+        None
+    }
 }
 
 /// Registry of tool handlers keyed by tool name.
@@ -132,4 +144,50 @@ pub fn drain_completed(conv_id: i64, app: &tauri::AppHandle) {
     }
 
     info!(conv_id, count = completed.len(), "drained tool results");
+}
+
+// ─── Reactive loops ─────────────────────────────────────────────────────────
+
+/// Spawn the independent reactive loops that drive the tool pipeline for a
+/// single conversation. Returns handles so the caller can abort on shutdown.
+///
+/// Generic framework loops (dispatcher + drainer) live here. Handler-specific
+/// loops are spawned by querying each registered handler's `spawn_reactor`.
+pub fn spawn_pipeline(conv_id: i64, app: tauri::AppHandle) -> Vec<JoinHandle<()>> {
+    let registry = app.state::<ToolRegistry>();
+    let mut handles = vec![
+        tokio::spawn(run_dispatcher(conv_id, app.clone())),
+        tokio::spawn(run_drainer(conv_id, app.clone())),
+    ];
+    for handler in registry.handlers.values() {
+        if let Some(h) = handler.spawn_reactor(conv_id, app.clone()) {
+            handles.push(h);
+        }
+    }
+    handles
+}
+
+/// Watches `pending_tool_calls` for unhandled rows and dispatches them to
+/// registered tool handlers.
+async fn run_dispatcher(conv_id: i64, app: tauri::AppHandle) {
+    let store = app.state::<Store>();
+    let registry = app.state::<ToolRegistry>();
+    let db_changes = store.changes.clone();
+
+    reactive! {
+        db_changes.react();
+        dispatch_pending(conv_id, &app, &registry).await;
+    }
+}
+
+/// Watches `pending_tool_calls` for completed rows and moves results into
+/// the chat as tool_result blocks.
+async fn run_drainer(conv_id: i64, app: tauri::AppHandle) {
+    let store = app.state::<Store>();
+    let db_changes = store.changes.clone();
+
+    reactive! {
+        db_changes.react();
+        drain_completed(conv_id, &app);
+    }
 }

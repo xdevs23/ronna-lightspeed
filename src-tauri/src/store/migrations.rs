@@ -273,6 +273,15 @@ const MIGRATIONS: &[&str] = &[
     CREATE INDEX IF NOT EXISTS idx_pending_tool_calls_conversation
         ON pending_tool_calls(conversation_id);
     ",
+    // v8: link code_executions back to pending_tool_calls
+    //
+    // When the tool framework dispatches execute_code, the handler writes a
+    // code_executions row tagged with its pending_tool_call_id. After CER
+    // completes the execution, it bridges the result back using this FK.
+    "
+    ALTER TABLE code_executions ADD COLUMN pending_tool_call_id INTEGER
+        REFERENCES pending_tool_calls(id) ON DELETE SET NULL;
+    ",
 ];
 
 pub fn run(conn: &Connection) -> rusqlite::Result<()> {

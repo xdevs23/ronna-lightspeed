@@ -558,6 +558,7 @@ pub fn run() {
             app.manage(registry);
             app.manage(manager);
             app.manage(EventBus::new());
+            app.manage(tools::ToolRegistry::with_builtins());
             app.manage(mcp_server.clone());
 
             mcp_server.spawn(mcp_listener);

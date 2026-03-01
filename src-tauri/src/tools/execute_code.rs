@@ -1,5 +1,9 @@
 use tauri::Manager;
+use tokio::task::JoinHandle;
+use tracing::info;
 
+use crate::reactive;
+use crate::runtime::{self, DenoRuntime, proxy::AppProxyHandler};
 use crate::store::Store;
 
 use super::{ToolContext, ToolHandler, ToolOutcome};
@@ -23,9 +27,99 @@ impl ToolHandler for ExecuteCodeHandler {
         };
 
         let store = ctx.app.state::<Store>();
-        match store.insert_code_execution(ctx.conversation_id, &code) {
+        match store.insert_code_execution(ctx.conversation_id, &code, Some(ctx.pending_tool_call_id)) {
             Ok(_) => ToolOutcome::Pending,
             Err(e) => ToolOutcome::Done(format!("failed to enqueue: {e}")),
         }
     }
+
+    fn spawn_reactor(&self, conv_id: i64, app: tauri::AppHandle) -> Option<JoinHandle<()>> {
+        Some(tokio::spawn(run_executor(conv_id, app)))
+    }
+}
+
+/// Watches `code_executions` for pending rows, runs them in Deno, and
+/// bridges results back to `pending_tool_calls`.
+async fn run_executor(conv_id: i64, app: tauri::AppHandle) {
+    let store = app.state::<Store>();
+    let db_changes = store.changes.clone();
+    let mut deno: Option<DenoRuntime> = None;
+
+    reactive! {
+        db_changes.react();
+        run_pending(conv_id, &app, &mut deno).await;
+    }
+}
+
+/// Run all pending code executions and persist results.
+///
+/// After completing each execution, bridges the result back to the
+/// `pending_tool_calls` row (if linked). The framework's `drain_completed`
+/// then moves results into the chat as tool_result blocks.
+pub(super) async fn run_pending(
+    conv_id: i64,
+    app: &tauri::AppHandle,
+    deno: &mut Option<DenoRuntime>,
+) {
+    let store = app.state::<Store>();
+
+    let pending = match store.find_pending_executions(conv_id) {
+        Ok(p) if !p.is_empty() => p,
+        _ => return,
+    };
+
+    if deno.is_none() {
+        let harness = runtime::harness_path(app);
+        match DenoRuntime::spawn(&harness) {
+            Ok(rt) => {
+                info!(conversation_id = conv_id, "spawned deno runtime");
+                *deno = Some(rt);
+            }
+            Err(e) => {
+                tracing::error!(conversation_id = conv_id, error = %e, "failed to spawn deno runtime");
+                return;
+            }
+        }
+    }
+    let rt = deno.as_mut().unwrap();
+
+    for exec in &pending {
+        info!(conversation_id = conv_id, exec_id = exec.id, "executing code");
+        let proxy = AppProxyHandler::new(&store, conv_id);
+        let exec_id_str = exec.id.to_string();
+        let result = rt.execute(&exec_id_str, &exec.code, &proxy).await;
+
+        let result_text = match &result {
+            Ok(r) => {
+                let exit_code = if r.ok { 0 } else { 1 };
+                let result_json = serde_json::to_string(&r.value).ok();
+                let _ = store.complete_code_execution(
+                    exec.id,
+                    exit_code,
+                    result_json.as_deref(),
+                    r.error.as_deref(),
+                );
+                if r.ok {
+                    format!("[Code execution completed]\nResult: {}", r.value)
+                } else {
+                    let err = r.error.as_deref().unwrap_or_default();
+                    format!("[Code execution failed]\nError: {err}\nPartial output: {}", r.value)
+                }
+            }
+            Err(e) => {
+                let _ = store.complete_code_execution(exec.id, 1, None, Some(&e.to_string()));
+                format!("[Code execution error]\n{e}")
+            }
+        };
+
+        if let Some(ptc_id) = exec.pending_tool_call_id {
+            let _ = store.complete_tool_call(ptc_id, &result_text);
+        }
+    }
+
+    info!(
+        conversation_id = conv_id,
+        exec_count = pending.len(),
+        "code execution complete"
+    );
 }

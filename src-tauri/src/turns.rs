@@ -12,8 +12,8 @@ use crate::chat::{
 use crate::llm::{self, ProviderRegistry};
 use crate::reactive;
 use crate::reactivity::{create_signal, ReadSignal, WriteSignal};
-use crate::runtime::{self, DenoRuntime, proxy::AppProxyHandler};
 use crate::store::Store;
+use crate::tools;
 
 /// Global event bus — dual-fan-out to frontend (IPC) and backend (broadcast).
 ///
@@ -235,9 +235,8 @@ impl ConversationActor {
 
 // ─── Reactive scheduler ─────────────────────────────────────────────────────
 
-/// Always-running scheduler for a single conversation. Watches data (latch
-/// state, DB changes) via the reactive system and drives turns + code
-/// execution automatically — no imperative kickoff.
+/// Turn scheduler — watches for undelivered messages and starts turns.
+/// Only fires when the conversation is not latched and no turn is active.
 async fn run_scheduler(
     conv_id: i64,
     app: tauri::AppHandle,
@@ -247,7 +246,6 @@ async fn run_scheduler(
     let store = app.state::<Store>();
     let db_changes = store.changes.clone();
     let (read_active, write_active) = create_signal(false);
-    let mut deno: Option<DenoRuntime> = None;
 
     reactive! {
         let latched = read_latched.get();
@@ -255,106 +253,9 @@ async fn run_scheduler(
         db_changes.react();
 
         if !latched && !active {
-            run_pending_code(conv_id, &app, &mut deno).await;
             schedule_turn(conv_id, &app, &abort_handle, &write_active);
         }
     }
-}
-
-/// Run all pending code executions, persist results, and insert a result
-/// message. The DB write wakes the scheduler on the next iteration, which
-/// then sees undelivered messages and starts a turn.
-async fn run_pending_code(
-    conv_id: i64,
-    app: &tauri::AppHandle,
-    deno: &mut Option<DenoRuntime>,
-) {
-    let store = app.state::<Store>();
-    let bus = app.state::<EventBus>();
-
-    let pending = match store.find_pending_executions(conv_id) {
-        Ok(p) if !p.is_empty() => p,
-        _ => return,
-    };
-
-    if deno.is_none() {
-        let harness = runtime::harness_path(app);
-        match DenoRuntime::spawn(&harness) {
-            Ok(rt) => {
-                tracing::info!(conversation_id = conv_id, "spawned deno runtime");
-                *deno = Some(rt);
-            }
-            Err(e) => {
-                tracing::error!(conversation_id = conv_id, error = %e, "failed to spawn deno runtime");
-                return;
-            }
-        }
-    }
-    let rt = deno.as_mut().unwrap();
-
-    let mut results = Vec::with_capacity(pending.len());
-
-    for exec in &pending {
-        tracing::info!(conversation_id = conv_id, exec_id = exec.id, "executing code");
-        let proxy = AppProxyHandler::new(&store, conv_id);
-        let exec_id_str = exec.id.to_string();
-        let result = rt.execute(&exec_id_str, &exec.code, &proxy).await;
-
-        match &result {
-            Ok(r) => {
-                let exit_code = if r.ok { 0 } else { 1 };
-                let result_json = serde_json::to_string(&r.value).ok();
-                let _ = store.complete_code_execution(
-                    exec.id,
-                    exit_code,
-                    result_json.as_deref(),
-                    r.error.as_deref(),
-                );
-            }
-            Err(e) => {
-                let _ = store.complete_code_execution(exec.id, 1, None, Some(&e.to_string()));
-            }
-        }
-
-        bus.send(BusEvent::CodeExecCompleted {
-            conversation_id: conv_id,
-            exec_id: exec.id,
-        });
-
-        let text = match result {
-            Ok(r) if r.ok => {
-                format!("[Code execution completed]\nResult: {}", r.value)
-            }
-            Ok(r) => {
-                let err = r.error.unwrap_or_default();
-                format!("[Code execution failed]\nError: {err}\nPartial output: {}", r.value)
-            }
-            Err(e) => {
-                format!("[Code execution error]\n{e}")
-            }
-        };
-        results.push(text);
-    }
-
-    let combined = results.join("\n\n---\n\n");
-    let message_id = match store.insert_message(conv_id, "user", &combined) {
-        Ok(id) => id,
-        Err(e) => {
-            tracing::error!(conversation_id = conv_id, error = %e, "failed to insert code result message");
-            return;
-        }
-    };
-
-    bus.send(BusEvent::MessageCreated {
-        conversation_id: conv_id,
-        message_id,
-    });
-
-    tracing::info!(
-        conversation_id = conv_id,
-        exec_count = pending.len(),
-        "code execution complete"
-    );
 }
 
 /// If there are undelivered messages, spawn a turn and a completion watcher.
@@ -479,6 +380,7 @@ impl PerConversationActor for ConversationActor {
             read_latched,
             abort_handle.clone(),
         ));
+        let tool_handles = tools::spawn_pipeline(id, app.clone());
 
         let actor = ConversationActor {
             id,
@@ -490,6 +392,9 @@ impl PerConversationActor for ConversationActor {
         tokio::spawn(async move {
             actor.run().await;
             scheduler.abort();
+            for h in &tool_handles {
+                h.abort();
+            }
         });
 
         tx
