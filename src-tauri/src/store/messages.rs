@@ -31,7 +31,7 @@ impl Store {
     // ─── Block insertion (generic) ───────────────────────────────────────
 
     /// Insert a block and link it to a conversation. Returns the block ID.
-    fn insert_block(
+    pub(super) fn insert_block(
         &self,
         conn: &rusqlite::Connection,
         conversation_id: i64,

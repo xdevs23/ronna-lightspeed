@@ -54,7 +54,7 @@ pub fn blocks_to_messages(blocks: &[Block]) -> Vec<Message> {
         let llm_role = match role {
             ChatRole::System => super::types::Role::System,
             ChatRole::Assistant => super::types::Role::Assistant,
-            ChatRole::User => super::types::Role::User,
+            ChatRole::User | ChatRole::Tool => super::types::Role::User,
         };
         messages.push(Message {
             role: llm_role,
@@ -104,6 +104,7 @@ pub fn render_conversation(blocks: &[Block]) -> String {
         let label = match role {
             ChatRole::User => "You",
             ChatRole::Assistant => "Assistant",
+            ChatRole::Tool => "Tool",
             ChatRole::System => unreachable!(),
         };
         let MessageContent::Text(body) = render_blocks_to_text(&blocks[start..i]) else {

@@ -172,7 +172,7 @@ export interface Conversation {
 
 // --- Blocks ---
 
-export type Role = 'user' | 'assistant' | 'system'
+export type Role = 'user' | 'assistant' | 'system' | 'tool'
 
 interface BlockBase {
   id: number

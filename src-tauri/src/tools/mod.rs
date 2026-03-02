@@ -6,7 +6,6 @@ use tauri::Manager;
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
-use crate::chat::Role;
 use crate::llm::types::ToolDefinition;
 use crate::reactive;
 use crate::store::Store;
@@ -164,12 +163,9 @@ fn finalize_tool_calls(conv_id: i64, app: &tauri::AppHandle) {
     };
 
     for row in &rows {
-        let content = row.result.as_deref()
-            .or(row.error.as_deref())
-            .unwrap_or("");
-
-        let _ = store.insert_tool_result_block(conv_id, Role::User, &row.tool_call_id, content);
-        let _ = store.delete_pending_tool_call(row.id);
+        if let Err(e) = store.finalize_tool_result(row) {
+            warn!(conv_id, id = row.id, error = %e, "failed to finalize tool result");
+        }
     }
 
     info!(conv_id, count = rows.len(), "finalized tool calls");

@@ -1,5 +1,7 @@
 use rusqlite::params;
 
+use crate::chat::Role;
+
 use super::{Store, StoreError, now_iso8601};
 
 /// A pending tool call row from the work queue.
@@ -109,5 +111,20 @@ impl Store {
         let conn = self.conn()?;
         conn.execute("DELETE FROM pending_tool_calls WHERE id = ?1", [id])?;
         Ok(())
+    }
+
+    /// Persist a tool result block and remove the pending row, atomically.
+    pub fn finalize_tool_result(&self, row: &PendingToolCallRow) -> Result<i64, StoreError> {
+        let content = row.result.as_deref().or(row.error.as_deref()).unwrap_or("");
+        let conn = self.conn()?;
+        let tx = conn.unchecked_transaction()?;
+        let block_id = self.insert_block(&tx, row.conversation_id, Role::Tool.as_str(), "tool_result")?;
+        tx.execute(
+            "INSERT INTO block_tool_result (block_id, tool_call_id, content) VALUES (?1, ?2, ?3)",
+            params![block_id, &row.tool_call_id, content],
+        )?;
+        tx.execute("DELETE FROM pending_tool_calls WHERE id = ?1", [row.id])?;
+        tx.commit()?;
+        Ok(block_id)
     }
 }

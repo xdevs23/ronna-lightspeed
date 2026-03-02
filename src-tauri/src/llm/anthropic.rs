@@ -34,7 +34,7 @@ fn blocks_to_messages(blocks: &[Block]) -> Vec<Message> {
         let llm_role = match role {
             ChatRole::System => Role::System,
             ChatRole::Assistant => Role::Assistant,
-            ChatRole::User => Role::User,
+            ChatRole::User | ChatRole::Tool => Role::User,
         };
         messages.push(Message {
             role: llm_role,

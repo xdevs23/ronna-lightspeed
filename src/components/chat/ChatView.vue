@@ -200,7 +200,7 @@ function onForkNewThread(blockId: number, opts: { background?: boolean }) {
           class="group/msg"
         >
           <!-- Tool result groups are invisible plumbing — skip rendering -->
-          <template v-if="group.role === 'user' && group.blocks.every(b => b.type === 'tool_result')" />
+          <template v-if="group.role === 'tool'" />
 
           <!-- User group -->
           <div v-else-if="group.role === 'user'" class="flex flex-col items-end gap-1" :data-block-id="groupAnchor(group.blocks)">

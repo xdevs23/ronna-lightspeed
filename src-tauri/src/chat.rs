@@ -41,6 +41,7 @@ pub enum Role {
     User,
     Assistant,
     System,
+    Tool,
 }
 
 impl Role {
@@ -49,6 +50,7 @@ impl Role {
             Self::User => "user",
             Self::Assistant => "assistant",
             Self::System => "system",
+            Self::Tool => "tool",
         }
     }
 }
