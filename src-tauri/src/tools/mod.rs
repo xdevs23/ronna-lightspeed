@@ -6,11 +6,10 @@ use tauri::Manager;
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
-use crate::chat::BusEvent;
+use crate::chat::Role;
 use crate::llm::types::ToolDefinition;
 use crate::reactive;
 use crate::store::Store;
-use crate::turns::EventBus;
 
 /// The outcome of a tool handler invocation.
 pub enum ToolOutcome {
@@ -88,15 +87,14 @@ impl ToolRegistry {
 
 // ─── Tool call lifecycle ────────────────────────────────────────────────────
 //
-// Phase 1 (accept):    new row (started_at IS NULL) → persist block_tool_call → set started_at
+// Phase 1 (accept):    new row (started_at IS NULL) → mark started
 // Phase 2 (execute):   in-progress row → handler executes → write result/error + completed_at
 // Phase 3 (finalize):  finished row → persist block_tool_result → delete row
 
 /// Phase 1: Accept new tool calls.
 ///
-/// For each new pending row, persists a `block_tool_call` on the assistant
-/// message so the UI can show the tool call was initiated, then marks the
-/// row as started.
+/// For each new pending row, marks it as started so the executor can pick it up.
+/// The tool_call block was already created by the stream handler or ConversationActor.
 fn accept_new_tool_calls(conv_id: i64, app: &tauri::AppHandle) {
     let store = app.state::<Store>();
 
@@ -106,20 +104,6 @@ fn accept_new_tool_calls(conv_id: i64, app: &tauri::AppHandle) {
     };
 
     for row in &rows {
-        let assistant_id = match store.find_latest_assistant_message(conv_id) {
-            Ok(Some(id)) => id,
-            Ok(None) => {
-                warn!(conv_id, "no assistant message found for tool call block");
-                continue;
-            }
-            Err(e) => {
-                warn!(error = %e, conv_id, "failed to find assistant message");
-                continue;
-            }
-        };
-
-        let _ = store.insert_tool_call_block(assistant_id, &row.tool_call_id, &row.name, &row.input);
-
         if let Err(e) = store.mark_tool_call_started(row.id) {
             warn!(error = %e, id = row.id, "failed to mark tool call started");
         } else {
@@ -170,10 +154,9 @@ async fn execute_tool_calls(conv_id: i64, app: &tauri::AppHandle, registry: &Too
 /// Phase 3: Finalize completed tool calls.
 ///
 /// For each finished row (result or error), persists a `block_tool_result`
-/// on a user message, emits `MessageCreated`, and deletes the pending row.
+/// on the conversation and deletes the pending row.
 fn finalize_tool_calls(conv_id: i64, app: &tauri::AppHandle) {
     let store = app.state::<Store>();
-    let bus = app.state::<std::sync::Arc<EventBus>>();
 
     let rows = match store.find_finished_tool_calls(conv_id) {
         Ok(r) if !r.is_empty() => r,
@@ -185,21 +168,8 @@ fn finalize_tool_calls(conv_id: i64, app: &tauri::AppHandle) {
             .or(row.error.as_deref())
             .unwrap_or("");
 
-        let message_id = match store.insert_message(conv_id, "user", "") {
-            Ok(id) => id,
-            Err(e) => {
-                warn!(error = %e, "failed to insert tool result message");
-                continue;
-            }
-        };
-
-        let _ = store.insert_tool_result_block(message_id, &row.tool_call_id, content);
+        let _ = store.insert_tool_result_block(conv_id, Role::User, &row.tool_call_id, content);
         let _ = store.delete_pending_tool_call(row.id);
-
-        bus.send(BusEvent::MessageCreated {
-            conversation_id: conv_id,
-            message_id,
-        });
     }
 
     info!(conv_id, count = rows.len(), "finalized tool calls");

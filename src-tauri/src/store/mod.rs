@@ -93,8 +93,9 @@ impl Store {
             conn.update_hook(Some(
                 move |action: rusqlite::hooks::Action, _: &str, table: &str, rowid: i64| {
                     match table {
-                        "messages" | "chat_messages" | "code_executions"
-                        | "message_blocks" | "block_tool_call" | "block_tool_result"
+                        "blocks" | "conversation_blocks" | "code_executions"
+                        | "block_text" | "block_thinking" | "block_code"
+                        | "block_tool_call" | "block_tool_result" | "block_status"
                         | "pending_tool_calls" => push(action as i32, table, rowid),
                         _ => {}
                     }
@@ -149,7 +150,7 @@ mod tests {
     use std::thread;
 
     use super::*;
-    use crate::chat::{Block, DraftBlock, InputBlock, MessageRole, MessageStatus};
+    use crate::chat::{BlockContent, DraftBlock, InputBlock, Role};
     use crate::project::tracked::TrackedProject;
     use crate::session::types::{SessionConfig, SessionId};
 
@@ -277,156 +278,85 @@ mod tests {
     }
 
     #[test]
-    fn messages_with_blocks() {
+    fn blocks_crud() {
         let s = store();
         let c1 = make_conv(&s, "p1", "model");
 
-        let m1 = s.insert_message(c1, "user", "hello").unwrap();
-        let m2 = s.insert_message(c1, "assistant", "hi there").unwrap();
+        let b1 = s.insert_text_block(c1, Role::User, "hello").unwrap();
+        let b2 = s.insert_text_block(c1, Role::Assistant, "hi there").unwrap();
 
-        let msg = s.find_message(m1).unwrap().unwrap();
-        assert_eq!(msg.role, MessageRole::User);
-        assert_eq!(msg.status, MessageStatus::Staged);
-        assert_eq!(msg.blocks.len(), 1);
-        match &msg.blocks[0] {
-            Block::Text { content, .. } => assert_eq!(content, "hello"),
-            _ => panic!("expected text block"),
-        }
+        let block = s.find_block(b1).unwrap().unwrap();
+        assert_eq!(block.role, Role::User);
+        assert!(matches!(&block.content, BlockContent::Text { content } if content == "hello"));
 
-        let msg2 = s.find_message(m2).unwrap().unwrap();
-        assert_eq!(msg2.role, MessageRole::Assistant);
-        assert_eq!(msg2.status, MessageStatus::Created);
+        let block2 = s.find_block(b2).unwrap().unwrap();
+        assert_eq!(block2.role, Role::Assistant);
 
-        let msgs = s.list_messages(c1).unwrap();
-        assert_eq!(msgs.len(), 2);
-        assert_eq!(msgs[0].blocks.len(), 1);
-        assert_eq!(msgs[1].blocks.len(), 1);
-    }
-
-    #[test]
-    fn message_status_updates() {
-        let s = store();
-        let c1 = make_conv(&s, "p1", "model");
-        let m1 = s.insert_message(c1, "user", "hello").unwrap();
-
-        s.update_message_status(m1, MessageStatus::Sending, 1, 1).unwrap();
-        assert_eq!(s.find_message(m1).unwrap().unwrap().status, MessageStatus::Sending);
-
-        s.update_message_status(m1, MessageStatus::Sent, 2, 2).unwrap();
-        assert_eq!(s.find_message(m1).unwrap().unwrap().status, MessageStatus::Sent);
-    }
-
-    #[test]
-    fn message_progress_and_stop_reason() {
-        let s = store();
-        let c1 = make_conv(&s, "p1", "model");
-        let m1 = s.insert_message(c1, "assistant", "").unwrap();
-
-        s.update_message_progress(m1, Some("resolving_binary"), Some("Claude Code"), 1, 1).unwrap();
-        let msg = s.find_message(m1).unwrap().unwrap();
-        assert_eq!(msg.progress_status.as_deref(), Some("resolving_binary"));
-        assert_eq!(msg.progress_subtitle.as_deref(), Some("Claude Code"));
-
-        s.update_message_stop_reason(m1, "end_turn", 2, 2).unwrap();
-        assert_eq!(s.find_message(m1).unwrap().unwrap().stop_reason.as_deref(), Some("end_turn"));
-    }
-
-    #[test]
-    fn append_message_text() {
-        let s = store();
-        let c1 = make_conv(&s, "p1", "model");
-        let m1 = s.insert_message(c1, "user", "initial").unwrap();
-
-        s.append_message_text(m1, " more", 1, 1).unwrap();
-        s.append_message_text(m1, " text", 2, 2).unwrap();
-
-        let msg = s.find_message(m1).unwrap().unwrap();
-        match &msg.blocks[0] {
-            Block::Text { content, .. } => assert_eq!(content, "initial more text"),
-            _ => panic!("expected text block"),
-        }
+        let blocks = s.list_blocks(c1).unwrap();
+        assert_eq!(blocks.len(), 2);
     }
 
     #[test]
     fn block_level_operations() {
         let s = store();
         let c1 = make_conv(&s, "p1", "model");
-        let m1 = s.insert_message(c1, "assistant", "").unwrap();
+        let now = now_iso8601();
 
-        // Empty assistant has no blocks
-        assert!(s.find_message(m1).unwrap().unwrap().blocks.is_empty());
+        let _tb = s.insert_thinking_block(c1, Role::Assistant).unwrap();
+        let _xb = s.insert_text_block(c1, Role::Assistant, "").unwrap();
 
-        // Insert thinking block, then text block
-        let tb = s.insert_thinking_block(m1).unwrap();
-        let xb = s.insert_text_block(m1).unwrap();
+        s.append_to_latest_block(c1, Role::Assistant, "thinking", "hmm", &now).unwrap();
+        s.append_to_latest_block(c1, Role::Assistant, "thinking", " let me think", &now).unwrap();
+        s.append_to_latest_block(c1, Role::Assistant, "text", "Hello", &now).unwrap();
+        s.append_to_latest_block(c1, Role::Assistant, "text", " world", &now).unwrap();
 
-        // Append to thinking block
-        s.append_block_text(tb, "hmm", 1, 1).unwrap();
-        s.append_block_text(tb, " let me think", 2, 2).unwrap();
+        let blocks = s.list_blocks(c1).unwrap();
+        assert_eq!(blocks.len(), 2);
+        assert!(matches!(&blocks[0].content, BlockContent::Thinking { content, .. } if content == "hmm let me think"));
+        assert!(matches!(&blocks[1].content, BlockContent::Text { content } if content == "Hello world"));
 
-        // Append to text block
-        s.append_block_text(xb, "Hello", 3, 3).unwrap();
-        s.append_block_text(xb, " world", 4, 4).unwrap();
-
-        let msg = s.find_message(m1).unwrap().unwrap();
-        assert_eq!(msg.blocks.len(), 2);
-        match &msg.blocks[0] {
-            Block::Thinking { content, .. } => assert_eq!(content, "hmm let me think"),
-            _ => panic!("expected thinking block"),
-        }
-        match &msg.blocks[1] {
-            Block::Text { content, .. } => assert_eq!(content, "Hello world"),
-            _ => panic!("expected text block"),
-        }
-
-        // set_block_text replaces content
-        s.set_block_text(xb, "Replaced", 5, 5).unwrap();
-        let msg = s.find_message(m1).unwrap().unwrap();
-        match &msg.blocks[1] {
-            Block::Text { content, .. } => assert_eq!(content, "Replaced"),
-            _ => panic!("expected text block"),
-        }
+        s.set_latest_block_text(c1, Role::Assistant, "text", "Replaced", &now, None).unwrap();
+        let blocks = s.list_blocks(c1).unwrap();
+        assert!(matches!(&blocks[1].content, BlockContent::Text { content } if content == "Replaced"));
     }
 
     #[test]
     fn interleaved_thinking_text_blocks() {
         let s = store();
         let c1 = make_conv(&s, "p1", "model");
-        let m1 = s.insert_message(c1, "assistant", "").unwrap();
 
-        // Simulate: thinking → text → thinking → text
-        let _tb1 = s.insert_thinking_block(m1).unwrap();
-        let _xb1 = s.insert_text_block(m1).unwrap();
-        let _tb2 = s.insert_thinking_block(m1).unwrap();
-        let _xb2 = s.insert_text_block(m1).unwrap();
+        s.insert_thinking_block(c1, Role::Assistant).unwrap();
+        s.insert_text_block(c1, Role::Assistant, "").unwrap();
+        s.insert_thinking_block(c1, Role::Assistant).unwrap();
+        s.insert_text_block(c1, Role::Assistant, "").unwrap();
 
-        let msg = s.find_message(m1).unwrap().unwrap();
-        assert_eq!(msg.blocks.len(), 4);
-        assert!(matches!(&msg.blocks[0], Block::Thinking { .. }));
-        assert!(matches!(&msg.blocks[1], Block::Text { .. }));
-        assert!(matches!(&msg.blocks[2], Block::Thinking { .. }));
-        assert!(matches!(&msg.blocks[3], Block::Text { .. }));
+        let blocks = s.list_blocks(c1).unwrap();
+        assert_eq!(blocks.len(), 4);
+        assert!(matches!(&blocks[0].content, BlockContent::Thinking { .. }));
+        assert!(matches!(&blocks[1].content, BlockContent::Text { .. }));
+        assert!(matches!(&blocks[2].content, BlockContent::Thinking { .. }));
+        assert!(matches!(&blocks[3].content, BlockContent::Text { .. }));
     }
 
     #[test]
-    fn fork_conversation_shares_messages() {
+    fn fork_conversation_shares_blocks() {
         let s = store();
         let c1 = make_conv(&s, "p1", "gpt-4");
 
-        let m1 = s.insert_message(c1, "user", "hello").unwrap();
-        let m2 = s.insert_message(c1, "assistant", "hi").unwrap();
-        let _m3 = s.insert_message(c1, "user", "how are you").unwrap();
+        let b1 = s.insert_text_block(c1, Role::User, "hello").unwrap();
+        let b2 = s.insert_text_block(c1, Role::Assistant, "hi").unwrap();
+        let _b3 = s.insert_text_block(c1, Role::User, "how are you").unwrap();
 
-        let c2 = s.fork_conversation(c1, m2, None, None, None, None).unwrap();
+        let c2 = s.fork_conversation(c1, b2, None, None, None, None).unwrap();
         let fork = s.find_conversation(c2).unwrap().unwrap();
         assert_eq!(fork.parent_id, Some(c1));
 
-        let fork_msgs = s.list_messages(c2).unwrap();
-        assert_eq!(fork_msgs.len(), 2);
-        assert_eq!(fork_msgs[0].id, m1);
-        assert_eq!(fork_msgs[1].id, m2);
+        let fork_blocks = s.list_blocks(c2).unwrap();
+        assert_eq!(fork_blocks.len(), 2);
+        assert_eq!(fork_blocks[0].id, b1);
+        assert_eq!(fork_blocks[1].id, b2);
 
-        assert_eq!(s.list_messages(c1).unwrap().len(), 3);
+        assert_eq!(s.list_blocks(c1).unwrap().len(), 3);
     }
 
     #[test]
@@ -434,32 +364,32 @@ mod tests {
         let s = store();
         let c1 = make_conv(&s, "p1", "model");
 
-        let _m1 = s.insert_message(c1, "user", "hello").unwrap();
-        let m2 = s.insert_message(c1, "assistant", "hi").unwrap();
-        let m3 = s.insert_message(c1, "user", "how are you").unwrap();
+        let _b1 = s.insert_text_block(c1, Role::User, "hello").unwrap();
+        let b2 = s.insert_text_block(c1, Role::Assistant, "hi").unwrap();
+        let b3 = s.insert_text_block(c1, Role::User, "how are you").unwrap();
 
-        let _fork_a = s.fork_conversation(c1, m2, None, None, None, None).unwrap();
-        let _fork_b = s.fork_conversation(c1, m2, None, None, None, None).unwrap();
-        let _fork_c = s.fork_conversation(c1, m3, None, None, None, None).unwrap();
+        let _fork_a = s.fork_conversation(c1, b2, None, None, None, None).unwrap();
+        let _fork_b = s.fork_conversation(c1, b2, None, None, None, None).unwrap();
+        let _fork_c = s.fork_conversation(c1, b3, None, None, None, None).unwrap();
 
         let mut bps = s.branch_points(c1).unwrap();
         assert_eq!(bps.len(), 2);
-        bps.sort_by_key(|bp| bp.message_id);
-        assert_eq!(bps[0].message_id, m2);
+        bps.sort_by_key(|bp| bp.block_id);
+        assert_eq!(bps[0].block_id, b2);
         assert_eq!(bps[0].branch_count, 2);
-        assert_eq!(bps[1].message_id, m3);
+        assert_eq!(bps[1].block_id, b3);
         assert_eq!(bps[1].branch_count, 1);
     }
 
     #[test]
-    fn gc_orphan_messages() {
+    fn gc_orphan_blocks() {
         let s = store();
         let c1 = make_conv(&s, "p1", "model");
-        s.insert_message(c1, "user", "hello").unwrap();
-        s.insert_message(c1, "assistant", "hi").unwrap();
+        s.insert_text_block(c1, Role::User, "hello").unwrap();
+        s.insert_text_block(c1, Role::Assistant, "hi").unwrap();
 
         s.delete_conversation(c1).unwrap();
-        let cleaned = s.gc_orphan_messages().unwrap();
+        let cleaned = s.gc_orphan_blocks().unwrap();
         assert_eq!(cleaned, 2);
     }
 
@@ -468,10 +398,8 @@ mod tests {
         let s = store();
         let c1 = make_conv(&s, "p1", "model");
 
-        // No draft initially
         assert!(s.load_draft(c1).unwrap().is_empty());
 
-        // Save a text-only draft
         s.save_draft(c1, &[
             InputBlock::Text { content: "hello world".into() },
         ]).unwrap();
@@ -483,7 +411,6 @@ mod tests {
             _ => panic!("expected text block"),
         }
 
-        // Overwrite with new blocks
         s.save_draft(c1, &[
             InputBlock::Text { content: "updated".into() },
             InputBlock::Text { content: "second block".into() },
@@ -492,7 +419,6 @@ mod tests {
         let blocks = s.load_draft(c1).unwrap();
         assert_eq!(blocks.len(), 2);
 
-        // Delete draft
         s.delete_draft(c1).unwrap();
         assert!(s.load_draft(c1).unwrap().is_empty());
     }
@@ -501,13 +427,14 @@ mod tests {
     fn draft_quote_resolves_text() {
         let s = store();
         let c1 = make_conv(&s, "p1", "model");
-        let m1 = s.insert_message(c1, "assistant", "The quick brown fox jumps over the lazy dog").unwrap();
+        let b1 = s.insert_text_block(c1, Role::Assistant, "The quick brown fox jumps over the lazy dog").unwrap();
 
         s.save_draft(c1, &[
             InputBlock::Quote {
-                quoted_message_id: m1,
-                substring_start: 4,
-                substring_end: 19,
+                start_block_id: b1,
+                start_pos: 4,
+                end_block_id: b1,
+                end_pos: 19,
             },
             InputBlock::Text { content: "I agree with this".into() },
         ]).unwrap();
@@ -515,8 +442,8 @@ mod tests {
         let blocks = s.load_draft(c1).unwrap();
         assert_eq!(blocks.len(), 2);
         match &blocks[0] {
-            DraftBlock::Quote { text, quoted_message_id, .. } => {
-                assert_eq!(*quoted_message_id, m1);
+            DraftBlock::Quote { text, start_block_id, .. } => {
+                assert_eq!(*start_block_id, b1);
                 assert_eq!(text, "quick brown fox");
             }
             _ => panic!("expected quote block"),
@@ -524,42 +451,34 @@ mod tests {
     }
 
     #[test]
-    fn promote_draft_creates_message() {
+    fn promote_draft_creates_blocks() {
         let s = store();
         let c1 = make_conv(&s, "p1", "model");
-        let m1 = s.insert_message(c1, "assistant", "some text to quote").unwrap();
+        let b1 = s.insert_text_block(c1, Role::Assistant, "some text to quote").unwrap();
 
         s.save_draft(c1, &[
             InputBlock::Text { content: "promoted text".into() },
             InputBlock::Quote {
-                quoted_message_id: m1,
-                substring_start: 0,
-                substring_end: 9,
+                start_block_id: b1,
+                start_pos: 0,
+                end_block_id: b1,
+                end_pos: 9,
             },
         ]).unwrap();
 
-        let msg_id = s.promote_draft(c1).unwrap();
-        let msg = s.find_message(msg_id).unwrap().unwrap();
-        assert_eq!(msg.role, MessageRole::User);
-        assert_eq!(msg.status, MessageStatus::Staged);
-        assert_eq!(msg.blocks.len(), 2);
-        match &msg.blocks[0] {
-            Block::Text { content, .. } => assert_eq!(content, "promoted text"),
-            _ => panic!("expected text block"),
-        }
-        match &msg.blocks[1] {
-            Block::Quote { text, .. } => assert_eq!(text, "some text"),
-            _ => panic!("expected quote block"),
-        }
+        let new_ids = s.promote_draft(c1).unwrap();
+        assert_eq!(new_ids.len(), 2);
 
-        // Draft should be deleted
+        let blocks = s.list_blocks(c1).unwrap();
+        // 1 assistant block + 2 promoted user blocks
+        assert_eq!(blocks.len(), 3);
+        assert_eq!(blocks[0].role, Role::Assistant);
+        assert_eq!(blocks[1].role, Role::User);
+        assert!(matches!(&blocks[1].content, BlockContent::Text { content } if content == "promoted text"));
+        assert_eq!(blocks[2].role, Role::User);
+        assert!(matches!(&blocks[2].content, BlockContent::Quote { text, .. } if text == "some text"));
+
         assert!(s.load_draft(c1).unwrap().is_empty());
-
-        // Message should appear in conversation (alongside the existing assistant message)
-        let msgs = s.list_messages(c1).unwrap();
-        assert_eq!(msgs.len(), 2);
-        assert_eq!(msgs[0].id, m1);
-        assert_eq!(msgs[1].id, msg_id);
     }
 
     #[test]
@@ -579,7 +498,6 @@ mod tests {
         ]).unwrap();
         assert_eq!(s.load_draft(c1).unwrap().len(), 1);
 
-        // CASCADE should clean up draft
         s.delete_conversation(c1).unwrap();
         assert!(s.load_draft(c1).unwrap().is_empty());
     }

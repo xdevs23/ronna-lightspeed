@@ -7,7 +7,7 @@ use futures::StreamExt;
 use tauri::Manager;
 
 use crate::chat::{
-    self, BusEvent, InputBlock, MessageStatus, StreamUsage, TurnOutcome,
+    self, BlockContent, BusEvent, InputBlock, Role, StreamUsage, TurnOutcome,
 };
 use crate::llm::{self, ProviderRegistry};
 use crate::reactive;
@@ -44,17 +44,6 @@ impl EventBus {
     /// Backend subscription — returns a receiver for the Lattice reactor.
     pub(crate) fn subscribe_internal(&self) -> tokio::sync::broadcast::Receiver<BusEvent> {
         self.broadcast.subscribe()
-    }
-
-    /// Allocate a (seq, ts) pair without sending. Use this when the DB
-    /// write must happen before the bus event but both need the same seq.
-    pub(crate) fn next_seq(&self) -> (u64, u64) {
-        let seq = self.seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos() as u64;
-        (seq, ts)
     }
 
     /// Assign a monotonic sequence number and send the event.
@@ -167,7 +156,7 @@ impl ConversationActor {
         tracing::debug!(conversation_id = self.id, event = label, "actor handle");
         match event {
             BusEvent::DraftPromoted { .. } => self.handle_draft_promoted(),
-            BusEvent::MessageAppended { blocks, .. } => self.handle_message_appended(blocks),
+            BusEvent::BlocksAppended { blocks, .. } => self.handle_blocks_appended(blocks),
             BusEvent::ToolCallReceived { tool_call_id, name, input, .. } => {
                 self.handle_tool_call_received(&tool_call_id, &name, &input);
             }
@@ -187,8 +176,10 @@ impl ConversationActor {
         let store = self.app.state::<Store>();
         let bus = self.app.state::<std::sync::Arc<EventBus>>();
 
-        let message_id = match store.promote_draft(self.id) {
-            Ok(id) => id,
+        match store.promote_draft(self.id) {
+            Ok(ids) => {
+                tracing::info!(conversation_id = self.id, block_count = ids.len(), "draft promoted");
+            }
             Err(e) => {
                 tracing::error!(conversation_id = self.id, error = %e, "draft promotion failed");
                 bus.send(BusEvent::StreamError {
@@ -197,45 +188,40 @@ impl ConversationActor {
                 });
                 return;
             }
-        };
+        }
 
         self.write_latched.set(false);
-        bus.send(BusEvent::MessageCreated {
-            conversation_id: self.id,
-            message_id,
-        });
     }
 
-    fn handle_message_appended(&mut self, blocks: Vec<InputBlock>) {
-        tracing::info!(conversation_id = self.id, block_count = blocks.len(), "appending user message");
+    fn handle_blocks_appended(&mut self, blocks: Vec<InputBlock>) {
+        tracing::info!(conversation_id = self.id, block_count = blocks.len(), "appending user blocks");
         let store = self.app.state::<Store>();
         let bus = self.app.state::<std::sync::Arc<EventBus>>();
 
-        let message_id = match store.insert_user_message(self.id, &blocks) {
-            Ok(id) => {
-                tracing::info!(conversation_id = self.id, message_id = id, "user message inserted");
-                id
+        match store.insert_user_blocks(self.id, &blocks) {
+            Ok(ids) => {
+                tracing::info!(conversation_id = self.id, count = ids.len(), "user blocks inserted");
             }
             Err(e) => {
-                tracing::error!(conversation_id = self.id, error = %e, "message insert failed");
+                tracing::error!(conversation_id = self.id, error = %e, "block insert failed");
                 bus.send(BusEvent::StreamError {
                     conversation_id: self.id,
                     error: e.to_string(),
                 });
                 return;
             }
-        };
+        }
 
         self.write_latched.set(false);
-        bus.send(BusEvent::MessageCreated {
-            conversation_id: self.id,
-            message_id,
-        });
     }
 
-    fn handle_tool_call_received(&self, tool_call_id: &str, name: &str, input: &str) {
+    fn handle_tool_call_received(&self, _provider_tool_call_id: &str, name: &str, input: &str) {
         let store = self.app.state::<Store>();
-        match store.enqueue_tool_call(self.id, tool_call_id, name, input) {
+        let tool_call_id = uuid::Uuid::new_v4().to_string();
+
+        let _ = store.insert_tool_call_block(self.id, Role::Assistant, &tool_call_id, name, input);
+
+        match store.enqueue_tool_call(self.id, &tool_call_id, name, input) {
             Ok(id) => tracing::info!(conversation_id = self.id, pending_id = id, name, "tool call enqueued"),
             Err(e) => tracing::error!(conversation_id = self.id, error = %e, "failed to enqueue tool call"),
         }
@@ -256,7 +242,7 @@ impl ConversationActor {
 
 // ─── Reactive scheduler ─────────────────────────────────────────────────────
 
-/// Turn scheduler — watches for undelivered messages and starts turns.
+/// Turn scheduler — watches for pending user blocks and starts turns.
 /// Only fires when the conversation is not latched and no turn is active.
 async fn run_scheduler(
     conv_id: i64,
@@ -280,7 +266,7 @@ async fn run_scheduler(
     }
 }
 
-/// If there are undelivered messages, spawn a turn and a completion watcher.
+/// If there are pending user blocks, spawn a turn and a completion watcher.
 fn schedule_turn(
     conv_id: i64,
     app: &tauri::AppHandle,
@@ -290,10 +276,10 @@ fn schedule_turn(
     let store = app.state::<Store>();
 
     let has_work = store
-        .find_undelivered_user_messages(conv_id)
+        .has_pending_user_blocks(conv_id)
         .unwrap_or(false);
     if !has_work {
-        tracing::trace!(conversation_id = conv_id, "schedule_turn: no undelivered messages");
+        tracing::trace!(conversation_id = conv_id, "schedule_turn: no pending user blocks");
         return;
     }
 
@@ -332,7 +318,10 @@ fn schedule_turn(
                 TurnOutcome::Error(e)
             }
             Err(e) if e.is_cancelled() => {
-                finalize_interrupted_message(&app, conv_id);
+                bus.send(BusEvent::StreamDone {
+                    conversation_id: conv_id,
+                    usage: None,
+                });
                 TurnOutcome::Interrupted
             }
             Err(e) => {
@@ -350,45 +339,6 @@ fn schedule_turn(
         write_active.set(false);
 
         tracing::info!(conversation_id = conv_id, "turn finished");
-    });
-}
-
-/// Clean up a partial assistant message left by an interrupted turn.
-fn finalize_interrupted_message(app: &tauri::AppHandle, conv_id: i64) {
-    let store = app.state::<Store>();
-    let bus = app.state::<std::sync::Arc<EventBus>>();
-
-    let messages = match store.list_messages(conv_id) {
-        Ok(m) => m,
-        Err(_) => return,
-    };
-
-    let last = match messages.last() {
-        Some(m)
-            if m.role == chat::MessageRole::Assistant
-                && m.status != chat::MessageStatus::Complete =>
-        {
-            m
-        }
-        _ => return,
-    };
-
-    let (seq, ts) = bus.next_seq();
-    let _ = store.update_message_status(
-        last.id,
-        chat::MessageStatus::Complete,
-        seq as i64,
-        ts as i64,
-    );
-    bus.send(BusEvent::MessageStatus {
-        conversation_id: conv_id,
-        message_id: last.id,
-        status: chat::MessageStatus::Complete,
-    });
-    bus.send(BusEvent::StreamDone {
-        conversation_id: conv_id,
-        message_id: last.id,
-        usage: None,
     });
 }
 
@@ -425,8 +375,8 @@ impl PerConversationActor for ConversationActor {
     }
 
     handles![
-        DraftPromoted, MessageAppended, InterruptRequested,
-        UnlatchRequested, UnlatchAll,
+        DraftPromoted, BlocksAppended, ToolCallReceived,
+        InterruptRequested, UnlatchRequested, UnlatchAll,
     ];
 }
 
@@ -435,7 +385,7 @@ impl PerConversationActor for ConversationActor {
 /// Per-conversation actor that handles automatic title generation.
 ///
 /// Reacts to:
-/// - `MessageCreated` — sets a volatile title from the first message's text
+/// - `BlocksAppended` — sets a volatile title from the first block's text
 /// - `TurnFinished { Complete }` — derives an LLM-generated title if still volatile
 struct TitleActor {
     id: i64,
@@ -443,9 +393,8 @@ struct TitleActor {
     mailbox: tokio::sync::mpsc::UnboundedReceiver<BusEvent>,
 }
 
-/// Maximum number of messages before we stop attempting LLM title derivation.
-/// 4 turns = 2 user + 2 assistant messages.
-const TITLE_DERIVE_MAX_MESSAGES: usize = 4;
+/// Maximum number of blocks before we stop attempting LLM title derivation.
+const TITLE_DERIVE_MAX_BLOCKS: usize = 8;
 
 impl TitleActor {
     async fn run(mut self) {
@@ -456,8 +405,8 @@ impl TitleActor {
 
     async fn handle(&self, event: BusEvent) {
         match event {
-            BusEvent::MessageCreated { message_id, .. } => {
-                self.volatile_title(message_id);
+            BusEvent::BlocksAppended { .. } | BusEvent::DraftPromoted { .. } => {
+                self.volatile_title();
             }
             BusEvent::TurnFinished {
                 outcome: TurnOutcome::Complete,
@@ -469,19 +418,19 @@ impl TitleActor {
         }
     }
 
-    /// Set a volatile title from the first message's text content.
-    fn volatile_title(&self, message_id: i64) {
+    /// Set a volatile title from the first block's text content.
+    fn volatile_title(&self) {
         let store = self.app.state::<Store>();
         let bus = self.app.state::<std::sync::Arc<EventBus>>();
 
-        if store.message_count(self.id).unwrap_or(1) != 1 {
+        if store.block_count(self.id).unwrap_or(1) != 1 {
             return;
         }
-        let msg = match store.find_message(message_id) {
-            Ok(Some(m)) => m,
+        let blocks = match store.list_blocks(self.id) {
+            Ok(b) if !b.is_empty() => b,
             _ => return,
         };
-        let text = msg.text_content();
+        let text = chat::text_content(&blocks);
         if text.trim().is_empty() {
             return;
         }
@@ -505,8 +454,8 @@ impl TitleActor {
             _ => return,
         };
 
-        let messages = match store.list_messages(self.id) {
-            Ok(m) if !m.is_empty() && m.len() <= TITLE_DERIVE_MAX_MESSAGES => m,
+        let blocks = match store.list_blocks(self.id) {
+            Ok(b) if !b.is_empty() && b.len() <= TITLE_DERIVE_MAX_BLOCKS => b,
             _ => return,
         };
 
@@ -540,31 +489,39 @@ impl TitleActor {
             };
 
         let mut summary = String::new();
-        for msg in &messages {
-            let content = msg.text_content();
+        for block in &blocks {
+            let content = match &block.content {
+                BlockContent::Text { content } => content.as_str(),
+                BlockContent::Thinking { content, .. } => content.as_str(),
+                _ => continue,
+            };
             if content.is_empty() {
                 continue;
             }
             let truncated: String = content.chars().take(500).collect();
-            summary.push_str(msg.role.as_str());
+            summary.push_str(block.role.as_str());
             summary.push_str(": ");
             summary.push_str(&truncated);
             summary.push_str("\n\n");
         }
 
-        let llm_messages = vec![llm::types::Message {
-            role: llm::types::Role::User,
-            content: llm::types::MessageContent::Text(format!(
-                "Generate a concise title (3-7 words) for this conversation. \
-                 Return ONLY the title text, no quotes, no explanation.\n\n{summary}"
-            )),
+        let title_blocks = vec![chat::Block {
+            id: 0,
+            role: chat::Role::User,
+            created_at: String::new(),
+            content: chat::BlockContent::Text {
+                content: format!(
+                    "Generate a concise title (3-7 words) for this conversation. \
+                     Return ONLY the title text, no quotes, no explanation.\n\n{summary}"
+                ),
+            },
         }];
 
         let stream_output = match module
             .stream(llm::StreamContext {
                 config,
                 conversation_id: 0,
-                messages: llm_messages,
+                blocks: title_blocks,
                 model: title_model,
                 session_id: None,
                 tools: vec![],
@@ -614,7 +571,7 @@ impl PerConversationActor for TitleActor {
         tx
     }
 
-    handles![MessageCreated, TurnFinished];
+    handles![BlocksAppended, DraftPromoted, TurnFinished];
 }
 
 // ─── Actor registration + Reactor ────────────────────────────────────────────
@@ -656,9 +613,9 @@ pub(crate) fn spawn_reactor(app: tauri::AppHandle) {
     spawn_block_watcher(watcher_app);
 }
 
-/// Block watcher — emits `BlocksChanged` when message_blocks rows change.
+/// Block watcher — emits `BlocksChanged` when block-related tables change.
 /// Runs globally (not per-conversation). The update hook provides the rowid,
-/// and we resolve message_id + conversation_id from the DB.
+/// and we resolve conversation_id from the DB.
 fn spawn_block_watcher(app: tauri::AppHandle) {
     let store = app.state::<crate::store::Store>();
     let bus = app.state::<std::sync::Arc<EventBus>>();
@@ -668,13 +625,36 @@ fn spawn_block_watcher(app: tauri::AppHandle) {
 
     tauri::async_runtime::spawn(async move {
         reactive!(db_changes, change, {
-            if change.table == "message_blocks" {
-                if let Ok(Some((message_id, conversation_id))) =
-                    store.message_id_for_block(change.rowid)
-                {
+            if change.table == "blocks" || change.table == "conversation_blocks"
+                || change.table == "block_text" || change.table == "block_thinking"
+                || change.table == "block_code" || change.table == "block_tool_call"
+                || change.table == "block_tool_result" || change.table == "block_status"
+            {
+                let block_id = if change.table == "conversation_blocks" {
+                    // For junction table changes, the rowid IS the junction row,
+                    // but we need the block_id. Query it.
+                    match store.with_conn(|conn| {
+                        use rusqlite::OptionalExtension;
+                        conn.query_row(
+                            "SELECT block_id FROM conversation_blocks WHERE id = ?1",
+                            [change.rowid],
+                            |row| row.get::<_, i64>(0),
+                        ).optional().map_err(Into::into)
+                    }) {
+                        Ok(Some(id)) => id,
+                        _ => continue,
+                    }
+                } else if change.table == "blocks" {
+                    change.rowid
+                } else {
+                    // Content tables: block_id is the PK (= rowid)
+                    change.rowid
+                };
+
+                if let Ok(Some(conversation_id)) = store.conversation_for_block(block_id) {
                     bus.send(BusEvent::BlocksChanged {
                         conversation_id,
-                        message_id,
+                        block_id,
                     });
                 }
             }
@@ -724,27 +704,8 @@ pub(crate) fn subscribe_event_bus(
     tracing::info!("event bus: subscriber connected");
 }
 
-/// Emit a message status transition through the event bus.
-pub(crate) fn emit_message_status(
-    bus: &EventBus,
-    conversation_id: i64,
-    message_id: i64,
-    status: MessageStatus,
-) {
-    bus.send(BusEvent::MessageStatus {
-        conversation_id,
-        message_id,
-        status,
-    });
-}
-
-const SYSTEM_PROMPT: &str = "\
-You are a helpful assistant inside Ronna Lightspeed, a desktop AI application. \
-Respond concisely and directly.";
-
-/// Status-driven turn loop. Each step reads state from the DB, transitions
-/// to the next status, persists, and emits through the bus. The frontend
-/// derives its entire UI state from these events.
+/// The turn loop. Reads conversation blocks, builds LLM messages, streams
+/// the response, and persists blocks as they arrive.
 async fn run_chat_stream_inner(
     app: &tauri::AppHandle,
     conversation_id: i64,
@@ -787,66 +748,29 @@ async fn run_chat_stream_inner(
         .get_claude_code_session(conversation_id)
         .map_err(|e| e.to_string())?;
 
-    // --- Read messages and transition user message ---
-    let db_messages = store
-        .list_messages(conversation_id)
+    // --- Read blocks ---
+    let blocks = store
+        .list_blocks(conversation_id)
         .map_err(|e| e.to_string())?;
 
-    let last = db_messages.last().ok_or("no messages in conversation")?;
-    let user_msg_id = last.id;
-    let is_user_staged =
-        last.role == chat::MessageRole::User && last.status == chat::MessageStatus::Staged;
-
-    if is_user_staged {
-        let (seq, ts) = bus.next_seq();
-        store
-            .update_message_status(user_msg_id, chat::MessageStatus::Sending, seq as i64, ts as i64)
-            .map_err(|e| e.to_string())?;
-        emit_message_status(&bus, conversation_id, user_msg_id, chat::MessageStatus::Sending);
+    if blocks.is_empty() {
+        return Err("no blocks in conversation".into());
     }
 
-    // --- Build LLM messages via provider rendering ---
-    let mut llm_messages: Vec<llm::types::Message> = Vec::with_capacity(db_messages.len() + 1);
+    tracing::debug!(conversation_id, block_count = blocks.len(), "stream: transmitting to provider");
 
-    llm_messages.push(llm::types::Message {
-        role: llm::types::Role::System,
-        content: llm::types::MessageContent::Text(SYSTEM_PROMPT.into()),
+    bus.send(BusEvent::StreamStatus {
+        conversation_id,
+        label: "Sending…".into(),
+        subtitle: None,
     });
-
-    let provider_type = &instance.provider_type;
-
-    for m in &db_messages {
-        let role = match m.role {
-            chat::MessageRole::System => llm::types::Role::System,
-            chat::MessageRole::Assistant => llm::types::Role::Assistant,
-            chat::MessageRole::User => llm::types::Role::User,
-        };
-
-        // Check provider cache first, then render and cache
-        let content = match store
-            .get_cached_representation(m.id, provider_type)
-            .ok()
-            .flatten()
-        {
-            Some(cached) => cached,
-            None => {
-                let rendered = module.render_message(&m.blocks);
-                let _ = store.cache_representation(m.id, provider_type, &rendered);
-                rendered
-            }
-        };
-
-        llm_messages.push(llm::types::Message { role, content });
-    }
-
-    tracing::debug!(conversation_id, msg_count = db_messages.len(), "stream: transmitting to provider");
 
     // --- Transmit to provider ---
     let stream_output = module
         .stream(llm::StreamContext {
             config,
             conversation_id,
-            messages: llm_messages,
+            blocks,
             model: conv.model.external_id,
             session_id,
             tools: app.state::<tools::ToolRegistry>().definitions(),
@@ -862,41 +786,8 @@ async fn run_chat_stream_inner(
         );
     }
 
-    // --- Mark all messages as delivered to the provider ---
-    let delivered_ids: Vec<i64> = db_messages.iter().map(|m| m.id).collect();
-    let _ = store.mark_messages_delivered(&delivered_ids);
-
-    // --- User message: sending → sent ---
-    if is_user_staged {
-        let (seq, ts) = bus.next_seq();
-        store
-            .update_message_status(user_msg_id, chat::MessageStatus::Sent, seq as i64, ts as i64)
-            .map_err(|e| e.to_string())?;
-        emit_message_status(&bus, conversation_id, user_msg_id, chat::MessageStatus::Sent);
-    }
-
-    // --- Create empty assistant message (status: created) ---
-    let assistant_id = store
-        .insert_message(conversation_id, "assistant", "")
-        .map_err(|e| e.to_string())?;
-
-    bus.send(BusEvent::MessageCreated {
-        conversation_id,
-        message_id: assistant_id,
-    });
-
-    // created → waiting_for_response
-    {
-        let (seq, ts) = bus.next_seq();
-        store
-            .update_message_status(assistant_id, chat::MessageStatus::WaitingForResponse, seq as i64, ts as i64)
-            .map_err(|e| e.to_string())?;
-        emit_message_status(&bus, conversation_id, assistant_id, chat::MessageStatus::WaitingForResponse);
-    }
-
     // --- Consume stream events ---
     let mut events = stream_output.events;
-    let mut receiving = false;
     let mut final_stop_reason: Option<llm::types::StopReason> = None;
 
     // No block-tracking state — each event resolves its target block via
@@ -908,139 +799,90 @@ async fn run_chat_stream_inner(
     let mut current_tool_call: Option<(i64, String, String, String)> = None; // (block_id, tool_call_id, name, input_json)
 
     while let Some(event) = events.next().await {
+        let now = crate::store::now_iso8601();
+
         match event {
+            Ok(llm::types::StreamEvent::ProviderStatus { label }) => {
+                bus.send(BusEvent::StreamStatus {
+                    conversation_id,
+                    label: "Sending…".into(),
+                    subtitle: Some(label),
+                });
+            }
+
             Ok(llm::types::StreamEvent::Connected) => {
                 tracing::debug!(conversation_id, "stream: connected");
+                bus.send(BusEvent::StreamStatus {
+                    conversation_id,
+                    label: "Waiting for response…".into(),
+                    subtitle: None,
+                });
             }
 
             // --- Text blocks ---
 
             Ok(llm::types::StreamEvent::TextBlockStart) => {
                 store
-                    .insert_text_block(assistant_id)
+                    .insert_text_block(conversation_id, Role::Assistant, "")
                     .map_err(|e| e.to_string())?;
 
-                bus.send(BusEvent::TextBlockStart {
+                // Clear status label — content is flowing
+                bus.send(BusEvent::StreamStatus {
                     conversation_id,
-                    message_id: assistant_id,
+                    label: String::new(),
+                    subtitle: None,
                 });
             }
 
             Ok(llm::types::StreamEvent::TextDelta { text }) => {
-                // First content event: waiting_for_response → receiving_response
-                if !receiving {
-                    receiving = true;
-                    let (seq, ts) = bus.next_seq();
-                    store
-                        .update_message_status(
-                            assistant_id,
-                            chat::MessageStatus::ReceivingResponse,
-                            seq as i64,
-                            ts as i64,
-                        )
-                        .map_err(|e| e.to_string())?;
-                    emit_message_status(
-                        &bus,
-                        conversation_id,
-                        assistant_id,
-                        chat::MessageStatus::ReceivingResponse,
-                    );
-                }
-
-                let (seq, ts) = bus.next_seq();
                 let found = store
-                    .append_to_latest_block(assistant_id, "text", &text, seq as i64, ts as i64)
+                    .append_to_latest_block(conversation_id, Role::Assistant, "text", &text, &now)
                     .map_err(|e| e.to_string())?;
 
                 // Lazy block creation for providers that don't emit TextBlockStart
                 if !found {
                     store
-                        .insert_text_block(assistant_id)
+                        .insert_text_block(conversation_id, Role::Assistant, "")
                         .map_err(|e| e.to_string())?;
-                    bus.send(BusEvent::TextBlockStart {
-                        conversation_id,
-                        message_id: assistant_id,
-                    });
-                    let (seq, ts) = bus.next_seq();
                     store
-                        .append_to_latest_block(assistant_id, "text", &text, seq as i64, ts as i64)
+                        .append_to_latest_block(conversation_id, Role::Assistant, "text", &text, &now)
                         .map_err(|e| e.to_string())?;
                 }
-
-                bus.send(BusEvent::TextDelta {
-                    conversation_id,
-                    message_id: assistant_id,
-                    text,
-                });
             }
 
             // --- Thinking blocks ---
 
             Ok(llm::types::StreamEvent::ThinkingStart) => {
-                // First content event: waiting_for_response → receiving_response
-                if !receiving {
-                    receiving = true;
-                    let (seq, ts) = bus.next_seq();
-                    store
-                        .update_message_status(
-                            assistant_id,
-                            chat::MessageStatus::ReceivingResponse,
-                            seq as i64,
-                            ts as i64,
-                        )
-                        .map_err(|e| e.to_string())?;
-                    emit_message_status(
-                        &bus,
-                        conversation_id,
-                        assistant_id,
-                        chat::MessageStatus::ReceivingResponse,
-                    );
-                }
-
                 store
-                    .insert_thinking_block(assistant_id)
+                    .insert_thinking_block(conversation_id, Role::Assistant)
                     .map_err(|e| e.to_string())?;
 
-                bus.send(BusEvent::ThinkingBlockStart {
+                // Clear status label — content is flowing
+                bus.send(BusEvent::StreamStatus {
                     conversation_id,
-                    message_id: assistant_id,
+                    label: String::new(),
+                    subtitle: None,
                 });
             }
 
             Ok(llm::types::StreamEvent::ThinkingDelta { text }) => {
-                let (seq, ts) = bus.next_seq();
-                let found = store
-                    .append_to_latest_block(assistant_id, "thinking", &text, seq as i64, ts as i64)
+                store
+                    .append_to_latest_block(conversation_id, Role::Assistant, "thinking", &text, &now)
                     .map_err(|e| e.to_string())?;
-
-                if found {
-                    bus.send(BusEvent::ThinkingDelta {
-                        conversation_id,
-                        message_id: assistant_id,
-                        text,
-                    });
-                }
             }
 
-            Ok(llm::types::StreamEvent::ThinkingEnd) => {
-                bus.send(BusEvent::ThinkingBlockDone {
-                    conversation_id,
-                    message_id: assistant_id,
-                });
-            }
+            Ok(llm::types::StreamEvent::ThinkingEnd) => {}
 
             // --- Data integrity final persist ---
 
             Ok(llm::types::StreamEvent::ContentFinal { blocks }) => {
-                let now = crate::store::now_iso8601();
                 for block in &blocks {
                     let (block_type, text) = match block {
                         llm::types::FinalContentBlock::Thinking { text } => ("thinking", text.as_str()),
                         llm::types::FinalContentBlock::Text { text } => ("text", text.as_str()),
                     };
-                    let (seq, ts) = bus.next_seq();
                     let _ = store.set_latest_block_text(
-                        assistant_id, block_type, text, seq as i64, ts as i64, Some(&now),
+                        conversation_id, Role::Assistant, block_type, text, &now, Some(&now),
                     );
                 }
                 content_final_received = true;
@@ -1052,9 +894,8 @@ async fn run_chat_stream_inner(
                 // Only persist if ContentFinal wasn't received (avoid double-write).
                 if !content_final_received {
                     tracing::debug!(conversation_id, len = text.len(), "stream: TextFinal fallback persist");
-                    let (seq, ts) = bus.next_seq();
                     let _ = store.set_latest_block_text(
-                        assistant_id, "text", &text, seq as i64, ts as i64, None,
+                        conversation_id, Role::Assistant, "text", &text, &now, None,
                     );
                 }
             }
@@ -1062,25 +903,8 @@ async fn run_chat_stream_inner(
             // --- Message lifecycle ---
 
             Ok(llm::types::StreamEvent::MessageEnd { usage, stop_reason }) => {
-                let reason_str = match stop_reason {
-                    llm::types::StopReason::EndTurn => "end_turn",
-                    llm::types::StopReason::ToolUse => "tool_use",
-                    llm::types::StopReason::MaxTokens => "max_tokens",
-                };
-
-                let (seq, ts) = bus.next_seq();
-                store
-                    .update_message_stop_reason(assistant_id, reason_str, seq as i64, ts as i64)
-                    .map_err(|e| e.to_string())?;
-                let (seq, ts) = bus.next_seq();
-                store
-                    .update_message_status(assistant_id, chat::MessageStatus::Complete, seq as i64, ts as i64)
-                    .map_err(|e| e.to_string())?;
-                emit_message_status(&bus, conversation_id, assistant_id, chat::MessageStatus::Complete);
-
                 bus.send(BusEvent::StreamDone {
                     conversation_id,
-                    message_id: assistant_id,
                     usage: Some(StreamUsage {
                         input_tokens: usage.input_tokens,
                         output_tokens: usage.output_tokens,
@@ -1089,6 +913,7 @@ async fn run_chat_stream_inner(
 
                 final_stop_reason = Some(stop_reason);
             }
+
             Err(e) => {
                 tracing::warn!(conversation_id, error = %e, "stream error");
                 bus.send(BusEvent::StreamError {
@@ -1097,11 +922,12 @@ async fn run_chat_stream_inner(
                 });
                 return Err(e.to_string());
             }
+
             // --- Tool use blocks ---
 
             Ok(llm::types::StreamEvent::ToolUseStart { id, name }) => {
                 let block_id = store
-                    .insert_tool_call_block(assistant_id, &id, &name, "")
+                    .insert_tool_call_block(conversation_id, Role::Assistant, &id, &name, "")
                     .map_err(|e| e.to_string())?;
                 current_tool_call = Some((block_id, id, name, String::new()));
             }
@@ -1116,29 +942,22 @@ async fn run_chat_stream_inner(
                 if let Some((block_id, tool_call_id, name, input_json)) = current_tool_call.take() {
                     let _ = store.update_tool_call_block_input(block_id, &input_json);
 
-                    bus.send(BusEvent::ToolCallReceived {
-                        conversation_id,
-                        tool_call_id,
-                        name,
-                        input: input_json,
-                    });
+                    // Enqueue directly — no bus event needed for streaming tool calls
+                    match store.enqueue_tool_call(conversation_id, &tool_call_id, &name, &input_json) {
+                        Ok(id) => tracing::info!(conversation_id, pending_id = id, name = %name, "tool call enqueued from stream"),
+                        Err(e) => tracing::error!(conversation_id, error = %e, "failed to enqueue tool call from stream"),
+                    }
                 }
             }
 
         }
     }
 
-    // Stream ended without MessageEnd — mark complete anyway
+    // Stream ended without MessageEnd — emit StreamDone anyway
     if final_stop_reason.is_none() {
         tracing::warn!(conversation_id, "stream ended without MessageEnd");
-        let (seq, ts) = bus.next_seq();
-        store
-            .update_message_status(assistant_id, chat::MessageStatus::Complete, seq as i64, ts as i64)
-            .map_err(|e| e.to_string())?;
-        emit_message_status(&bus, conversation_id, assistant_id, chat::MessageStatus::Complete);
         bus.send(BusEvent::StreamDone {
             conversation_id,
-            message_id: assistant_id,
             usage: None,
         });
     }
@@ -1182,7 +1001,7 @@ pub(crate) fn unlatch_all(
 /// IPC: promote a saved draft and start the turn loop.
 ///
 /// Pure intent — emits `DraftPromoted` on the bus. The conversation actor
-/// handles the actual promotion, message creation, and stream start.
+/// handles the actual promotion, block creation, and stream start.
 #[tauri::command]
 pub(crate) fn promote_draft(
     conversation_id: i64,
@@ -1192,17 +1011,17 @@ pub(crate) fn promote_draft(
     Ok(())
 }
 
-/// IPC: append a user message directly (bypasses draft system).
+/// IPC: append user blocks directly (bypasses draft system).
 ///
-/// Pure intent — emits `MessageAppended` on the bus. The conversation actor
-/// handles insertion, message creation event, and stream start.
+/// Pure intent — emits `BlocksAppended` on the bus. The conversation actor
+/// handles insertion and stream start.
 #[tauri::command]
 pub(crate) fn append_user_message(
     conversation_id: i64,
     blocks: Vec<InputBlock>,
     bus: tauri::State<'_, std::sync::Arc<EventBus>>,
 ) -> Result<(), String> {
-    bus.send(BusEvent::MessageAppended {
+    bus.send(BusEvent::BlocksAppended {
         conversation_id,
         blocks,
     });

@@ -12,7 +12,7 @@ pub struct CompletionRequest {
     pub messages: Vec<Message>,
     #[serde(default)]
     pub tools: Vec<ToolDefinition>,
-    pub max_tokens: u32,
+    pub max_tokens: Option<u32>,
     #[serde(default)]
     pub temperature: Option<f32>,
     #[serde(default)]
@@ -89,6 +89,8 @@ pub struct Usage {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum StreamEvent {
     Connected,
+    /// Provider-specific progress label shown as a subtitle in the UI.
+    ProviderStatus { label: String },
     /// A new text content block has started. Creates a new block in the DB.
     TextBlockStart,
     TextDelta { text: String },

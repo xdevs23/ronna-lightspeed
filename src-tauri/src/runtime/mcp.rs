@@ -84,6 +84,12 @@ impl McpServer {
         self.port
     }
 
+    /// The MCP-prefixed tool names (e.g. `mcp__ronna__execute_code`),
+    /// comma-joined for CLI `--tools` / `--allowedTools` flags.
+    pub fn prefixed_tool_names(&self) -> String {
+        self.tool_aliases.keys().cloned().collect::<Vec<_>>().join(",")
+    }
+
     /// Register a bearer token for a conversation. Returns `{conversation_id}:{secret}`.
     pub fn register_token(&self, conversation_id: i64) -> String {
         let secret = uuid::Uuid::new_v4().to_string();
@@ -225,7 +231,7 @@ fn dispatch_tool_call(
         input,
     });
 
-    tool_result_text(id, "Acknowledged. Result will be delivered as a message.")
+    tool_result_text(id, "Tool call submitted asynchronously. Result will be delivered as a message soon. Just relax, and it'll come on its own! Wait for the result before responding to the user or do something else while you wait.")
 }
 
 #[cfg(test)]

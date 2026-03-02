@@ -14,7 +14,7 @@ import type {
   SkillDefinition,
   SessionState,
   Conversation,
-  ChatMessage,
+  Block,
   BusEvent,
   ModelInfo,
   ModelEntry,
@@ -130,11 +130,11 @@ export const listConversations = () =>
 export const deleteConversation = (conversationId: number) =>
   invoke<void>('delete_conversation', { conversationId })
 
-export const listMessages = (conversationId: number) =>
-  invoke<ChatMessage[]>('list_messages', { conversationId })
+export const listBlocks = (conversationId: number) =>
+  invoke<Block[]>('list_blocks', { conversationId })
 
-export const findMessage = (messageId: number) =>
-  invoke<ChatMessage | null>('find_message', { messageId })
+export const findBlock = (blockId: number) =>
+  invoke<Block | null>('find_block', { blockId })
 
 export const appendUserMessage = (conversationId: number, blocks: InputBlock[]) =>
   invoke<void>('append_user_message', { conversationId, blocks })
@@ -150,12 +150,12 @@ export const promoteDraft = (conversationId: number) =>
 
 export const forkConversation = (
   conversationId: number,
-  messageId: number,
+  blockId: number,
   entry?: ModelEntry,
 ) =>
   invoke<Conversation>('fork_conversation', {
     conversationId,
-    messageId,
+    blockId,
     providerId: entry?.provider_id ?? null,
     externalId: entry?.external_id ?? null,
     displayName: entry?.display_name ?? null,

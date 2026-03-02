@@ -1,7 +1,5 @@
-use rusqlite::{OptionalExtension, params};
+use rusqlite::OptionalExtension;
 use tracing::warn;
-
-use crate::llm::types::MessageContent;
 
 use super::{ProviderInstance, Store, StoreError};
 
@@ -85,45 +83,4 @@ impl Store {
         Ok(())
     }
 
-    // ─── Provider cache ──────────────────────────────────────────────────
-
-    pub fn get_cached_representation(
-        &self,
-        message_id: i64,
-        provider_type: &str,
-    ) -> Result<Option<MessageContent>, StoreError> {
-        let conn = self.conn()?;
-        let json: Option<String> = conn
-            .prepare(
-                "SELECT representation FROM provider_cache
-                 WHERE message_id = ?1 AND provider_type = ?2",
-            )?
-            .query_row(params![message_id, provider_type], |row| row.get(0))
-            .optional()?;
-
-        match json {
-            Some(s) => Ok(serde_json::from_str(&s).ok()),
-            None => Ok(None),
-        }
-    }
-
-    pub fn cache_representation(
-        &self,
-        message_id: i64,
-        provider_type: &str,
-        content: &MessageContent,
-    ) -> Result<(), StoreError> {
-        let json = serde_json::to_string(content)
-            .map_err(|e| StoreError::Sqlite(rusqlite::Error::ToSqlConversionFailure(Box::new(e))))?;
-        let conn = self.conn()?;
-        conn.execute(
-            "INSERT INTO provider_cache (message_id, provider_type, representation, cached_at)
-             VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(message_id, provider_type) DO UPDATE SET
-               representation = excluded.representation,
-               cached_at = excluded.cached_at",
-            params![message_id, provider_type, json, super::now_iso8601()],
-        )?;
-        Ok(())
-    }
 }

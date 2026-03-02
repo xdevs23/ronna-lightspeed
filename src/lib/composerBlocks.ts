@@ -10,9 +10,10 @@ export interface QuoteBlock {
   id: string
   type: 'quote'
   text: string
-  quotedMessageId: number
-  substringStart: number
-  substringEnd: number
+  startBlockId: number
+  startPos: number
+  endBlockId: number
+  endPos: number
 }
 
 export type ComposerBlock = TextBlock | QuoteBlock
@@ -29,9 +30,10 @@ export function textBlock(content = ''): TextBlock {
 
 export interface QuoteSource {
   text: string
-  messageId: number
-  substringStart: number
-  substringEnd: number
+  startBlockId: number
+  startPos: number
+  endBlockId: number
+  endPos: number
 }
 
 export function quoteBlock(source: QuoteSource): QuoteBlock {
@@ -39,9 +41,10 @@ export function quoteBlock(source: QuoteSource): QuoteBlock {
     id: uid(),
     type: 'quote',
     text: source.text,
-    quotedMessageId: source.messageId,
-    substringStart: source.substringStart,
-    substringEnd: source.substringEnd,
+    startBlockId: source.startBlockId,
+    startPos: source.startPos,
+    endBlockId: source.endBlockId,
+    endPos: source.endPos,
   }
 }
 
@@ -52,9 +55,10 @@ export function toInputBlocks(blocks: ComposerBlock[]): InputBlock[] {
       if (b.type === 'quote') {
         return {
           type: 'quote',
-          quoted_message_id: b.quotedMessageId,
-          substring_start: b.substringStart,
-          substring_end: b.substringEnd,
+          start_block_id: b.startBlockId,
+          start_pos: b.startPos,
+          end_block_id: b.endBlockId,
+          end_pos: b.endPos,
         }
       }
       return { type: 'text', content: b.content }
@@ -69,9 +73,10 @@ export function fromDraftBlocks(drafts: DraftBlock[]): ComposerBlock[] {
     if (d.type === 'quote') {
       return quoteBlock({
         text: d.text,
-        messageId: d.quoted_message_id,
-        substringStart: d.substring_start,
-        substringEnd: d.substring_end,
+        startBlockId: d.start_block_id,
+        startPos: d.start_pos,
+        endBlockId: d.end_block_id,
+        endPos: d.end_pos,
       })
     }
     return textBlock(d.content)

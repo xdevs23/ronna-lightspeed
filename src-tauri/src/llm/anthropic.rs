@@ -15,8 +15,77 @@ use super::LlmProvider;
 use super::provider_module::{mask_secret, ProviderModule, StreamContext, StreamOutput};
 use super::types::*;
 
+use crate::chat::{Block, BlockContent, Role as ChatRole};
+
 const API_VERSION: &str = "2023-06-01";
 const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
+
+/// Convert Ronna blocks into Anthropic messages with native tool support.
+fn blocks_to_messages(blocks: &[Block]) -> Vec<Message> {
+    let mut messages = Vec::new();
+    let mut i = 0;
+    while i < blocks.len() {
+        let role = blocks[i].role;
+        let start = i;
+        while i < blocks.len() && blocks[i].role == role {
+            i += 1;
+        }
+        let group = &blocks[start..i];
+        let llm_role = match role {
+            ChatRole::System => Role::System,
+            ChatRole::Assistant => Role::Assistant,
+            ChatRole::User => Role::User,
+        };
+        messages.push(Message {
+            role: llm_role,
+            content: render_group(group),
+        });
+    }
+    messages
+}
+
+/// Render a group of same-role blocks. Uses native ContentParts when tool
+/// blocks are present, falls back to plain text otherwise.
+fn render_group(blocks: &[Block]) -> MessageContent {
+    let has_tool_blocks = blocks.iter().any(|b| {
+        matches!(&b.content, BlockContent::ToolCall { .. } | BlockContent::ToolResult { .. })
+    });
+
+    if !has_tool_blocks {
+        return super::render::render_blocks_to_text(blocks);
+    }
+
+    let parts: Vec<ContentPart> = blocks
+        .iter()
+        .filter_map(|block| match &block.content {
+            BlockContent::Text { content, .. } => Some(ContentPart::Text { text: content.clone() }),
+            BlockContent::ToolCall { tool_call_id, name, input, .. } => {
+                let input_value = serde_json::from_str(input)
+                    .unwrap_or(Value::String(input.clone()));
+                Some(ContentPart::ToolUse {
+                    id: tool_call_id.clone(),
+                    name: name.clone(),
+                    input: input_value,
+                })
+            }
+            BlockContent::ToolResult { tool_call_id, content, .. } => {
+                Some(ContentPart::ToolResult {
+                    tool_use_id: tool_call_id.clone(),
+                    content: content.clone(),
+                })
+            }
+            BlockContent::Thinking { .. } | BlockContent::Status { .. } => None,
+            BlockContent::Quote { text, .. } => Some(ContentPart::Text {
+                text: super::render::render_quote(text),
+            }),
+            BlockContent::Code { language, content, .. } => Some(ContentPart::Text {
+                text: super::render::render_code(language.as_deref(), content),
+            }),
+        })
+        .collect();
+
+    MessageContent::Parts(parts)
+}
 
 pub struct AnthropicProvider {
     client: Client,
@@ -48,7 +117,7 @@ impl AnthropicProvider {
 
         WireRequest {
             model: request.model.clone(),
-            max_tokens: request.max_tokens,
+            max_tokens: request.max_tokens.unwrap_or(32768),
             system,
             messages,
             tools: if tools.is_empty() { None } else { Some(tools) },
@@ -379,47 +448,6 @@ impl ProviderModule for AnthropicModule {
         Some("claude-haiku-4-5-20251001")
     }
 
-    fn render_message(&self, blocks: &[crate::chat::Block]) -> MessageContent {
-        use crate::chat::Block;
-
-        let has_tool_blocks = blocks.iter().any(|b| matches!(b, Block::ToolCall { .. } | Block::ToolResult { .. }));
-
-        if !has_tool_blocks {
-            return super::render::render_blocks_to_text(blocks);
-        }
-
-        let parts: Vec<ContentPart> = blocks
-            .iter()
-            .filter_map(|block| match block {
-                Block::Text { content, .. } => Some(ContentPart::Text { text: content.clone() }),
-                Block::ToolCall { tool_call_id, name, input, .. } => {
-                    let input_value = serde_json::from_str(input)
-                        .unwrap_or(Value::String(input.clone()));
-                    Some(ContentPart::ToolUse {
-                        id: tool_call_id.clone(),
-                        name: name.clone(),
-                        input: input_value,
-                    })
-                }
-                Block::ToolResult { tool_call_id, content, .. } => {
-                    Some(ContentPart::ToolResult {
-                        tool_use_id: tool_call_id.clone(),
-                        content: content.clone(),
-                    })
-                }
-                Block::Thinking { .. } => None,
-                Block::Quote { text, .. } => Some(ContentPart::Text {
-                    text: super::render::render_quote(text),
-                }),
-                Block::Code { language, content, .. } => Some(ContentPart::Text {
-                    text: super::render::render_code(language.as_deref(), content),
-                }),
-            })
-            .collect();
-
-        MessageContent::Parts(parts)
-    }
-
     fn initialize_storage(&self, conn: &Connection) -> Result<(), StoreError> {
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS provider_anthropic (
@@ -501,9 +529,9 @@ impl ProviderModule for AnthropicModule {
             let provider = AnthropicProvider::new(api_key, base_url);
             let request = CompletionRequest {
                 model: ctx.model,
-                messages: ctx.messages,
+                messages: blocks_to_messages(&ctx.blocks),
                 tools: ctx.tools,
-                max_tokens: u32::MAX,
+                max_tokens: Some(u32::MAX),
                 temperature: None,
                 stream: true,
             };

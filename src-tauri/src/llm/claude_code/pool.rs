@@ -42,6 +42,9 @@ pub(super) struct ProcessEntry {
     pub model: String,
     /// Set to false by the stdout reader task when the process exits.
     pub alive: Arc<AtomicBool>,
+    /// Highest block ID that has been sent to CC's stdin. Blocks with id > this
+    /// are new and need to be sent. 0 means nothing has been sent yet.
+    pub sent_block_id: i64,
     pub _child: tokio::process::Child,
 }
 
@@ -49,6 +52,7 @@ pub(super) struct AcquiredProcess {
     pub stdin: Arc<tokio::sync::Mutex<tokio::process::ChildStdin>>,
     pub line_rx: mpsc::UnboundedReceiver<String>,
     pub session_id: String,
+    pub sent_block_id: i64,
 }
 
 struct PoolInner {
@@ -110,6 +114,7 @@ impl ProcessPool {
             stdin: entry.stdin.clone(),
             line_rx: rx,
             session_id: entry.session_id.clone(),
+            sent_block_id: entry.sent_block_id,
         })
     }
 
@@ -124,6 +129,14 @@ impl ProcessPool {
         if let Some(entry) = map.get_mut(&conversation_id) {
             entry.line_rx = Some(rx);
             entry.last_activity = tokio::time::Instant::now();
+        }
+    }
+
+    /// Update the watermark of the highest block ID sent to CC.
+    pub fn update_sent_block_id(&self, conversation_id: i64, block_id: i64) {
+        let mut map = self.0.processes.lock().unwrap();
+        if let Some(entry) = map.get_mut(&conversation_id) {
+            entry.sent_block_id = block_id;
         }
     }
 

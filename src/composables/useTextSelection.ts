@@ -2,7 +2,7 @@ import { ref, readonly, onMounted, onUnmounted, type Ref } from 'vue'
 
 export interface SelectionRect {
   text: string
-  messageId: number
+  blockId: number
   x: number
   y: number
 }
@@ -25,14 +25,14 @@ export function useTextSelection(scope: Ref<HTMLElement | undefined>) {
       return
     }
 
-    const messageEl = el.closest('[data-message-id]')
-    if (!messageEl) {
+    const blockEl = el.closest('[data-block-id]')
+    if (!blockEl) {
       selection.value = null
       return
     }
 
-    const messageId = Number(messageEl.getAttribute('data-message-id'))
-    if (!messageId) {
+    const blockId = Number(blockEl.getAttribute('data-block-id'))
+    if (!blockId) {
       selection.value = null
       return
     }
@@ -46,7 +46,7 @@ export function useTextSelection(scope: Ref<HTMLElement | undefined>) {
     const rect = range.getBoundingClientRect()
     selection.value = {
       text,
-      messageId,
+      blockId,
       x: rect.left + rect.width / 2,
       y: rect.top,
     }

@@ -1,4 +1,4 @@
-use rusqlite::{params, OptionalExtension};
+use rusqlite::params;
 
 use super::{Store, StoreError, now_iso8601};
 
@@ -72,19 +72,6 @@ impl Store {
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
-    }
-
-    /// Find the latest assistant message in a conversation.
-    pub fn find_latest_assistant_message(&self, conversation_id: i64) -> Result<Option<i64>, StoreError> {
-        let conn = self.conn()?;
-        let mut stmt = conn.prepare(
-            "SELECT m.id FROM messages m
-               JOIN chat_messages cm ON cm.message_id = m.id
-              WHERE cm.conversation_id = ?1 AND m.role = 'assistant'
-              ORDER BY m.id DESC LIMIT 1",
-        )?;
-        let id = stmt.query_row(params![conversation_id], |row| row.get(0)).optional()?;
-        Ok(id)
     }
 
     /// Mark a tool call as started.

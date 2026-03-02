@@ -47,9 +47,10 @@ impl Store {
                     )?;
                 }
                 InputBlock::Quote {
-                    quoted_message_id,
-                    substring_start,
-                    substring_end,
+                    start_block_id,
+                    start_pos,
+                    end_block_id,
+                    end_pos,
                 } => {
                     tx.execute(
                         "INSERT INTO draft_blocks (draft_id, position, block_type)
@@ -58,9 +59,9 @@ impl Store {
                     )?;
                     let block_id = tx.last_insert_rowid();
                     tx.execute(
-                        "INSERT INTO draft_block_quote (block_id, quoted_message_id, substring_start, substring_end)
-                         VALUES (?1, ?2, ?3, ?4)",
-                        params![block_id, quoted_message_id, substring_start, substring_end],
+                        "INSERT INTO draft_block_quote (block_id, start_block_id, start_pos, end_block_id, end_pos)
+                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                        params![block_id, start_block_id, start_pos, end_block_id, end_pos],
                     )?;
                 }
             }
@@ -87,7 +88,7 @@ impl Store {
 
         let mut stmt = conn.prepare(
             "SELECT db.block_type, dbt.content,
-                    dbq.quoted_message_id, dbq.substring_start, dbq.substring_end
+                    dbq.start_block_id, dbq.start_pos, dbq.end_block_id, dbq.end_pos
              FROM draft_blocks db
              LEFT JOIN draft_block_text dbt ON dbt.block_id = db.id
              LEFT JOIN draft_block_quote dbq ON dbq.block_id = db.id
@@ -99,17 +100,13 @@ impl Store {
             .query_map([draft_id], |row| {
                 let block_type: String = row.get(0)?;
                 match block_type.as_str() {
-                    "quote" => {
-                        let msg_id: i64 = row.get(2)?;
-                        let start: i64 = row.get(3)?;
-                        let end: i64 = row.get(4)?;
-                        Ok(DraftBlock::Quote {
-                            quoted_message_id: msg_id,
-                            substring_start: start,
-                            substring_end: end,
-                            text: String::new(),
-                        })
-                    }
+                    "quote" => Ok(DraftBlock::Quote {
+                        start_block_id: row.get(2)?,
+                        start_pos: row.get(3)?,
+                        end_block_id: row.get(4)?,
+                        end_pos: row.get(5)?,
+                        text: String::new(),
+                    }),
                     _ => Ok(DraftBlock::Text {
                         content: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
                     }),
@@ -122,16 +119,18 @@ impl Store {
             .into_iter()
             .map(|b| match b {
                 DraftBlock::Quote {
-                    quoted_message_id,
-                    substring_start,
-                    substring_end,
+                    start_block_id,
+                    start_pos,
+                    end_block_id,
+                    end_pos,
                     ..
                 } => {
-                    let text = resolve_quote_text(&conn, quoted_message_id, substring_start, substring_end);
+                    let text = resolve_quote_text(&conn, start_block_id, start_pos, end_block_id, end_pos);
                     DraftBlock::Quote {
-                        quoted_message_id,
-                        substring_start,
-                        substring_end,
+                        start_block_id,
+                        start_pos,
+                        end_block_id,
+                        end_pos,
                         text,
                     }
                 }
@@ -142,10 +141,10 @@ impl Store {
         Ok(blocks)
     }
 
-    /// Promote a draft to a user message: moves blocks from draft tables
-    /// into message tables in a single transaction. Returns the new message
-    /// ID. Deletes the draft. Fails if no draft exists.
-    pub fn promote_draft(&self, conversation_id: i64) -> Result<i64, StoreError> {
+    /// Promote a draft to user blocks: moves blocks from draft tables
+    /// into the conversation's block stream in a single transaction.
+    /// Returns the IDs of the created blocks. Deletes the draft.
+    pub fn promote_draft(&self, conversation_id: i64) -> Result<Vec<i64>, StoreError> {
         let now = now_iso8601();
         let mut conn = self.conn()?;
         let tx = conn.transaction()?;
@@ -155,18 +154,7 @@ impl Store {
             .query_row([conversation_id], |row| row.get(0))
             .map_err(|_| StoreError::Sqlite(rusqlite::Error::QueryReturnedNoRows))?;
 
-        tx.execute(
-            "INSERT INTO messages (role, status, created_at) VALUES ('user', 'staged', ?1)",
-            params![now],
-        )?;
-        let message_id = tx.last_insert_rowid();
-
-        tx.execute(
-            "INSERT INTO chat_messages (chat_id, message_id) VALUES (?1, ?2)",
-            (conversation_id, message_id),
-        )?;
-
-        let block_ids: Vec<(i64, String)> = {
+        let draft_blocks: Vec<(i64, String)> = {
             let mut stmt = tx.prepare(
                 "SELECT id, block_type FROM draft_blocks
                  WHERE draft_id = ?1 ORDER BY position",
@@ -176,38 +164,45 @@ impl Store {
                 .collect()
         };
 
-        for (draft_block_id, block_type) in &block_ids {
+        let mut block_ids = Vec::with_capacity(draft_blocks.len());
+
+        for (draft_block_id, block_type) in &draft_blocks {
             tx.execute(
-                "INSERT INTO message_blocks (message_id, position, block_type, created_at)
-                 VALUES (?1, 0, ?2, ?3)",
-                params![message_id, block_type, now],
+                "INSERT INTO blocks (role, block_type, created_at) VALUES ('user', ?1, ?2)",
+                params![block_type, now],
             )?;
-            let msg_block_id = tx.last_insert_rowid();
+            let block_id = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT INTO conversation_blocks (conversation_id, block_id) VALUES (?1, ?2)",
+                params![conversation_id, block_id],
+            )?;
 
             match block_type.as_str() {
                 "text" => {
                     tx.execute(
                         "INSERT INTO block_text (block_id, content)
                          SELECT ?1, content FROM draft_block_text WHERE block_id = ?2",
-                        params![msg_block_id, draft_block_id],
+                        params![block_id, draft_block_id],
                     )?;
                 }
                 "quote" => {
                     tx.execute(
-                        "INSERT INTO block_quote (block_id, quoted_message_id, substring_start, substring_end)
-                         SELECT ?1, quoted_message_id, substring_start, substring_end
+                        "INSERT INTO block_quote (block_id, start_block_id, start_pos, end_block_id, end_pos)
+                         SELECT ?1, start_block_id, start_pos, end_block_id, end_pos
                          FROM draft_block_quote WHERE block_id = ?2",
-                        params![msg_block_id, draft_block_id],
+                        params![block_id, draft_block_id],
                     )?;
                 }
                 _ => {}
             }
+
+            block_ids.push(block_id);
         }
 
         tx.execute("DELETE FROM drafts WHERE id = ?1", [draft_id])?;
 
         tx.commit()?;
-        Ok(message_id)
+        Ok(block_ids)
     }
 
     pub fn delete_draft(&self, conversation_id: i64) -> Result<(), StoreError> {

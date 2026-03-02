@@ -33,102 +33,17 @@ pub struct Conversation {
     pub created_at: String,
 }
 
-// --- Messages ---
+// --- Role ---
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum MessageRole {
+pub enum Role {
     User,
     Assistant,
     System,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MessageStatus {
-    // User message lifecycle
-    Staged,
-    Sending,
-    Sent,
-    // Assistant message lifecycle
-    Created,
-    WaitingForResponse,
-    ReceivingResponse,
-    Complete,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct ChatMessage {
-    pub id: i64,
-    pub role: MessageRole,
-    pub status: MessageStatus,
-    pub progress_status: Option<String>,
-    pub progress_subtitle: Option<String>,
-    pub stop_reason: Option<String>,
-    pub blocks: Vec<Block>,
-    pub created_at: String,
-}
-
-// --- Blocks ---
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum Block {
-    Text {
-        id: i64,
-        content: String,
-    },
-    Quote {
-        id: i64,
-        quoted_message_id: i64,
-        substring_start: i64,
-        substring_end: i64,
-        text: String,
-    },
-    Code {
-        id: i64,
-        language: Option<String>,
-        content: String,
-    },
-    ToolCall {
-        id: i64,
-        tool_call_id: String,
-        name: String,
-        input: String,
-    },
-    ToolResult {
-        id: i64,
-        tool_call_id: String,
-        content: String,
-    },
-    Thinking {
-        id: i64,
-        title: Option<String>,
-        content: String,
-    },
-}
-
-impl ChatMessage {
-    /// Concatenate all text blocks into a single string.
-    /// Convenience for the transition period and for display purposes.
-    pub fn text_content(&self) -> String {
-        let mut out = String::new();
-        for block in &self.blocks {
-            match block {
-                Block::Text { content, .. } => out.push_str(content),
-                Block::Code { content, .. } => out.push_str(content),
-                Block::Thinking { content, .. } => {
-                    out.push_str(content);
-                }
-                Block::ToolResult { content, .. } => out.push_str(content),
-                _ => {}
-            }
-        }
-        out
-    }
-}
-
-impl MessageRole {
+impl Role {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::User => "user",
@@ -138,21 +53,86 @@ impl MessageRole {
     }
 }
 
+// --- Blocks ---
+
+/// A block is the primary conversational unit. Each block carries its own
+/// role and belongs to one or more conversations via the junction table.
+#[derive(Debug, Clone, Serialize)]
+pub struct Block {
+    pub id: i64,
+    pub role: Role,
+    pub created_at: String,
+    #[serde(flatten)]
+    pub content: BlockContent,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum BlockContent {
+    Text {
+        content: String,
+    },
+    Quote {
+        start_block_id: i64,
+        start_pos: i64,
+        end_block_id: i64,
+        end_pos: i64,
+        text: String,
+    },
+    Code {
+        language: Option<String>,
+        content: String,
+    },
+    ToolCall {
+        tool_call_id: String,
+        name: String,
+        input: String,
+    },
+    ToolResult {
+        tool_call_id: String,
+        content: String,
+    },
+    Thinking {
+        title: Option<String>,
+        content: String,
+    },
+    Status {
+        status: String,
+        subtitle: Option<String>,
+    },
+}
+
+/// Concatenate text content from a slice of blocks.
+pub fn text_content(blocks: &[Block]) -> String {
+    let mut out = String::new();
+    for block in blocks {
+        match &block.content {
+            BlockContent::Text { content, .. } => out.push_str(content),
+            BlockContent::Code { content, .. } => out.push_str(content),
+            BlockContent::Thinking { content, .. } => out.push_str(content),
+            BlockContent::ToolResult { content, .. } => out.push_str(content),
+            _ => {}
+        }
+    }
+    out
+}
+
 // --- Input blocks (from frontend composer) ---
 
 /// Block types the frontend composer can produce.
 /// The backend receives these, stores them relationally, and resolves
 /// references (e.g. quote → actual text) when building LLM messages.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum InputBlock {
     Text {
         content: String,
     },
     Quote {
-        quoted_message_id: i64,
-        substring_start: i64,
-        substring_end: i64,
+        start_block_id: i64,
+        start_pos: i64,
+        end_block_id: i64,
+        end_pos: i64,
     },
 }
 
@@ -167,70 +147,51 @@ pub struct StreamUsage {
 #[derive(Debug, Clone, Serialize, strum::IntoStaticStr)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum BusEvent {
-    MessageCreated {
-        conversation_id: i64,
-        message_id: i64,
-    },
-    MessageStatus {
-        conversation_id: i64,
-        message_id: i64,
-        status: MessageStatus,
-    },
     TitleUpdated {
         conversation_id: i64,
         title: String,
     },
-    TextDelta {
+
+    // ─── Streaming plane (ephemeral, not persisted) ───────────────────
+
+    /// Ephemeral status update for the frontend.
+    /// An empty label signals "content is flowing" (clear the label).
+    StreamStatus {
         conversation_id: i64,
-        message_id: i64,
-        text: String,
+        label: String,
+        subtitle: Option<String>,
     },
     StreamDone {
         conversation_id: i64,
-        message_id: i64,
         usage: Option<StreamUsage>,
     },
     StreamError {
         conversation_id: i64,
         error: String,
     },
-    ThinkingBlockStart {
+
+    // ─── Data plane (DB state → frontend re-fetch) ───────────────────
+
+    /// A block changed in the DB. Frontend re-fetches the block.
+    BlocksChanged {
         conversation_id: i64,
-        message_id: i64,
+        block_id: i64,
     },
-    ThinkingDelta {
+
+    // ─── Intent events (IPC → reactor) ───────────────────────────────
+
+    DraftPromoted {
         conversation_id: i64,
-        message_id: i64,
-        text: String,
     },
-    ThinkingBlockDone {
+    BlocksAppended {
         conversation_id: i64,
-        message_id: i64,
-    },
-    TextBlockStart {
-        conversation_id: i64,
-        message_id: i64,
+        blocks: Vec<InputBlock>,
     },
     ToolCallReceived {
         conversation_id: i64,
         tool_call_id: String,
         name: String,
         input: String,
-    },
-    /// Data-plane notification: blocks on a message changed in the DB.
-    /// Frontend re-fetches the message's blocks.
-    BlocksChanged {
-        conversation_id: i64,
-        message_id: i64,
-    },
-    // ─── Intent events (IPC → reactor) ─────────────────────────────────
-
-    DraftPromoted {
-        conversation_id: i64,
-    },
-    MessageAppended {
-        conversation_id: i64,
-        blocks: Vec<InputBlock>,
     },
     InterruptRequested {
         conversation_id: i64,
@@ -240,7 +201,7 @@ pub enum BusEvent {
     },
     UnlatchAll {},
 
-    // ─── Lattice events (reactive pipeline) ───────────────────────────
+    // ─── Lattice events (reactive pipeline) ──────────────────────────
 
     TurnRequested {
         conversation_id: i64,
@@ -255,20 +216,14 @@ impl BusEvent {
     /// Extract the conversation_id for routing. Returns `None` for global events.
     pub fn conversation_id(&self) -> Option<i64> {
         match self {
-            Self::MessageCreated { conversation_id, .. }
-            | Self::MessageStatus { conversation_id, .. }
-            | Self::TitleUpdated { conversation_id, .. }
-            | Self::TextDelta { conversation_id, .. }
+            Self::TitleUpdated { conversation_id, .. }
+            | Self::StreamStatus { conversation_id, .. }
             | Self::StreamDone { conversation_id, .. }
             | Self::StreamError { conversation_id, .. }
-            | Self::ThinkingBlockStart { conversation_id, .. }
-            | Self::ThinkingDelta { conversation_id, .. }
-            | Self::ThinkingBlockDone { conversation_id, .. }
-            | Self::TextBlockStart { conversation_id, .. }
-            | Self::ToolCallReceived { conversation_id, .. }
             | Self::BlocksChanged { conversation_id, .. }
             | Self::DraftPromoted { conversation_id, .. }
-            | Self::MessageAppended { conversation_id, .. }
+            | Self::BlocksAppended { conversation_id, .. }
+            | Self::ToolCallReceived { conversation_id, .. }
             | Self::InterruptRequested { conversation_id, .. }
             | Self::UnlatchRequested { conversation_id, .. }
             | Self::TurnRequested { conversation_id, .. }
@@ -291,9 +246,10 @@ pub enum DraftBlock {
         content: String,
     },
     Quote {
-        quoted_message_id: i64,
-        substring_start: i64,
-        substring_end: i64,
+        start_block_id: i64,
+        start_pos: i64,
+        end_block_id: i64,
+        end_pos: i64,
         text: String,
     },
 }
@@ -302,7 +258,7 @@ pub enum DraftBlock {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct BranchPoint {
-    pub message_id: i64,
+    pub block_id: i64,
     pub branch_count: i64,
 }
 

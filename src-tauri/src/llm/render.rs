@@ -7,9 +7,9 @@
 //! Providers with native structured support (citations, tool use, image attachments)
 //! override the trait methods to emit richer representations instead of markdown.
 
-use crate::chat::Block;
+use crate::chat::{Block, BlockContent, Role as ChatRole};
 
-use super::types::MessageContent;
+use super::types::{Message, MessageContent};
 
 pub fn render_text(content: &str) -> String {
     content.to_string()
@@ -38,23 +38,48 @@ pub fn render_tool_result(content: &str) -> String {
     format!("[Tool result]\n{content}")
 }
 
+/// Group contiguous blocks by role into LLM messages, rendering each group
+/// to markdown text. This is the default conversion used by API-based
+/// providers (Anthropic, OpenAI). Persistent-subprocess providers (CC)
+/// implement their own block-to-message logic.
+pub fn blocks_to_messages(blocks: &[Block]) -> Vec<Message> {
+    let mut messages = Vec::new();
+    let mut i = 0;
+    while i < blocks.len() {
+        let role = blocks[i].role;
+        let start = i;
+        while i < blocks.len() && blocks[i].role == role {
+            i += 1;
+        }
+        let llm_role = match role {
+            ChatRole::System => super::types::Role::System,
+            ChatRole::Assistant => super::types::Role::Assistant,
+            ChatRole::User => super::types::Role::User,
+        };
+        messages.push(Message {
+            role: llm_role,
+            content: render_blocks_to_text(&blocks[start..i]),
+        });
+    }
+    messages
+}
+
 /// Render a message's blocks into a single text content using the default
-/// markdown renderers. Thinking blocks are excluded — they are internal
-/// reasoning and should not be sent back to the provider.
+/// markdown renderers. Thinking and status blocks are excluded.
 pub fn render_blocks_to_text(blocks: &[Block]) -> MessageContent {
     let parts: Vec<String> = blocks
         .iter()
-        .filter_map(|block| match block {
-            Block::Text { content, .. } => Some(render_text(content)),
-            Block::Quote { text, .. } => Some(render_quote(text)),
-            Block::Code {
+        .filter_map(|block| match &block.content {
+            BlockContent::Text { content, .. } => Some(render_text(content)),
+            BlockContent::Quote { text, .. } => Some(render_quote(text)),
+            BlockContent::Code {
                 language, content, ..
             } => Some(render_code(language.as_deref(), content)),
-            Block::ToolCall {
+            BlockContent::ToolCall {
                 name, input, ..
             } => Some(render_tool_call(name, input)),
-            Block::ToolResult { content, .. } => Some(render_tool_result(content)),
-            Block::Thinking { .. } => None,
+            BlockContent::ToolResult { content, .. } => Some(render_tool_result(content)),
+            BlockContent::Thinking { .. } | BlockContent::Status { .. } => None,
         })
         .filter(|s| !s.is_empty())
         .collect();
@@ -64,7 +89,18 @@ pub fn render_blocks_to_text(blocks: &[Block]) -> MessageContent {
 
 #[cfg(test)]
 mod tests {
+    use crate::chat::Role;
+
     use super::*;
+
+    fn block(id: i64, content: BlockContent) -> Block {
+        Block {
+            id,
+            role: Role::Assistant,
+            created_at: String::new(),
+            content,
+        }
+    }
 
     #[test]
     fn text_passthrough() {
@@ -100,9 +136,9 @@ mod tests {
     #[test]
     fn blocks_to_text_excludes_thinking() {
         let blocks = vec![
-            Block::Text { id: 1, content: "hello".into() },
-            Block::Thinking { id: 2, title: None, content: "internal reasoning".into() },
-            Block::Text { id: 3, content: "world".into() },
+            block(1, BlockContent::Text { content: "hello".into() }),
+            block(2, BlockContent::Thinking { title: None, content: "internal reasoning".into() }),
+            block(3, BlockContent::Text { content: "world".into() }),
         ];
         match render_blocks_to_text(&blocks) {
             MessageContent::Text(t) => assert_eq!(t, "hello\n\nworld"),
@@ -113,14 +149,14 @@ mod tests {
     #[test]
     fn blocks_to_text_with_quote() {
         let blocks = vec![
-            Block::Quote {
-                id: 1,
-                quoted_message_id: 10,
-                substring_start: 0,
-                substring_end: 5,
+            block(1, BlockContent::Quote {
+                start_block_id: 10,
+                start_pos: 0,
+                end_block_id: 10,
+                end_pos: 5,
                 text: "hello".into(),
-            },
-            Block::Text { id: 2, content: "I agree".into() },
+            }),
+            block(2, BlockContent::Text { content: "I agree".into() }),
         ];
         match render_blocks_to_text(&blocks) {
             MessageContent::Text(t) => assert_eq!(t, "> hello\n\nI agree"),

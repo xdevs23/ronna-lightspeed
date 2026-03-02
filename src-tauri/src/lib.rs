@@ -21,7 +21,7 @@ pub mod worktree;
 mod platform;
 
 use chat::{
-    BranchPoint, ChatMessage, Conversation, DraftBlock,
+    Block, BranchPoint, Conversation, DraftBlock,
     InputBlock, ModelEntry,
 };
 use llm::ProviderRegistry;
@@ -402,29 +402,29 @@ fn delete_conversation(
 }
 
 #[tauri::command]
-fn list_messages(
+fn list_blocks(
     conversation_id: i64,
     store: tauri::State<'_, Store>,
-) -> Result<Vec<ChatMessage>, String> {
+) -> Result<Vec<Block>, String> {
     store
-        .list_messages(conversation_id)
+        .list_blocks(conversation_id)
         .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn find_message(
-    message_id: i64,
+fn find_block(
+    block_id: i64,
     store: tauri::State<'_, Store>,
-) -> Result<Option<ChatMessage>, String> {
+) -> Result<Option<Block>, String> {
     store
-        .find_message(message_id)
+        .find_block(block_id)
         .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 fn fork_conversation(
     conversation_id: i64,
-    message_id: i64,
+    block_id: i64,
     provider_id: Option<String>,
     external_id: Option<String>,
     display_name: Option<String>,
@@ -434,7 +434,7 @@ fn fork_conversation(
     let fork_id = store
         .fork_conversation(
             conversation_id,
-            message_id,
+            block_id,
             provider_id.as_deref(),
             external_id.as_deref(),
             display_name.as_deref(),
@@ -604,8 +604,8 @@ pub fn run() {
             create_conversation,
             list_conversations,
             delete_conversation,
-            list_messages,
-            find_message,
+            list_blocks,
+            find_block,
             turns::promote_draft,
             turns::append_user_message,
             save_draft,

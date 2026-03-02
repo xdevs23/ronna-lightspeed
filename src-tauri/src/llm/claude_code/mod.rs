@@ -24,6 +24,15 @@ use super::types::*;
 
 use pool::{AcquiredProcess, ProcessEntry, ProcessPool, StdinMessage, StdinUserContent, TurnStream};
 
+const CC_TOOL_INSTRUCTIONS: &str = "\n\n\
+# Tool execution
+
+Results from execute_code are delivered **asynchronously** as follow-up messages, \
+not inline in the tool call response. After calling execute_code, you MUST stop \
+generating and end your turn. The result will arrive as the next message in the \
+conversation. Never assume the tool failed just because you don't see an inline \
+result — wait for the follow-up message.";
+
 // --- Auth status ---
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -262,12 +271,15 @@ impl ClaudeCodeModule {
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let is_resume = ctx.session_id.is_some();
 
+        let mcp_tool_names = self.mcp.prefixed_tool_names();
+
         let mut args: Vec<String> = vec![
             "--print".into(),
             "--input-format".into(), "stream-json".into(),
             "--output-format".into(), "stream-json".into(),
             "--verbose".into(),
-            "--tools".into(), "mcp__ronna__execute_code".into(),
+            "--tools".into(), mcp_tool_names.clone(),
+            "--allowedTools".into(), mcp_tool_names,
             "--strict-mcp-config".into(),
             "--no-chrome".into(),
             "--include-partial-messages".into(),
@@ -290,16 +302,17 @@ impl ClaudeCodeModule {
         args.push("--model".into());
         args.push(ctx.model.clone());
 
-        // First system message becomes the system prompt (replaces CC's default).
-        // Additional system messages are sent through the regular stdin flow.
-        let first_system = ctx.messages.iter()
-            .find(|m| m.role == Role::System)
-            .and_then(|m| match &m.content {
-                MessageContent::Text(t) => Some(t.clone()),
+        // First system block becomes the system prompt.
+        let first_system = ctx.blocks.iter()
+            .find(|b| b.role == crate::chat::Role::System)
+            .and_then(|b| match &b.content {
+                crate::chat::BlockContent::Text { content } => Some(content.clone()),
                 _ => None,
             });
 
-        if let Some(prompt) = first_system {
+        {
+            let mut prompt = first_system.unwrap_or_default();
+            prompt.push_str(CC_TOOL_INSTRUCTIONS);
             args.push("--system-prompt".into());
             args.push(prompt);
         }
@@ -372,6 +385,7 @@ impl ClaudeCodeModule {
             session_id: session_id.clone(),
             model: ctx.model.clone(),
             alive,
+            sent_block_id: 0,
             _child: child,
         });
 
@@ -379,50 +393,72 @@ impl ClaudeCodeModule {
             stdin: stdin_arc,
             line_rx: rx,
             session_id,
+            sent_block_id: 0,
         })
     }
 
     /// Build the stream-json stdin message for a user turn.
-    fn build_stdin_message(ctx: &StreamContext) -> String {
+    /// Build stdin messages from unsent blocks. Returns one JSON line per
+    /// message to write to CC's stdin. Tool result blocks become their own
+    /// user message; regular user text blocks are grouped together.
+    fn build_stdin_messages(blocks: &[crate::chat::Block], sent_block_id: i64) -> Vec<String> {
+        use crate::chat::{BlockContent, Role as ChatRole};
+
+        let new_blocks: Vec<_> = blocks.iter()
+            .filter(|b| b.id > sent_block_id && b.role != ChatRole::System && b.role != ChatRole::Assistant)
+            .collect();
+
+        if new_blocks.is_empty() {
+            return vec![];
+        }
+
         let escape_delimiters = |text: &str| -> String {
             text.replace("<|SYSTEM|>", "<|SYSTEM(escaped)|>")
                 .replace("<|/SYSTEM|>", "<|/SYSTEM(escaped)|>")
         };
 
-        let system_texts: Vec<&str> = ctx.messages.iter()
-            .filter(|m| m.role == Role::System)
-            .filter_map(|m| match &m.content {
-                MessageContent::Text(t) => Some(t.as_str()),
-                _ => None,
-            })
-            .collect();
-        let extra_system: Vec<&str> = system_texts.get(1..).unwrap_or_default().to_vec();
+        let mut messages = Vec::new();
 
-        let user_text = ctx.messages.iter().rev()
-            .find(|m| m.role == Role::User)
-            .and_then(|m| match &m.content {
-                MessageContent::Text(t) => Some(escape_delimiters(t)),
-                _ => None,
-            })
-            .unwrap_or_default();
+        // Group contiguous blocks: tool_result blocks always get their own message.
+        let mut user_text_parts: Vec<String> = Vec::new();
 
-        let content = if extra_system.is_empty() {
-            user_text
-        } else {
-            let blocks: String = extra_system.iter()
-                .map(|s| format!("<|SYSTEM|>\n{s}\n<|/SYSTEM|>"))
-                .collect::<Vec<_>>()
-                .join("\n\n");
-            format!("{blocks}\n\n{user_text}")
+        let flush_user_text = |parts: &mut Vec<String>, out: &mut Vec<String>| {
+            if parts.is_empty() { return; }
+            let content = parts.join("\n\n");
+            let msg = StdinMessage::User {
+                message: StdinUserContent { role: "user", content },
+            };
+            out.push(serde_json::to_string(&msg).unwrap());
+            parts.clear();
         };
 
-        let msg = StdinMessage::User {
-            message: StdinUserContent {
-                role: "user",
-                content,
-            },
-        };
-        serde_json::to_string(&msg).expect("StdinMessage serialization cannot fail")
+        for block in &new_blocks {
+            match &block.content {
+                BlockContent::Text { content } => {
+                    user_text_parts.push(escape_delimiters(content));
+                }
+                BlockContent::ToolResult { content, .. } => {
+                    flush_user_text(&mut user_text_parts, &mut messages);
+                    let msg = StdinMessage::User {
+                        message: StdinUserContent {
+                            role: "user",
+                            content: format!("[Tool result]\n{content}"),
+                        },
+                    };
+                    messages.push(serde_json::to_string(&msg).unwrap());
+                }
+                BlockContent::Quote { text, .. } => {
+                    user_text_parts.push(super::render::render_quote(text));
+                }
+                BlockContent::Code { language, content, .. } => {
+                    user_text_parts.push(super::render::render_code(language.as_deref(), content));
+                }
+                _ => {}
+            }
+        }
+        flush_user_text(&mut user_text_parts, &mut messages);
+
+        messages
     }
 }
 
@@ -560,36 +596,55 @@ impl ProviderModule for ClaudeCodeModule {
         Box::pin(async move {
             let conv_id = ctx.conversation_id;
 
-            let acquired = match self.pool.acquire(conv_id, &ctx.model) {
-                Some(acq) => {
-                    info!(conversation_id = conv_id, "reusing claude subprocess");
-                    acq
-                }
-                None => {
-                    self.spawn_process(conv_id, &ctx).await?
-                }
+            let mut prefix_events: Vec<Result<StreamEvent, LlmError>> = Vec::new();
+
+            let acquired = if let Some(acq) = self.pool.acquire(conv_id, &ctx.model) {
+                info!(conversation_id = conv_id, "reusing claude subprocess");
+                acq
+            } else {
+                prefix_events.push(Ok(StreamEvent::ProviderStatus {
+                    label: "Starting Claude Code…".into(),
+                }));
+                self.spawn_process(conv_id, &ctx).await?
             };
 
-            let user_msg = Self::build_stdin_message(&ctx);
+            prefix_events.push(Ok(StreamEvent::ProviderStatus {
+                label: "Submitting message…".into(),
+            }));
+
+            let stdin_lines = Self::build_stdin_messages(&ctx.blocks, acquired.sent_block_id);
+            if stdin_lines.is_empty() {
+                return Err(LlmError::Stream("no new blocks to send".into()));
+            }
+
+            // Update watermark to highest block id
+            let max_block_id = ctx.blocks.iter().map(|b| b.id).max().unwrap_or(0);
+            self.pool.update_sent_block_id(conv_id, max_block_id);
+
             info!(
                 conversation_id = conv_id,
-                msg_len = user_msg.len(),
-                "writing user message to claude stdin"
+                message_count = stdin_lines.len(),
+                sent_block_id = acquired.sent_block_id,
+                new_watermark = max_block_id,
+                "writing messages to claude stdin"
             );
 
             {
                 let mut writer = acquired.stdin.lock().await;
-                writer.write_all(user_msg.as_bytes()).await
-                    .map_err(|e| LlmError::Stream(format!("stdin write failed: {e}")))?;
-                writer.write_all(b"\n").await
-                    .map_err(|e| LlmError::Stream(format!("stdin newline failed: {e}")))?;
+                for line in &stdin_lines {
+                    writer.write_all(line.as_bytes()).await
+                        .map_err(|e| LlmError::Stream(format!("stdin write failed: {e}")))?;
+                    writer.write_all(b"\n").await
+                        .map_err(|e| LlmError::Stream(format!("stdin newline failed: {e}")))?;
+                }
                 writer.flush().await
                     .map_err(|e| LlmError::Stream(format!("stdin flush failed: {e}")))?;
             }
 
             let turn = TurnStream::new(acquired.line_rx, self.pool.clone(), conv_id);
-            let connected = stream::once(async { Ok(StreamEvent::Connected) });
-            let event_stream: EventStream = Box::pin(connected.chain(turn));
+            let prefix = stream::iter(prefix_events)
+                .chain(stream::once(async { Ok(StreamEvent::Connected) }));
+            let event_stream: EventStream = Box::pin(prefix.chain(turn));
 
             Ok(StreamOutput {
                 events: event_stream,

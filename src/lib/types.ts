@@ -172,32 +172,47 @@ export interface Conversation {
 
 // --- Blocks ---
 
-export type Block =
-  | { type: 'text'; id: number; content: string }
-  | { type: 'quote'; id: number; quoted_message_id: number; substring_start: number; substring_end: number; text: string }
-  | { type: 'code'; id: number; language: string | null; content: string }
-  | { type: 'tool_call'; id: number; tool_call_id: string; name: string; input: string }
-  | { type: 'tool_result'; id: number; tool_call_id: string; content: string }
-  | { type: 'thinking'; id: number; title: string | null; content: string }
+export type Role = 'user' | 'assistant' | 'system'
 
-export type MessageStatus =
-  | 'staged' | 'sending' | 'sent'
-  | 'created' | 'waiting_for_response' | 'receiving_response' | 'complete'
-
-export interface ChatMessage {
+interface BlockBase {
   id: number
-  role: 'user' | 'assistant' | 'system'
-  status: MessageStatus
-  progress_status: string | null
-  progress_subtitle: string | null
-  stop_reason: string | null
-  blocks: Block[]
+  role: Role
   created_at: string
 }
 
+export type Block = BlockBase & (
+  | { type: 'text'; content: string }
+  | { type: 'quote'; start_block_id: number; start_pos: number; end_block_id: number; end_pos: number; text: string }
+  | { type: 'code'; language: string | null; content: string }
+  | { type: 'tool_call'; tool_call_id: string; name: string; input: string }
+  | { type: 'tool_result'; tool_call_id: string; content: string }
+  | { type: 'thinking'; title: string | null; content: string }
+  | { type: 'status'; status: string; subtitle: string | null }
+)
+
+/** A visual grouping of contiguous blocks sharing the same role. */
+export interface BlockGroup {
+  role: Role
+  blocks: Block[]
+}
+
+/** Group a flat list of blocks into visual message groups by role. */
+export function groupBlocks(blocks: Block[]): BlockGroup[] {
+  const groups: BlockGroup[] = []
+  for (const block of blocks) {
+    const last = groups[groups.length - 1]
+    if (last && last.role === block.role) {
+      last.blocks.push(block)
+    } else {
+      groups.push({ role: block.role, blocks: [block] })
+    }
+  }
+  return groups
+}
+
 /** Concatenate all text-bearing blocks into a single string. */
-export function textContent(msg: ChatMessage): string {
-  return msg.blocks
+export function textContent(blocks: Block[]): string {
+  return blocks
     .filter((b): b is Extract<Block, { type: 'text' | 'code' | 'thinking' | 'tool_result' }> =>
       b.type === 'text' || b.type === 'code' || b.type === 'thinking' || b.type === 'tool_result',
     )
@@ -224,23 +239,22 @@ export interface ModelEntry {
 
 export type TurnOutcome = 'complete' | 'tool_use' | 'max_tokens' | 'interrupted' | { error: string }
 
-export type ChatStreamPhase = 'sending' | 'waiting' | 'responding'
+export interface StreamStatus {
+  label: string
+  subtitle: string | null
+}
 
 export type BusEvent = { seq: number; ts: number } & (
-  | { type: 'message_created'; conversation_id: number; message_id: number }
-  | { type: 'message_status'; conversation_id: number; message_id: number; status: MessageStatus }
   | { type: 'title_updated'; conversation_id: number; title: string }
-  | { type: 'text_block_start'; conversation_id: number; message_id: number }
-  | { type: 'text_delta'; conversation_id: number; message_id: number; text: string }
-  | { type: 'thinking_block_start'; conversation_id: number; message_id: number }
-  | { type: 'thinking_delta'; conversation_id: number; message_id: number; text: string }
-  | { type: 'thinking_block_done'; conversation_id: number; message_id: number }
-  | { type: 'stream_done'; conversation_id: number; message_id: number; usage?: { input_tokens: number; output_tokens: number } }
+  // Streaming plane (ephemeral, not persisted)
+  | { type: 'stream_status'; conversation_id: number; label: string; subtitle: string | null }
+  | { type: 'stream_done'; conversation_id: number; usage?: { input_tokens: number; output_tokens: number } }
   | { type: 'stream_error'; conversation_id: number; error: string }
-  | { type: 'blocks_changed'; conversation_id: number; message_id: number }
+  // Data plane (DB → frontend re-fetch)
+  | { type: 'blocks_changed'; conversation_id: number; block_id: number }
   // Intent events (IPC → reactor)
   | { type: 'draft_promoted'; conversation_id: number }
-  | { type: 'message_appended'; conversation_id: number; blocks: InputBlock[] }
+  | { type: 'blocks_appended'; conversation_id: number; blocks: InputBlock[] }
   | { type: 'interrupt_requested'; conversation_id: number }
   | { type: 'unlatch_requested'; conversation_id: number }
   | { type: 'unlatch_all' }
@@ -250,7 +264,7 @@ export type BusEvent = { seq: number; ts: number } & (
 )
 
 export interface BranchPoint {
-  message_id: number
+  block_id: number
   branch_count: number
 }
 
@@ -262,10 +276,10 @@ export interface ForkOpts {
 
 export type InputBlock =
   | { type: 'text'; content: string }
-  | { type: 'quote'; quoted_message_id: number; substring_start: number; substring_end: number }
+  | { type: 'quote'; start_block_id: number; start_pos: number; end_block_id: number; end_pos: number }
 
 // --- Draft blocks (backend → frontend, with resolved content) ---
 
 export type DraftBlock =
   | { type: 'text'; content: string }
-  | { type: 'quote'; quoted_message_id: number; substring_start: number; substring_end: number; text: string }
+  | { type: 'quote'; start_block_id: number; start_pos: number; end_block_id: number; end_pos: number; text: string }

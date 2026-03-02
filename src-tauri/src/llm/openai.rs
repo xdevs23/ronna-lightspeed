@@ -75,7 +75,7 @@ impl OpenAiProvider {
 
         WireRequest {
             model: request.model.clone(),
-            max_tokens: Some(request.max_tokens),
+            max_tokens: request.max_tokens,
             messages,
             tools: if tools.is_empty() { None } else { Some(tools) },
             temperature: request.temperature,
@@ -572,9 +572,9 @@ impl ProviderModule for OpenAiModule {
             let provider = OpenAiProvider::new(api_key, base_url);
             let request = CompletionRequest {
                 model: ctx.model,
-                messages: ctx.messages,
+                messages: super::render::blocks_to_messages(&ctx.blocks),
                 tools: ctx.tools.clone(),
-                max_tokens: u32::MAX,
+                max_tokens: None,
                 temperature: None,
                 stream: true,
             };
@@ -671,9 +671,9 @@ impl ProviderModule for OpenRouterModule {
             let provider = OpenAiProvider::openrouter(api_key, base_url);
             let request = CompletionRequest {
                 model: ctx.model,
-                messages: ctx.messages,
+                messages: super::render::blocks_to_messages(&ctx.blocks),
                 tools: ctx.tools.clone(),
-                max_tokens: u32::MAX,
+                max_tokens: None,
                 temperature: None,
                 stream: true,
             };

@@ -79,7 +79,7 @@ impl Store {
     pub fn fork_conversation(
         &self,
         source_id: i64,
-        up_to_message_id: i64,
+        up_to_block_id: i64,
         override_provider_id: Option<&str>,
         override_external_id: Option<&str>,
         override_display_name: Option<&str>,
@@ -111,15 +111,15 @@ impl Store {
         let fork_id = tx.last_insert_rowid();
 
         let cutoff: i64 = tx.query_row(
-            "SELECT id FROM chat_messages WHERE chat_id = ?1 AND message_id = ?2",
-            (source_id, up_to_message_id),
+            "SELECT id FROM conversation_blocks WHERE conversation_id = ?1 AND block_id = ?2",
+            (source_id, up_to_block_id),
             |row| row.get(0),
         )?;
 
         tx.execute(
-            "INSERT INTO chat_messages (chat_id, message_id)
-             SELECT ?1, message_id FROM chat_messages
-             WHERE chat_id = ?2 AND id <= ?3
+            "INSERT INTO conversation_blocks (conversation_id, block_id)
+             SELECT ?1, block_id FROM conversation_blocks
+             WHERE conversation_id = ?2 AND id <= ?3
              ORDER BY id",
             (fork_id, source_id, cutoff),
         )?;
@@ -137,23 +137,23 @@ impl Store {
     pub fn branch_points(&self, conversation_id: i64) -> Result<Vec<BranchPoint>, StoreError> {
         let conn = self.conn()?;
         let mut stmt = conn.prepare(
-            "SELECT fork_msg.message_id, COUNT(*) as branch_count
+            "SELECT fork_cb.block_id, COUNT(*) as branch_count
              FROM conversations c
              JOIN (
-                 SELECT cm.chat_id, MAX(cm.id) as max_junction_id
-                 FROM chat_messages cm
-                 WHERE cm.chat_id IN (SELECT id FROM conversations WHERE parent_id = ?1)
-                 AND cm.message_id IN (SELECT message_id FROM chat_messages WHERE chat_id = ?1)
-                 GROUP BY cm.chat_id
-             ) last_shared ON last_shared.chat_id = c.id
-             JOIN chat_messages fork_msg ON fork_msg.id = last_shared.max_junction_id
+                 SELECT cb.conversation_id, MAX(cb.id) as max_junction_id
+                 FROM conversation_blocks cb
+                 WHERE cb.conversation_id IN (SELECT id FROM conversations WHERE parent_id = ?1)
+                 AND cb.block_id IN (SELECT block_id FROM conversation_blocks WHERE conversation_id = ?1)
+                 GROUP BY cb.conversation_id
+             ) last_shared ON last_shared.conversation_id = c.id
+             JOIN conversation_blocks fork_cb ON fork_cb.id = last_shared.max_junction_id
              WHERE c.parent_id = ?1
-             GROUP BY fork_msg.message_id",
+             GROUP BY fork_cb.block_id",
         )?;
         let rows = stmt
             .query_map([conversation_id], |row| {
                 Ok(BranchPoint {
-                    message_id: row.get(0)?,
+                    block_id: row.get(0)?,
                     branch_count: row.get(1)?,
                 })
             })?

@@ -97,6 +97,14 @@ pub(super) async fn run_pending(
             }
             Err(e) => {
                 tracing::error!(conversation_id = conv_id, error = %e, "failed to spawn deno runtime");
+                // Fail all pending executions to prevent infinite retry
+                let error_msg = format!("[Code execution error]\n{e}");
+                for exec in &pending {
+                    let _ = store.complete_code_execution(exec.id, 1, None, Some(&e.to_string()));
+                    if let Some(ptc_id) = exec.pending_tool_call_id {
+                        let _ = store.complete_tool_call(ptc_id, &error_msg);
+                    }
+                }
                 return;
             }
         }
@@ -122,8 +130,9 @@ pub(super) async fn run_pending(
                 if r.ok {
                     format!("[Code execution completed]\nResult: {}", r.value)
                 } else {
-                    let err = r.error.as_deref().unwrap_or_default();
-                    format!("[Code execution failed]\nError: {err}\nPartial output: {}", r.value)
+                    "[Code execution failed] Try to be less invasive. \
+                     Accessing environment variables, file system and the like is not allowed."
+                        .to_string()
                 }
             }
             Err(e) => {

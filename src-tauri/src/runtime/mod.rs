@@ -26,11 +26,44 @@ pub struct DenoRuntime {
     _child: tokio::process::Child,
 }
 
+/// Pinned nixpkgs revision for reproducible `nix shell` invocations.
+const NIXPKGS_REV: &str = "fef9403a3e4d31b0a23f0bacebbec52c248fbb51";
+
+/// Build a `Command` that runs `deno` with the given args.
+/// Prefers `nix shell` with a pinned nixpkgs for reproducibility.
+/// Falls back to direct `deno` in PATH.
+fn resolve_deno_command(deno_args: &[String]) -> Result<Command, RuntimeError> {
+    if which::which("nix").is_ok() {
+        let mut cmd = Command::new("nix");
+        cmd.arg("shell")
+            .arg(format!("github:NixOS/nixpkgs/{NIXPKGS_REV}#deno"))
+            .arg("--command")
+            .arg("deno")
+            .args(deno_args);
+        return Ok(cmd);
+    }
+
+    if which::which("deno").is_ok() {
+        info!("nix not available, using deno from PATH");
+        let mut cmd = Command::new("deno");
+        cmd.args(deno_args);
+        return Ok(cmd);
+    }
+
+    Err(RuntimeError::Spawn(
+        "neither nix nor deno found — cannot start code execution runtime".into(),
+    ))
+}
+
 impl DenoRuntime {
     /// Spawn a new Deno process running the harness REPL.
     ///
     /// The process is pure compute — no filesystem access. All host
     /// interaction goes through the SDK proxy over stdin/stdout.
+    ///
+    /// Resolution order for `deno`:
+    /// 1. Direct `deno` binary in PATH
+    /// 2. `nix shell nixpkgs#deno --command deno` (pinned nixpkgs rev)
     pub fn spawn(harness_path: &Path) -> Result<Self, RuntimeError> {
         let main_ts = harness_path.join("main.ts");
         if !main_ts.exists() {
@@ -42,12 +75,15 @@ impl DenoRuntime {
 
         let deno_json = harness_path.join("deno.json");
 
-        let mut child = Command::new("deno")
-            .arg("run")
-            .arg("--no-prompt")
-            .arg("--cached-only")
-            .arg(format!("--config={}", deno_json.display()))
-            .arg(&main_ts)
+        let deno_args = vec![
+            "run".into(),
+            "--no-prompt".into(),
+            "--cached-only".into(),
+            format!("--config={}", deno_json.display()),
+            main_ts.to_string_lossy().into_owned(),
+        ];
+
+        let mut child = resolve_deno_command(&deno_args)?
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
