@@ -4,8 +4,9 @@ import { useAgentsStore } from '@/stores/agents'
 import { useSettingsStore } from '@/stores/settings'
 import { useChatStore } from '@/stores/chat'
 import { STATE_COLORS } from '@/lib/agentState'
-import { computed } from 'vue'
-import { Zap, Sun, Moon, MessageSquare } from 'lucide-vue-next'
+import { computed, ref } from 'vue'
+import { Zap, Sun, Moon, MessageSquare, Copy, Check } from 'lucide-vue-next'
+import * as tauri from '@/lib/tauri'
 import WindowControls from './WindowControls.vue'
 import ActionButton from '@/components/shared/ActionButton.vue'
 
@@ -24,6 +25,17 @@ const themeIcon = computed(() => {
 })
 
 const isAuto = computed(() => settings.theme === 'system')
+
+const copied = ref(false)
+
+async function copyConversation() {
+  if (!chat.activeConversationId || copied.value) return
+  const text = await tauri.renderConversation(chat.activeConversationId)
+  const { writeText } = await import('@tauri-apps/plugin-clipboard-manager')
+  await writeText(text)
+  copied.value = true
+  setTimeout(() => { copied.value = false }, 1500)
+}
 </script>
 
 <template>
@@ -59,6 +71,15 @@ const isAuto = computed(() => settings.theme === 'system')
     </div>
 
     <div class="flex items-center gap-2">
+      <ActionButton
+        v-if="chat.activeConversation && chat.activeBlocks.length > 0"
+        @click="copyConversation"
+        class="flex items-center justify-center w-8 h-8 rounded-lg text-text-muted hover:text-text-secondary hover:bg-bg/50 transition-colors duration-150"
+        title="Copy conversation"
+      >
+        <Check v-if="copied" class="w-4 h-4 text-emerald-500" />
+        <Copy v-else class="w-4 h-4" />
+      </ActionButton>
       <ActionButton
         @click="settings.cycleTheme()"
         class="flex items-center justify-center w-8 h-8 rounded-lg text-text-muted hover:text-text-secondary hover:bg-bg/50 transition-colors duration-150"

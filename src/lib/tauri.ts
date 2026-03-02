@@ -133,6 +133,9 @@ export const deleteConversation = (conversationId: number) =>
 export const listBlocks = (conversationId: number) =>
   invoke<Block[]>('list_blocks', { conversationId })
 
+export const renderConversation = (conversationId: number) =>
+  invoke<string>('render_conversation', { conversationId })
+
 export const findBlock = (blockId: number) =>
   invoke<Block | null>('find_block', { blockId })
 

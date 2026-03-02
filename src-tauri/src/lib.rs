@@ -412,6 +412,15 @@ fn list_blocks(
 }
 
 #[tauri::command]
+fn render_conversation(
+    conversation_id: i64,
+    store: tauri::State<'_, Store>,
+) -> Result<String, String> {
+    let blocks = store.list_blocks(conversation_id).map_err(|e| e.to_string())?;
+    Ok(llm::render::render_conversation(&blocks))
+}
+
+#[tauri::command]
 fn find_block(
     block_id: i64,
     store: tauri::State<'_, Store>,
@@ -532,6 +541,7 @@ pub fn run() {
 
     builder
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_clipboard_manager::init())
         .setup(|app| {
             platform::ensure_directories(app)?;
 
@@ -605,6 +615,7 @@ pub fn run() {
             list_conversations,
             delete_conversation,
             list_blocks,
+            render_conversation,
             find_block,
             turns::promote_draft,
             turns::append_user_message,

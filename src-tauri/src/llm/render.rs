@@ -87,6 +87,35 @@ pub fn render_blocks_to_text(blocks: &[Block]) -> MessageContent {
     MessageContent::Text(parts.join("\n\n"))
 }
 
+/// Render an entire conversation's blocks into a single copyable markdown
+/// transcript. Groups blocks by role with labeled sections.
+pub fn render_conversation(blocks: &[Block]) -> String {
+    let mut sections = Vec::new();
+    let mut i = 0;
+    while i < blocks.len() {
+        let role = blocks[i].role;
+        let start = i;
+        while i < blocks.len() && blocks[i].role == role {
+            i += 1;
+        }
+        if role == ChatRole::System {
+            continue;
+        }
+        let label = match role {
+            ChatRole::User => "You",
+            ChatRole::Assistant => "Assistant",
+            ChatRole::System => unreachable!(),
+        };
+        let MessageContent::Text(body) = render_blocks_to_text(&blocks[start..i]) else {
+            continue;
+        };
+        if !body.is_empty() {
+            sections.push(format!("**{label}:**\n{body}"));
+        }
+    }
+    sections.join("\n\n---\n\n")
+}
+
 #[cfg(test)]
 mod tests {
     use crate::chat::Role;
