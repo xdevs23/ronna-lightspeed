@@ -220,6 +220,44 @@ impl Store {
         }).await
     }
 
+    pub async fn append_to_latest_block(
+        &self,
+        conversation_id: i64,
+        role: Role,
+        block_type: String,
+        text: String,
+        updated_at: String,
+    ) -> Result<bool, StoreError> {
+        self.run(move |conn| {
+            let table = "block_text";
+            let rows = conn.execute(
+                &format!(
+                    "UPDATE {table} SET content = content || ?1
+                     WHERE block_id = (
+                         SELECT b.id FROM blocks b
+                         JOIN conversation_blocks cb ON cb.block_id = b.id
+                         WHERE cb.conversation_id = ?2 AND b.role = ?3 AND b.block_type = ?4
+                         ORDER BY b.created_at DESC, b.id DESC LIMIT 1
+                     )"
+                ),
+                params![text, conversation_id, role.as_str(), block_type],
+            )?;
+            if rows > 0 {
+                conn.execute(
+                    "UPDATE blocks SET updated_at = ?1
+                     WHERE id = (
+                         SELECT b.id FROM blocks b
+                         JOIN conversation_blocks cb ON cb.block_id = b.id
+                         WHERE cb.conversation_id = ?2 AND b.role = ?3 AND b.block_type = ?4
+                         ORDER BY b.created_at DESC, b.id DESC LIMIT 1
+                     )",
+                    params![updated_at, conversation_id, role.as_str(), block_type],
+                )?;
+            }
+            Ok(rows > 0)
+        }).await
+    }
+
     pub async fn append_to_block_by_id(
         &self,
         block_id: i64,
