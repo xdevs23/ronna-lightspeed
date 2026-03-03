@@ -2,6 +2,8 @@
 name = "ronna-lightspeed"
 version = "0.1.0"
 edition = "2024"
+license = "GPL-3.0-or-later"
+authors = ["Simão Gomes Viana <devel@superboring.dev>"]
 
 [lib]
 name = "ronna_lib"

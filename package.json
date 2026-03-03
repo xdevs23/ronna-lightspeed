@@ -1,7 +1,8 @@
 {
   "name": "ronna-lightspeed",
-  "private": true,
   "version": "0.1.0",
+  "license": "GPL-3.0-or-later",
+  "author": "Simão Gomes Viana <devel@superboring.dev>",
   "type": "module",
   "scripts": {
     "dev": "vite",

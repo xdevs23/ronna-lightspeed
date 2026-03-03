@@ -4,7 +4,7 @@
 
 - **Official name**: Ronna Lightspeed
 - **Short name / CLI command**: `ronna`
-- **Etymology**: Ronna is the SI prefix for 10^27 (one octillion), the largest named metric prefix after yotta. "We ship at a scale beyond what anyone else has named."
+- **Etymology**: Ronna is the SI prefix for 10^27 (one octillion), the largest named metric prefix after yotta.
 - **Internal subsystem naming**: Ronna [Subsystem] (e.g., Ronna Lattice, Ronna Sandbox, Ronna Context)
 - **Project directory**: `.ronna/`
 - **Directories**: Abstracted behind a `Platform` trait with 5 directory types:
