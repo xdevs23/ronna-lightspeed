@@ -7,7 +7,7 @@ use futures::StreamExt;
 use tauri::Manager;
 
 use crate::chat::{
-    self, BlockContent, BusEvent, InputBlock, Role, StreamUsage, TurnOutcome,
+    self, BusEvent, InputBlock, Role, StreamUsage, TurnOutcome,
 };
 use crate::llm::{self, ProviderRegistry};
 use crate::reactive;
@@ -139,26 +139,26 @@ struct ConversationActor {
     app: tauri::AppHandle,
     mailbox: tokio::sync::mpsc::UnboundedReceiver<BusEvent>,
     write_latched: WriteSignal<bool>,
-    abort_handle: Arc<Mutex<Option<AbortHandle>>>,
+    active_tasks: Arc<Mutex<HashMap<i64, AbortHandle>>>,
 }
 
 impl ConversationActor {
     async fn run(mut self) {
         tracing::info!(conversation_id = self.id, "conversation actor started");
         while let Some(event) = self.mailbox.recv().await {
-            self.handle(event);
+            self.handle(event).await;
         }
         tracing::info!(conversation_id = self.id, "conversation actor stopped");
     }
 
-    fn handle(&mut self, event: BusEvent) {
+    async fn handle(&mut self, event: BusEvent) {
         let label: &'static str = (&event).into();
         tracing::debug!(conversation_id = self.id, event = label, "actor handle");
         match event {
-            BusEvent::DraftPromoted { .. } => self.handle_draft_promoted(),
-            BusEvent::BlocksAppended { blocks, .. } => self.handle_blocks_appended(blocks),
+            BusEvent::DraftPromoted { .. } => self.handle_draft_promoted().await,
+            BusEvent::BlocksAppended { blocks, .. } => self.handle_blocks_appended(blocks).await,
             BusEvent::ToolCallReceived { tool_call_id, name, input, .. } => {
-                self.handle_tool_call_received(&tool_call_id, &name, &input);
+                self.handle_tool_call_received(&tool_call_id, &name, &input).await;
             }
             BusEvent::InterruptRequested { .. } => self.handle_interrupt(),
             BusEvent::UnlatchRequested { .. } | BusEvent::UnlatchAll { .. } => {
@@ -172,11 +172,11 @@ impl ConversationActor {
     // Each handler mutates data (store + signals). The reactive scheduler
     // detects the change and acts — no imperative start_turn() calls.
 
-    fn handle_draft_promoted(&mut self) {
+    async fn handle_draft_promoted(&mut self) {
         let store = self.app.state::<Store>();
         let bus = self.app.state::<std::sync::Arc<EventBus>>();
 
-        match store.promote_draft(self.id) {
+        match store.promote_draft(self.id).await {
             Ok(ids) => {
                 tracing::info!(conversation_id = self.id, block_count = ids.len(), "draft promoted");
             }
@@ -193,12 +193,12 @@ impl ConversationActor {
         self.write_latched.set(false);
     }
 
-    fn handle_blocks_appended(&mut self, blocks: Vec<InputBlock>) {
+    async fn handle_blocks_appended(&mut self, blocks: Vec<InputBlock>) {
         tracing::info!(conversation_id = self.id, block_count = blocks.len(), "appending user blocks");
         let store = self.app.state::<Store>();
         let bus = self.app.state::<std::sync::Arc<EventBus>>();
 
-        match store.insert_user_blocks(self.id, &blocks) {
+        match store.insert_user_blocks(self.id, blocks).await {
             Ok(ids) => {
                 tracing::info!(conversation_id = self.id, count = ids.len(), "user blocks inserted");
             }
@@ -215,21 +215,30 @@ impl ConversationActor {
         self.write_latched.set(false);
     }
 
-    fn handle_tool_call_received(&self, _provider_tool_call_id: &str, name: &str, input: &str) {
+    async fn handle_tool_call_received(&self, _provider_tool_call_id: &str, name: &str, input: &str) {
         let store = self.app.state::<Store>();
         let tool_call_id = uuid::Uuid::new_v4().to_string();
 
-        let _ = store.insert_tool_call_block(self.id, Role::Assistant, &tool_call_id, name, input);
+        let _ = store.insert_tool_call_block(
+            self.id, Role::Assistant,
+            tool_call_id.clone(), name.to_owned(), input.to_owned(),
+        ).await;
 
-        match store.enqueue_tool_call(self.id, &tool_call_id, name, input) {
+        match store.enqueue_tool_call(
+            self.id, tool_call_id.clone(), name.to_owned(), input.to_owned(),
+        ).await {
             Ok(id) => tracing::info!(conversation_id = self.id, pending_id = id, name, "tool call enqueued"),
             Err(e) => tracing::error!(conversation_id = self.id, error = %e, "failed to enqueue tool call"),
         }
     }
 
     fn handle_interrupt(&self) {
-        if let Some(handle) = self.abort_handle.lock().unwrap().take() {
-            handle.abort();
+        let mut tasks = self.active_tasks.lock().unwrap();
+        if !tasks.is_empty() {
+            for handle in tasks.values() {
+                handle.abort();
+            }
+            tasks.clear();
             tracing::info!(conversation_id = self.id, "turn interrupted");
         }
     }
@@ -248,111 +257,126 @@ async fn run_scheduler(
     conv_id: i64,
     app: tauri::AppHandle,
     read_latched: ReadSignal<bool>,
-    abort_handle: Arc<Mutex<Option<AbortHandle>>>,
+    active_tasks: Arc<Mutex<HashMap<i64, AbortHandle>>>,
 ) {
     let store = app.state::<Store>();
     let db_changes = store.changes.clone();
-    let (read_active, write_active) = create_signal(false);
 
     reactive! {
         let latched = read_latched.get();
-        let active = read_active.get();
         db_changes.react();
 
-        tracing::trace!(conversation_id = conv_id, latched, active, "scheduler tick");
-        if !latched && !active {
-            schedule_turn(conv_id, &app, &abort_handle, &write_active);
+        tracing::debug!(conversation_id = conv_id, latched, "scheduler tick");
+        if !latched {
+            schedule_turns(conv_id, &app, &active_tasks).await;
         }
     }
 }
 
-/// If there are pending user blocks, spawn a turn and a completion watcher.
-fn schedule_turn(
+/// If there are unanswered blocks, spawn a turn and a completion watcher for each.
+async fn schedule_turns(
     conv_id: i64,
     app: &tauri::AppHandle,
-    abort_handle: &Arc<Mutex<Option<AbortHandle>>>,
-    write_active: &WriteSignal<bool>,
+    active_tasks: &Arc<Mutex<HashMap<i64, AbortHandle>>>,
 ) {
     let store = app.state::<Store>();
 
-    let has_work = store
-        .has_pending_user_blocks(conv_id)
-        .unwrap_or(false);
-    if !has_work {
-        tracing::trace!(conversation_id = conv_id, "schedule_turn: no pending user blocks");
+    let unanswered_blocks = store
+        .get_unanswered_blocks(conv_id)
+        .await
+        .unwrap_or_default();
+
+    if unanswered_blocks.is_empty() {
+        tracing::debug!(conversation_id = conv_id, "schedule_turns: no unanswered blocks");
         return;
     }
 
-    tracing::info!(conversation_id = conv_id, "schedule_turn: starting turn");
-    write_active.set(true);
+    let mut tasks = active_tasks.lock().unwrap();
 
-    let app = app.clone();
-    let join = tokio::spawn({
-        let app = app.clone();
-        async move { run_chat_stream_inner(&app, conv_id).await }
-    });
-    *abort_handle.lock().unwrap() = Some(join.abort_handle());
+    for trigger_block_id in unanswered_blocks {
+        if tasks.contains_key(&trigger_block_id) {
+            continue;
+        }
 
-    let write_active = write_active.clone();
-    let abort_clone = abort_handle.clone();
-    tokio::spawn(async move {
-        let bus = app.state::<std::sync::Arc<EventBus>>();
-        let outcome = match join.await {
-            Ok(Ok(stop_reason)) => match stop_reason {
-                Some(llm::types::StopReason::EndTurn) | None => TurnOutcome::Complete,
-                Some(llm::types::StopReason::MaxTokens) => {
+        tracing::info!(conversation_id = conv_id, trigger_block_id, "schedule_turns: starting turn");
+
+        let app_clone = app.clone();
+        let join = tokio::spawn({
+            let app = app.clone();
+            async move { run_chat_stream_inner(&app, conv_id).await }
+        });
+        
+        tasks.insert(trigger_block_id, join.abort_handle());
+
+        let tasks_clone = active_tasks.clone();
+        tokio::spawn(async move {
+            let bus = app_clone.state::<std::sync::Arc<EventBus>>();
+            let store = app_clone.state::<Store>();
+            let outcome = match join.await {
+                Ok(Ok(stop_reason)) => match stop_reason {
+                    Some(llm::types::StopReason::EndTurn) | None => TurnOutcome::Complete,
+                    Some(llm::types::StopReason::MaxTokens) => {
+                        let _ = store.insert_status_block(
+                            conv_id, Role::Assistant, "error".into(), Some("Context window limit reached".into())
+                        ).await;
+                        bus.send(BusEvent::StreamError {
+                            conversation_id: conv_id,
+                            error: "Context window limit reached".into(),
+                        });
+                        TurnOutcome::MaxTokens
+                    }
+                    Some(llm::types::StopReason::ToolUse) => TurnOutcome::ToolUse,
+                },
+                Ok(Err(e)) => {
+                    tracing::error!(conversation_id = conv_id, trigger_block_id, error = %e, "turn failed");
+                    let _ = store.insert_status_block(
+                        conv_id, Role::Assistant, "error".into(), Some(e.clone())
+                    ).await;
                     bus.send(BusEvent::StreamError {
                         conversation_id: conv_id,
-                        error: "Context window limit reached".into(),
+                        error: e.clone(),
                     });
-                    TurnOutcome::MaxTokens
+                    TurnOutcome::Error(e)
                 }
-                Some(llm::types::StopReason::ToolUse) => TurnOutcome::ToolUse,
-            },
-            Ok(Err(e)) => {
-                tracing::error!(conversation_id = conv_id, error = %e, "turn failed");
-                bus.send(BusEvent::StreamError {
-                    conversation_id: conv_id,
-                    error: e.clone(),
-                });
-                TurnOutcome::Error(e)
-            }
-            Err(e) if e.is_cancelled() => {
-                bus.send(BusEvent::StreamDone {
-                    conversation_id: conv_id,
-                    usage: None,
-                });
-                TurnOutcome::Interrupted
-            }
-            Err(e) => {
-                let msg = e.to_string();
-                tracing::error!(conversation_id = conv_id, error = %msg, "turn panicked");
-                TurnOutcome::Error(msg)
-            }
-        };
+                Err(e) if e.is_cancelled() => {
+                    bus.send(BusEvent::StreamDone {
+                        conversation_id: conv_id,
+                        usage: None,
+                    });
+                    TurnOutcome::Interrupted
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    tracing::error!(conversation_id = conv_id, trigger_block_id, error = %msg, "turn panicked");
+                    let _ = store.insert_status_block(
+                        conv_id, Role::Assistant, "error".into(), Some(msg.clone())
+                    ).await;
+                    TurnOutcome::Error(msg)
+                }
+            };
 
-        *abort_clone.lock().unwrap() = None;
-        bus.send(BusEvent::TurnFinished {
-            conversation_id: conv_id,
-            outcome,
+            tasks_clone.lock().unwrap().remove(&trigger_block_id);
+            bus.send(BusEvent::TurnFinished {
+                conversation_id: conv_id,
+                outcome,
+            });
+
+            tracing::info!(conversation_id = conv_id, trigger_block_id, "turn finished");
         });
-        write_active.set(false);
-
-        tracing::info!(conversation_id = conv_id, "turn finished");
-    });
+    }
 }
 
 impl PerConversationActor for ConversationActor {
     fn spawn(id: i64, app: tauri::AppHandle) -> tokio::sync::mpsc::UnboundedSender<BusEvent> {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let (read_latched, write_latched) = create_signal(true);
-        let abort_handle: Arc<Mutex<Option<AbortHandle>>> = Arc::new(Mutex::new(None));
+        let active_tasks: Arc<Mutex<HashMap<i64, AbortHandle>>> = Arc::new(Mutex::new(HashMap::new()));
 
         let scheduler = tokio::spawn(run_scheduler(
             id,
             app.clone(),
             read_latched,
-            abort_handle.clone(),
+            active_tasks.clone(),
         ));
         let tool_handles = tools::spawn_pipeline(id, app.clone());
 
@@ -361,7 +385,7 @@ impl PerConversationActor for ConversationActor {
             app,
             mailbox: rx,
             write_latched,
-            abort_handle,
+            active_tasks,
         };
         tokio::spawn(async move {
             actor.run().await;
@@ -406,7 +430,7 @@ impl TitleActor {
     async fn handle(&self, event: BusEvent) {
         match event {
             BusEvent::BlocksAppended { .. } | BusEvent::DraftPromoted { .. } => {
-                self.volatile_title();
+                self.volatile_title().await;
             }
             BusEvent::TurnFinished {
                 outcome: TurnOutcome::Complete,
@@ -419,14 +443,14 @@ impl TitleActor {
     }
 
     /// Set a volatile title from the first block's text content.
-    fn volatile_title(&self) {
+    async fn volatile_title(&self) {
         let store = self.app.state::<Store>();
         let bus = self.app.state::<std::sync::Arc<EventBus>>();
 
-        if store.block_count(self.id).unwrap_or(1) != 1 {
+        if store.block_count(self.id).await.unwrap_or(1) != 1 {
             return;
         }
-        let blocks = match store.list_blocks(self.id) {
+        let blocks = match store.list_blocks(self.id).await {
             Ok(b) if !b.is_empty() => b,
             _ => return,
         };
@@ -435,31 +459,32 @@ impl TitleActor {
             return;
         }
         let title: String = text.chars().take(60).collect();
-        let trimmed = title.trim();
-        let _ = store.update_conversation_title(self.id, trimmed, true);
+        let trimmed = title.trim().to_owned();
+        let _ = store.update_conversation_title(self.id, trimmed.clone(), true).await;
         bus.send(BusEvent::TitleUpdated {
             conversation_id: self.id,
-            title: trimmed.to_owned(),
+            title: trimmed,
         });
     }
 
     /// Derive a title using the cheapest available model.
     async fn derive_title(&self) {
         let store = self.app.state::<Store>();
-        let registry = self.app.state::<ProviderRegistry>();
+        let deferred_registry = self.app.state::<crate::deferred::Deferred<ProviderRegistry>>();
+        let registry = deferred_registry.get().await;
         let bus = self.app.state::<std::sync::Arc<EventBus>>();
 
-        let conv = match store.find_conversation(self.id) {
+        let conv = match store.find_conversation(self.id).await {
             Ok(Some(c)) if c.title_volatile => c,
             _ => return,
         };
 
-        let blocks = match store.list_blocks(self.id) {
+        let blocks = match store.list_blocks(self.id).await {
             Ok(b) if !b.is_empty() && b.len() <= TITLE_DERIVE_MAX_BLOCKS => b,
             _ => return,
         };
 
-        let instance = match store.find_provider_instance(&conv.model.provider_id) {
+        let instance = match store.find_provider_instance(conv.model.provider_id.clone()).await {
             Ok(Some(i)) => i,
             _ => return,
         };
@@ -475,8 +500,8 @@ impl TitleActor {
         };
 
         let config =
-            match store.with_conn(|conn| module.get_config(conn, &conv.model.provider_id)) {
-                Ok(mut c) => {
+            match module.get_config(conv.model.provider_id.clone()).await {
+                Ok(Some(mut c)) => {
                     let work_dir = std::env::temp_dir()
                         .join("ronna-lightspeed")
                         .join("title-gen");
@@ -485,16 +510,18 @@ impl TitleActor {
                         serde_json::Value::String(work_dir.to_string_lossy().into_owned());
                     c
                 }
-                Err(_) => return,
+                Ok(None) | Err(_) => return,
             };
 
         let mut summary = String::new();
         for block in &blocks {
-            let content = match &block.content {
-                BlockContent::Text { content } => content.as_str(),
-                BlockContent::Thinking { content, .. } => content.as_str(),
+            match block.block_type.as_str() {
+                "text" | "thinking" => {}
                 _ => continue,
-            };
+            }
+            let content = block.fields.get("content")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
             if content.is_empty() {
                 continue;
             }
@@ -508,12 +535,15 @@ impl TitleActor {
         let title_blocks = vec![chat::Block {
             id: 0,
             role: chat::Role::User,
+            block_type: "text".into(),
             created_at: String::new(),
-            content: chat::BlockContent::Text {
-                content: format!(
+            fields: {
+                let mut m = serde_json::Map::new();
+                m.insert("content".into(), serde_json::Value::String(format!(
                     "Generate a concise title (3-7 words) for this conversation. \
                      Return ONLY the title text, no quotes, no explanation.\n\n{summary}"
-                ),
+                )));
+                m
             },
         }];
 
@@ -523,7 +553,6 @@ impl TitleActor {
                 conversation_id: 0,
                 blocks: title_blocks,
                 model: title_model,
-                session_id: None,
                 tools: vec![],
             })
             .await
@@ -549,13 +578,13 @@ impl TitleActor {
         }
 
         // Check volatile flag again — user may have set a title while streaming
-        if let Ok(Some(c)) = store.find_conversation(self.id) {
+        if let Ok(Some(c)) = store.find_conversation(self.id).await {
             if !c.title_volatile {
                 return;
             }
         }
 
-        let _ = store.update_conversation_title(self.id, title, false);
+        let _ = store.update_conversation_title(self.id, title.to_owned(), false).await;
         bus.send(BusEvent::TitleUpdated {
             conversation_id: self.id,
             title: title.to_owned(),
@@ -633,14 +662,15 @@ fn spawn_block_watcher(app: tauri::AppHandle) {
                 let block_id = if change.table == "conversation_blocks" {
                     // For junction table changes, the rowid IS the junction row,
                     // but we need the block_id. Query it.
-                    match store.with_conn(|conn| {
+                    let rowid = change.rowid;
+                    match store.run(move |conn| {
                         use rusqlite::OptionalExtension;
                         conn.query_row(
                             "SELECT block_id FROM conversation_blocks WHERE id = ?1",
-                            [change.rowid],
+                            [rowid],
                             |row| row.get::<_, i64>(0),
                         ).optional().map_err(Into::into)
-                    }) {
+                    }).await {
                         Ok(Some(id)) => id,
                         _ => continue,
                     }
@@ -651,7 +681,7 @@ fn spawn_block_watcher(app: tauri::AppHandle) {
                     change.rowid
                 };
 
-                if let Ok(Some(conversation_id)) = store.conversation_for_block(block_id) {
+                if let Ok(Some(conversation_id)) = store.conversation_for_block(block_id).await {
                     bus.send(BusEvent::BlocksChanged {
                         conversation_id,
                         block_id,
@@ -711,18 +741,21 @@ async fn run_chat_stream_inner(
     conversation_id: i64,
 ) -> Result<Option<llm::types::StopReason>, String> {
     let store = app.state::<Store>();
-    let registry = app.state::<ProviderRegistry>();
+    let deferred_registry = app.state::<crate::deferred::Deferred<ProviderRegistry>>();
+    let registry = deferred_registry.get().await;
     let bus = app.state::<std::sync::Arc<EventBus>>();
 
     tracing::debug!(conversation_id, "stream: finding conversation");
     let conv = store
         .find_conversation(conversation_id)
+        .await
         .map_err(|e| e.to_string())?
         .ok_or("conversation not found")?;
 
     tracing::debug!(conversation_id, provider_id = %conv.model.provider_id, "stream: finding provider instance");
     let instance = store
-        .find_provider_instance(&conv.model.provider_id)
+        .find_provider_instance(conv.model.provider_id.clone())
+        .await
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("provider {} not found", conv.model.provider_id))?;
 
@@ -732,8 +765,9 @@ async fn run_chat_stream_inner(
         .ok_or_else(|| format!("unknown provider type: {}", instance.provider_type))?;
 
     tracing::debug!(conversation_id, "stream: loading config");
-    let mut config = store.with_conn(|conn| module.get_config(conn, &conv.model.provider_id))
-        .map_err(|e| e.to_string())?;
+    let mut config = module.get_config(conv.model.provider_id.clone()).await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("provider {} config not found", conv.model.provider_id))?;
 
     // Inject a temp workspace dir for providers that spawn subprocesses
     let work_dir = std::env::temp_dir()
@@ -744,13 +778,11 @@ async fn run_chat_stream_inner(
         .join("workspace");
     std::fs::create_dir_all(&work_dir).map_err(|e| e.to_string())?;
     config["work_dir"] = serde_json::Value::String(work_dir.to_string_lossy().into_owned());
-    let session_id = store
-        .get_claude_code_session(conversation_id)
-        .map_err(|e| e.to_string())?;
 
     // --- Read blocks ---
     let blocks = store
         .list_blocks(conversation_id)
+        .await
         .map_err(|e| e.to_string())?;
 
     if blocks.is_empty() {
@@ -772,19 +804,10 @@ async fn run_chat_stream_inner(
             conversation_id,
             blocks,
             model: conv.model.external_id,
-            session_id,
             tools: app.state::<tools::ToolRegistry>().definitions(),
         })
         .await
         .map_err(|e| e.to_string())?;
-
-    if let Some(ref sid) = stream_output.session_id {
-        let _ = store.save_claude_code_session(
-            conversation_id,
-            &conv.model.provider_id,
-            sid,
-        );
-    }
 
     // --- Consume stream events ---
     let mut events = stream_output.events;
@@ -823,10 +846,10 @@ async fn run_chat_stream_inner(
 
             Ok(llm::types::StreamEvent::TextBlockStart) => {
                 store
-                    .insert_text_block(conversation_id, Role::Assistant, "")
+                    .insert_streaming_block(conversation_id, Role::Assistant)
+                    .await
                     .map_err(|e| e.to_string())?;
 
-                // Clear status label — content is flowing
                 bus.send(BusEvent::StreamStatus {
                     conversation_id,
                     label: String::new(),
@@ -836,16 +859,19 @@ async fn run_chat_stream_inner(
 
             Ok(llm::types::StreamEvent::TextDelta { text }) => {
                 let found = store
-                    .append_to_latest_block(conversation_id, Role::Assistant, "text", &text, &now)
+                    .append_to_latest_block(conversation_id, Role::Assistant, "streaming".into(), text.clone(), now.clone())
+                    .await
                     .map_err(|e| e.to_string())?;
 
                 // Lazy block creation for providers that don't emit TextBlockStart
                 if !found {
                     store
-                        .insert_text_block(conversation_id, Role::Assistant, "")
+                        .insert_streaming_block(conversation_id, Role::Assistant)
+                        .await
                         .map_err(|e| e.to_string())?;
                     store
-                        .append_to_latest_block(conversation_id, Role::Assistant, "text", &text, &now)
+                        .append_to_latest_block(conversation_id, Role::Assistant, "streaming".into(), text, now)
+                        .await
                         .map_err(|e| e.to_string())?;
                 }
             }
@@ -854,10 +880,10 @@ async fn run_chat_stream_inner(
 
             Ok(llm::types::StreamEvent::ThinkingStart) => {
                 store
-                    .insert_thinking_block(conversation_id, Role::Assistant)
+                    .insert_streaming_thinking_block(conversation_id, Role::Assistant)
+                    .await
                     .map_err(|e| e.to_string())?;
 
-                // Clear status label — content is flowing
                 bus.send(BusEvent::StreamStatus {
                     conversation_id,
                     label: String::new(),
@@ -867,7 +893,8 @@ async fn run_chat_stream_inner(
 
             Ok(llm::types::StreamEvent::ThinkingDelta { text }) => {
                 store
-                    .append_to_latest_block(conversation_id, Role::Assistant, "thinking", &text, &now)
+                    .append_to_latest_block(conversation_id, Role::Assistant, "streaming_thinking".into(), text, now)
+                    .await
                     .map_err(|e| e.to_string())?;
             }
 
@@ -877,26 +904,31 @@ async fn run_chat_stream_inner(
 
             Ok(llm::types::StreamEvent::ContentFinal { blocks }) => {
                 for block in &blocks {
-                    let (block_type, text) = match block {
-                        llm::types::FinalContentBlock::Thinking { text } => ("thinking", text.as_str()),
-                        llm::types::FinalContentBlock::Text { text } => ("text", text.as_str()),
-                    };
-                    let _ = store.set_latest_block_text(
-                        conversation_id, Role::Assistant, block_type, text, &now, Some(&now),
-                    );
+                    match block {
+                        llm::types::FinalContentBlock::Text { text } => {
+                            store.insert_text_block(conversation_id, Role::Assistant, text.clone())
+                                .await.map_err(|e| e.to_string())?;
+                        }
+                        llm::types::FinalContentBlock::Thinking { text } => {
+                            let id = store.insert_thinking_block(conversation_id, Role::Assistant)
+                                .await.map_err(|e| e.to_string())?;
+                            store.append_to_latest_block(
+                                conversation_id, Role::Assistant,
+                                "thinking".into(), text.clone(), now.clone(),
+                            ).await.map_err(|e| e.to_string())?;
+                            let _ = id;
+                        }
+                    }
                 }
                 content_final_received = true;
                 tracing::debug!(conversation_id, "stream: ContentFinal persisted");
             }
 
             Ok(llm::types::StreamEvent::TextFinal { text }) => {
-                // Fallback for providers that emit TextFinal (result event).
-                // Only persist if ContentFinal wasn't received (avoid double-write).
                 if !content_final_received {
                     tracing::debug!(conversation_id, len = text.len(), "stream: TextFinal fallback persist");
-                    let _ = store.set_latest_block_text(
-                        conversation_id, Role::Assistant, "text", &text, &now, None,
-                    );
+                    store.insert_text_block(conversation_id, Role::Assistant, text)
+                        .await.map_err(|e| e.to_string())?;
                 }
             }
 
@@ -927,7 +959,8 @@ async fn run_chat_stream_inner(
 
             Ok(llm::types::StreamEvent::ToolUseStart { id, name }) => {
                 let block_id = store
-                    .insert_tool_call_block(conversation_id, Role::Assistant, &id, &name, "")
+                    .insert_tool_call_block(conversation_id, Role::Assistant, id.clone(), name.clone(), String::new())
+                    .await
                     .map_err(|e| e.to_string())?;
                 current_tool_call = Some((block_id, id, name, String::new()));
             }
@@ -940,10 +973,10 @@ async fn run_chat_stream_inner(
 
             Ok(llm::types::StreamEvent::ToolUseEnd) => {
                 if let Some((block_id, tool_call_id, name, input_json)) = current_tool_call.take() {
-                    let _ = store.update_tool_call_block_input(block_id, &input_json);
+                    let _ = store.update_tool_call_block_input(block_id, input_json.clone()).await;
 
                     // Enqueue directly — no bus event needed for streaming tool calls
-                    match store.enqueue_tool_call(conversation_id, &tool_call_id, &name, &input_json) {
+                    match store.enqueue_tool_call(conversation_id, tool_call_id, name.clone(), input_json).await {
                         Ok(id) => tracing::info!(conversation_id, pending_id = id, name = %name, "tool call enqueued from stream"),
                         Err(e) => tracing::error!(conversation_id, error = %e, "failed to enqueue tool call from stream"),
                     }

@@ -21,8 +21,8 @@ impl SessionManager {
         }
     }
 
-    pub fn load(store: &Store) -> Self {
-        let rows = match store.list_sessions() {
+    pub async fn load(store: &Store) -> Self {
+        let rows = match store.list_sessions().await {
             Ok(rows) => rows,
             Err(e) => {
                 warn!(error = %e, "failed to load sessions from database");
@@ -62,7 +62,8 @@ impl SessionManager {
         let id = session.id.clone();
 
         store
-            .insert_session(&id, &session.config)
+            .insert_session(id.clone(), session.config.clone())
+            .await
             .map_err(|e| e.to_string())?;
         self.sessions.write().await.insert(id.clone(), session);
 
@@ -97,7 +98,8 @@ impl SessionManager {
 
         session.activate(branch.clone(), roles).await;
         store
-            .update_session_branch(id, branch.as_deref())
+            .update_session_branch(id.clone(), branch.clone())
+            .await
             .map_err(|e| e.to_string())?;
 
         Ok(())
@@ -108,7 +110,7 @@ impl SessionManager {
             session.shutdown().await;
             info!(session = %id, "session destroyed");
         }
-        store.delete_session(id).map_err(|e| e.to_string())?;
+        store.delete_session(id.clone()).await.map_err(|e| e.to_string())?;
         Ok(())
     }
 

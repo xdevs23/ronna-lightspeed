@@ -1,9 +1,8 @@
 use std::collections::HashMap;
 
-use rusqlite::Connection;
 use tracing::{info, warn};
 
-use crate::store::{Store, StoreError};
+use crate::store::Store;
 
 use super::provider_module::ProviderModule;
 
@@ -33,20 +32,9 @@ impl ProviderRegistry {
         self.modules.values().map(|m| m.as_ref())
     }
 
-    /// Call `initialize_storage` on every registered module.
-    pub fn initialize_all(&self, conn: &Connection) -> Result<(), StoreError> {
-        for module in self.modules.values() {
-            module.initialize_storage(conn)?;
-        }
-        Ok(())
-    }
-
     /// Run `startup_init` for every existing provider instance.
-    /// Reads each instance's config, calls the module's async init, and
-    /// persists any updated config back. Errors are logged per-instance
-    /// (the existing config is kept on failure).
     pub async fn startup_init_all(&self, store: &Store) {
-        let instances = match store.list_provider_instances() {
+        let instances = match store.list_provider_instances().await {
             Ok(v) => v,
             Err(e) => {
                 warn!(error = %e, "failed to list provider instances for startup init");
@@ -59,8 +47,9 @@ impl ProviderRegistry {
                 continue;
             };
 
-            let config = match store.with_conn(|conn| module.get_config(conn, &instance.id)) {
-                Ok(c) => c,
+            let config = match module.get_config(instance.id.clone()).await {
+                Ok(Some(c)) => c,
+                Ok(None) => continue,
                 Err(e) => {
                     warn!(
                         provider = %instance.name,
@@ -73,9 +62,7 @@ impl ProviderRegistry {
 
             match module.startup_init(config).await {
                 Ok(updated) => {
-                    if let Err(e) = store.with_conn(|conn| {
-                        module.save_config(conn, &instance.id, updated)
-                    }) {
+                    if let Err(e) = module.save_config(instance.id.clone(), updated).await {
                         warn!(
                             provider = %instance.name,
                             error = %e,

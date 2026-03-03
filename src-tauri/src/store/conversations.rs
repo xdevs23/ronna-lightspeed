@@ -3,163 +3,172 @@ use tracing::warn;
 
 use crate::chat::{BranchPoint, Conversation, ConversationModel};
 
+use super::models::resolve_model;
 use super::{Store, StoreError};
 
 impl Store {
-    pub fn create_conversation(
+    pub async fn create_conversation(
         &self,
-        provider_id: &str,
-        external_id: &str,
-        display_name: &str,
-        vendor: &str,
+        provider_id: String,
+        external_id: String,
+        display_name: String,
+        vendor: String,
     ) -> Result<i64, StoreError> {
-        let model_id = self.resolve_model(provider_id, external_id, display_name, vendor)?;
-        let conn = self.conn()?;
-        conn.execute(
-            "INSERT INTO conversations (model_id) VALUES (?1)",
-            [model_id],
-        )?;
-        Ok(conn.last_insert_rowid())
+        self.run(move |conn| {
+            let model_id = resolve_model(conn, &provider_id, &external_id, &display_name, &vendor)?;
+            conn.execute(
+                "INSERT INTO conversations (model_id) VALUES (?1)",
+                [model_id],
+            )?;
+            Ok(conn.last_insert_rowid())
+        }).await
     }
 
-    pub fn find_conversation(&self, id: i64) -> Result<Option<Conversation>, StoreError> {
-        let conn = self.conn()?;
-        conn.prepare(CONVERSATION_SELECT)?
-            .query_row([id], row_to_conversation)
-            .optional()
-            .map_err(Into::into)
+    pub async fn find_conversation(&self, id: i64) -> Result<Option<Conversation>, StoreError> {
+        self.run(move |conn| {
+            conn.prepare(CONVERSATION_SELECT)?
+                .query_row([id], row_to_conversation)
+                .optional()
+                .map_err(Into::into)
+        }).await
     }
 
-    pub fn list_conversations(&self) -> Result<Vec<Conversation>, StoreError> {
-        let conn = self.conn()?;
-        let mut stmt = conn.prepare(&format!(
-            "{CONVERSATION_SELECT_BASE} ORDER BY c.created_at DESC"
-        ))?;
-        let rows = stmt
-            .query_map([], row_to_conversation)?
-            .filter_map(|r| r.map_err(|e| warn!(error = %e, "skipping corrupted conversation")).ok())
-            .collect();
-        Ok(rows)
+    pub async fn list_conversations(&self) -> Result<Vec<Conversation>, StoreError> {
+        self.run(|conn| {
+            let mut stmt = conn.prepare(&format!(
+                "{CONVERSATION_SELECT_BASE} ORDER BY c.created_at DESC"
+            ))?;
+            let rows = stmt
+                .query_map([], row_to_conversation)?
+                .filter_map(|r| r.map_err(|e| warn!(error = %e, "skipping corrupted conversation")).ok())
+                .collect();
+            Ok(rows)
+        }).await
     }
 
-    pub fn list_branches(&self, parent_id: i64) -> Result<Vec<Conversation>, StoreError> {
-        let conn = self.conn()?;
-        let mut stmt = conn.prepare(&format!(
-            "{CONVERSATION_SELECT_BASE} WHERE c.parent_id = ?1 ORDER BY c.created_at"
-        ))?;
-        let rows = stmt
-            .query_map([parent_id], row_to_conversation)?
-            .filter_map(|r| r.map_err(|e| warn!(error = %e, "skipping corrupted conversation")).ok())
-            .collect();
-        Ok(rows)
+    pub async fn list_branches(&self, parent_id: i64) -> Result<Vec<Conversation>, StoreError> {
+        self.run(move |conn| {
+            let mut stmt = conn.prepare(&format!(
+                "{CONVERSATION_SELECT_BASE} WHERE c.parent_id = ?1 ORDER BY c.created_at"
+            ))?;
+            let rows = stmt
+                .query_map([parent_id], row_to_conversation)?
+                .filter_map(|r| r.map_err(|e| warn!(error = %e, "skipping corrupted conversation")).ok())
+                .collect();
+            Ok(rows)
+        }).await
     }
 
-    pub fn update_conversation_title(
+    pub async fn update_conversation_title(
         &self,
         id: i64,
-        title: &str,
+        title: String,
         volatile: bool,
     ) -> Result<(), StoreError> {
-        let conn = self.conn()?;
-        conn.execute(
-            "UPDATE conversations SET title = ?1, title_volatile = ?2 WHERE id = ?3",
-            params![title, volatile, id],
-        )?;
-        Ok(())
+        self.run(move |conn| {
+            conn.execute(
+                "UPDATE conversations SET title = ?1, title_volatile = ?2 WHERE id = ?3",
+                params![title, volatile, id],
+            )?;
+            Ok(())
+        }).await
     }
 
-    pub fn delete_conversation(&self, id: i64) -> Result<(), StoreError> {
-        let conn = self.conn()?;
-        conn.execute("DELETE FROM conversations WHERE id = ?1", [id])?;
-        Ok(())
+    pub async fn delete_conversation(&self, id: i64) -> Result<(), StoreError> {
+        self.run(move |conn| {
+            conn.execute("DELETE FROM conversations WHERE id = ?1", [id])?;
+            Ok(())
+        }).await
     }
 
     // ─── Forking ────────────────────────────────────────────────────────
 
-    pub fn fork_conversation(
+    pub async fn fork_conversation(
         &self,
         source_id: i64,
         up_to_block_id: i64,
-        override_provider_id: Option<&str>,
-        override_external_id: Option<&str>,
-        override_display_name: Option<&str>,
-        override_vendor: Option<&str>,
+        override_provider_id: Option<String>,
+        override_external_id: Option<String>,
+        override_display_name: Option<String>,
+        override_vendor: Option<String>,
     ) -> Result<i64, StoreError> {
-        let fork_model_id = match (override_provider_id, override_external_id) {
-            (Some(pid), Some(eid)) => {
-                let name = override_display_name.unwrap_or(eid);
-                let vendor = override_vendor.unwrap_or("");
-                self.resolve_model(pid, eid, name, vendor)?
-            }
-            _ => {
-                let conn = self.conn()?;
-                conn.query_row(
-                    "SELECT model_id FROM conversations WHERE id = ?1",
-                    [source_id],
-                    |row| row.get(0),
-                )?
-            }
-        };
+        self.run(move |conn| {
+            let fork_model_id = match (&override_provider_id, &override_external_id) {
+                (Some(pid), Some(eid)) => {
+                    let name = override_display_name.as_deref().unwrap_or(eid);
+                    let vendor = override_vendor.as_deref().unwrap_or("");
+                    resolve_model(conn, pid, eid, name, vendor)?
+                }
+                _ => {
+                    conn.query_row(
+                        "SELECT model_id FROM conversations WHERE id = ?1",
+                        [source_id],
+                        |row| row.get(0),
+                    )?
+                }
+            };
 
-        let mut conn = self.conn()?;
-        let tx = conn.transaction()?;
+            let tx = conn.transaction()?;
 
-        tx.execute(
-            "INSERT INTO conversations (parent_id, model_id) VALUES (?1, ?2)",
-            (source_id, fork_model_id),
-        )?;
-        let fork_id = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT INTO conversations (parent_id, model_id) VALUES (?1, ?2)",
+                (source_id, fork_model_id),
+            )?;
+            let fork_id = tx.last_insert_rowid();
 
-        let cutoff: i64 = tx.query_row(
-            "SELECT id FROM conversation_blocks WHERE conversation_id = ?1 AND block_id = ?2",
-            (source_id, up_to_block_id),
-            |row| row.get(0),
-        )?;
+            let cutoff: i64 = tx.query_row(
+                "SELECT id FROM conversation_blocks WHERE conversation_id = ?1 AND block_id = ?2",
+                (source_id, up_to_block_id),
+                |row| row.get(0),
+            )?;
 
-        tx.execute(
-            "INSERT INTO conversation_blocks (conversation_id, block_id)
-             SELECT ?1, block_id FROM conversation_blocks
-             WHERE conversation_id = ?2 AND id <= ?3
-             ORDER BY id",
-            (fork_id, source_id, cutoff),
-        )?;
+            tx.execute(
+                "INSERT INTO conversation_blocks (conversation_id, block_id)
+                 SELECT ?1, block_id FROM conversation_blocks
+                 WHERE conversation_id = ?2 AND id <= ?3
+                 ORDER BY id",
+                (fork_id, source_id, cutoff),
+            )?;
 
-        tx.commit()?;
-        Ok(fork_id)
+            tx.commit()?;
+            Ok(fork_id)
+        }).await
     }
 
-    pub fn unlink_conversation(&self, id: i64) -> Result<(), StoreError> {
-        let conn = self.conn()?;
-        conn.execute("UPDATE conversations SET parent_id = NULL WHERE id = ?1", [id])?;
-        Ok(())
+    pub async fn unlink_conversation(&self, id: i64) -> Result<(), StoreError> {
+        self.run(move |conn| {
+            conn.execute("UPDATE conversations SET parent_id = NULL WHERE id = ?1", [id])?;
+            Ok(())
+        }).await
     }
 
-    pub fn branch_points(&self, conversation_id: i64) -> Result<Vec<BranchPoint>, StoreError> {
-        let conn = self.conn()?;
-        let mut stmt = conn.prepare(
-            "SELECT fork_cb.block_id, COUNT(*) as branch_count
-             FROM conversations c
-             JOIN (
-                 SELECT cb.conversation_id, MAX(cb.id) as max_junction_id
-                 FROM conversation_blocks cb
-                 WHERE cb.conversation_id IN (SELECT id FROM conversations WHERE parent_id = ?1)
-                 AND cb.block_id IN (SELECT block_id FROM conversation_blocks WHERE conversation_id = ?1)
-                 GROUP BY cb.conversation_id
-             ) last_shared ON last_shared.conversation_id = c.id
-             JOIN conversation_blocks fork_cb ON fork_cb.id = last_shared.max_junction_id
-             WHERE c.parent_id = ?1
-             GROUP BY fork_cb.block_id",
-        )?;
-        let rows = stmt
-            .query_map([conversation_id], |row| {
-                Ok(BranchPoint {
-                    block_id: row.get(0)?,
-                    branch_count: row.get(1)?,
-                })
-            })?
-            .filter_map(|r| r.map_err(|e| warn!(error = %e, "skipping corrupted branch_point")).ok())
-            .collect();
-        Ok(rows)
+    pub async fn branch_points(&self, conversation_id: i64) -> Result<Vec<BranchPoint>, StoreError> {
+        self.run(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT fork_cb.block_id, COUNT(*) as branch_count
+                 FROM conversations c
+                 JOIN (
+                     SELECT cb.conversation_id, MAX(cb.id) as max_junction_id
+                     FROM conversation_blocks cb
+                     WHERE cb.conversation_id IN (SELECT id FROM conversations WHERE parent_id = ?1)
+                     AND cb.block_id IN (SELECT block_id FROM conversation_blocks WHERE conversation_id = ?1)
+                     GROUP BY cb.conversation_id
+                 ) last_shared ON last_shared.conversation_id = c.id
+                 JOIN conversation_blocks fork_cb ON fork_cb.id = last_shared.max_junction_id
+                 WHERE c.parent_id = ?1
+                 GROUP BY fork_cb.block_id",
+            )?;
+            let rows = stmt
+                .query_map([conversation_id], |row| {
+                    Ok(BranchPoint {
+                        block_id: row.get(0)?,
+                        branch_count: row.get(1)?,
+                    })
+                })?
+                .filter_map(|r| r.map_err(|e| warn!(error = %e, "skipping corrupted branch_point")).ok())
+                .collect();
+            Ok(rows)
+        }).await
     }
 }
 

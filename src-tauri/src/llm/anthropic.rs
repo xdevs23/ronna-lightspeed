@@ -4,7 +4,6 @@ use std::pin::Pin;
 use eventsource_stream::Eventsource;
 use futures::stream::{self, StreamExt};
 use reqwest::Client;
-use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::{debug, info, warn};
@@ -12,10 +11,10 @@ use tracing::{debug, info, warn};
 use crate::store::StoreError;
 
 use super::LlmProvider;
-use super::provider_module::{mask_secret, ProviderModule, StreamContext, StreamOutput};
+use super::provider_module::{ProviderModule, StreamContext, StreamOutput};
 use super::types::*;
 
-use crate::chat::{Block, BlockContent, Role as ChatRole};
+use crate::chat::{Block, Role as ChatRole};
 
 const API_VERSION: &str = "2023-06-01";
 const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
@@ -46,9 +45,13 @@ fn blocks_to_messages(blocks: &[Block]) -> Vec<Message> {
 
 /// Render a group of same-role blocks. Uses native ContentParts when tool
 /// blocks are present, falls back to plain text otherwise.
+fn str_field<'a>(block: &'a Block, key: &str) -> &'a str {
+    block.fields.get(key).and_then(|v| v.as_str()).unwrap_or("")
+}
+
 fn render_group(blocks: &[Block]) -> MessageContent {
     let has_tool_blocks = blocks.iter().any(|b| {
-        matches!(&b.content, BlockContent::ToolCall { .. } | BlockContent::ToolResult { .. })
+        matches!(b.block_type.as_str(), "tool_call" | "tool_result")
     });
 
     if !has_tool_blocks {
@@ -57,30 +60,35 @@ fn render_group(blocks: &[Block]) -> MessageContent {
 
     let parts: Vec<ContentPart> = blocks
         .iter()
-        .filter_map(|block| match &block.content {
-            BlockContent::Text { content, .. } => Some(ContentPart::Text { text: content.clone() }),
-            BlockContent::ToolCall { tool_call_id, name, input, .. } => {
+        .filter_map(|block| match block.block_type.as_str() {
+            "text" => Some(ContentPart::Text { text: str_field(block, "content").to_string() }),
+            "tool_call" => {
+                let input = str_field(block, "input");
                 let input_value = serde_json::from_str(input)
-                    .unwrap_or(Value::String(input.clone()));
+                    .unwrap_or(Value::String(input.to_string()));
                 Some(ContentPart::ToolUse {
-                    id: tool_call_id.clone(),
-                    name: name.clone(),
+                    id: str_field(block, "tool_call_id").to_string(),
+                    name: str_field(block, "name").to_string(),
                     input: input_value,
                 })
             }
-            BlockContent::ToolResult { tool_call_id, content, .. } => {
+            "tool_result" => {
                 Some(ContentPart::ToolResult {
-                    tool_use_id: tool_call_id.clone(),
-                    content: content.clone(),
+                    tool_use_id: str_field(block, "tool_call_id").to_string(),
+                    content: str_field(block, "content").to_string(),
                 })
             }
-            BlockContent::Thinking { .. } | BlockContent::Status { .. } => None,
-            BlockContent::Quote { text, .. } => Some(ContentPart::Text {
-                text: super::render::render_quote(text),
+            "thinking" | "status" | "streaming" => None,
+            "quote" => Some(ContentPart::Text {
+                text: super::render::render_quote(str_field(block, "text")),
             }),
-            BlockContent::Code { language, content, .. } => Some(ContentPart::Text {
-                text: super::render::render_code(language.as_deref(), content),
+            "code" => Some(ContentPart::Text {
+                text: super::render::render_code(
+                    block.fields.get("language").and_then(|v| v.as_str()),
+                    str_field(block, "content"),
+                ),
             }),
+            _ => None,
         })
         .collect();
 
@@ -429,7 +437,18 @@ struct WireModel {
 
 // --- ProviderModule implementation ---
 
-pub struct AnthropicModule;
+pub struct AnthropicModule {
+    store: super::http_store::HttpProviderStore,
+}
+
+impl AnthropicModule {
+    pub async fn new(tx: crate::store::StoreTx) -> Self {
+        let store = super::http_store::HttpProviderStore::new(tx, "anthropic", "provider_anthropic")
+            .await
+            .expect("anthropic domain migration failed");
+        Self { store }
+    }
+}
 
 impl ProviderModule for AnthropicModule {
     fn type_id(&self) -> &'static str {
@@ -448,71 +467,27 @@ impl ProviderModule for AnthropicModule {
         Some("claude-haiku-4-5-20251001")
     }
 
-    fn initialize_storage(&self, conn: &Connection) -> Result<(), StoreError> {
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS provider_anthropic (
-                provider_id TEXT PRIMARY KEY REFERENCES provider_instances(id) ON DELETE CASCADE,
-                api_key     TEXT NOT NULL,
-                base_url    TEXT
-            )",
-        )?;
-        Ok(())
+    fn get_config(&self, provider_id: String) -> Pin<Box<dyn Future<Output = Result<Option<Value>, StoreError>> + Send + '_>> {
+        Box::pin(async move {
+            let config = self.store.get_config(provider_id).await?;
+            Ok(config.map(|c| serde_json::to_value(c).unwrap()))
+        })
     }
 
-    fn get_config(&self, conn: &Connection, provider_id: &str) -> Result<Value, StoreError> {
-        let result = conn
-            .prepare("SELECT api_key, base_url FROM provider_anthropic WHERE provider_id = ?1")?
-            .query_row([provider_id], |row| {
-                Ok(serde_json::json!({
-                    "api_key": row.get::<_, String>(0)?,
-                    "base_url": row.get::<_, Option<String>>(1)?,
-                }))
-            })
-            .optional()?;
-        Ok(result.unwrap_or(Value::Null))
+    fn save_config(&self, provider_id: String, config: Value) -> Pin<Box<dyn Future<Output = Result<(), StoreError>> + Send + '_>> {
+        Box::pin(async move {
+            let typed: super::http_store::HttpProviderConfig = serde_json::from_value(config)
+                .map_err(|e| StoreError::Other(e.to_string()))?;
+            self.store.save_config(provider_id, typed).await
+        })
     }
 
-    fn save_config(
-        &self,
-        conn: &Connection,
-        provider_id: &str,
-        config: Value,
-    ) -> Result<(), StoreError> {
-        let api_key = config["api_key"].as_str().unwrap_or("");
-        let base_url = config["base_url"].as_str();
-        conn.execute(
-            "INSERT INTO provider_anthropic (provider_id, api_key, base_url)
-             VALUES (?1, ?2, ?3)
-             ON CONFLICT(provider_id) DO UPDATE SET
-                 api_key = excluded.api_key,
-                 base_url = excluded.base_url",
-            (provider_id, api_key, base_url),
-        )?;
-        Ok(())
+    fn delete_config(&self, provider_id: String) -> Pin<Box<dyn Future<Output = Result<(), StoreError>> + Send + '_>> {
+        Box::pin(async move { self.store.delete_config(provider_id).await })
     }
 
-    fn delete_config(&self, conn: &Connection, provider_id: &str) -> Result<(), StoreError> {
-        conn.execute(
-            "DELETE FROM provider_anthropic WHERE provider_id = ?1",
-            [provider_id],
-        )?;
-        Ok(())
-    }
-
-    fn summary(&self, conn: &Connection, provider_id: &str) -> Result<Option<String>, StoreError> {
-        let config = self.get_config(conn, provider_id)?;
-        if config.is_null() {
-            return Ok(None);
-        }
-
-        let mut parts = Vec::new();
-        if let Some(key) = config["api_key"].as_str().filter(|k| !k.is_empty()) {
-            parts.push(mask_secret(key));
-        }
-        if let Some(url) = config["base_url"].as_str() {
-            parts.push(url.to_string());
-        }
-        Ok(if parts.is_empty() { None } else { Some(parts.join(" · ")) })
+    fn summary(&self, provider_id: String) -> Pin<Box<dyn Future<Output = Result<Option<String>, StoreError>> + Send + '_>> {
+        Box::pin(async move { self.store.summary(provider_id).await })
     }
 
     fn stream(
@@ -539,7 +514,6 @@ impl ProviderModule for AnthropicModule {
             let events = provider.stream(request).await?;
             Ok(StreamOutput {
                 events,
-                session_id: None,
             })
         })
     }
@@ -561,4 +535,3 @@ impl ProviderModule for AnthropicModule {
     }
 }
 
-use rusqlite::OptionalExtension;

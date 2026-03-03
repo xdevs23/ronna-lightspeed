@@ -256,8 +256,12 @@ function onForkNewThread(blockId: number, opts: { background?: boolean }) {
                 <ThinkingBlock
                   v-if="block.type === 'thinking'"
                   :content="block.content"
-                  :title="block.title"
                   :done="true"
+                />
+                <ThinkingBlock
+                  v-else-if="block.type === 'streaming_thinking' && !group.blocks.some(b => b.type === 'thinking')"
+                  :content="block.content"
+                  :done="false"
                 />
                 <ToolCallBlock
                   v-else-if="block.type === 'tool_call'"
@@ -268,6 +272,11 @@ function onForkNewThread(blockId: number, opts: { background?: boolean }) {
                 />
                 <div
                   v-else-if="block.type === 'text'"
+                  class="prose text-sm"
+                  v-html="renderMarkdown(block.content)"
+                />
+                <div
+                  v-else-if="block.type === 'streaming' && !group.blocks.some(b => b.type === 'text')"
                   class="prose text-sm"
                   v-html="renderMarkdown(block.content)"
                 />

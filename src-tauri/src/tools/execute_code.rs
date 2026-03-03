@@ -47,7 +47,7 @@ impl ToolHandler for ExecuteCodeHandler {
         };
 
         let store = ctx.app.state::<Store>();
-        match store.insert_code_execution(ctx.conversation_id, &code, Some(ctx.pending_tool_call_id)) {
+        match store.insert_code_execution(ctx.conversation_id, code, Some(ctx.pending_tool_call_id)).await {
             Ok(_) => ToolOutcome::Pending,
             Err(e) => ToolOutcome::Done(format!("failed to enqueue: {e}")),
         }
@@ -83,7 +83,7 @@ pub(super) async fn run_pending(
 ) {
     let store = app.state::<Store>();
 
-    let pending = match store.find_pending_executions(conv_id) {
+    let pending = match store.find_pending_executions(conv_id).await {
         Ok(p) if !p.is_empty() => p,
         _ => return,
     };
@@ -100,9 +100,9 @@ pub(super) async fn run_pending(
                 // Fail all pending executions to prevent infinite retry
                 let error_msg = format!("[Code execution error]\n{e}");
                 for exec in &pending {
-                    let _ = store.complete_code_execution(exec.id, 1, None, Some(&e.to_string()));
+                    let _ = store.complete_code_execution(exec.id, 1, None, Some(e.to_string())).await;
                     if let Some(ptc_id) = exec.pending_tool_call_id {
-                        let _ = store.complete_tool_call(ptc_id, &error_msg);
+                        let _ = store.complete_tool_call(ptc_id, error_msg.clone()).await;
                     }
                 }
                 return;
@@ -124,9 +124,9 @@ pub(super) async fn run_pending(
                 let _ = store.complete_code_execution(
                     exec.id,
                     exit_code,
-                    result_json.as_deref(),
-                    r.error.as_deref(),
-                );
+                    result_json,
+                    r.error.clone(),
+                ).await;
                 if r.ok {
                     format!("[Code execution completed]\nResult: {}", r.value)
                 } else {
@@ -136,13 +136,13 @@ pub(super) async fn run_pending(
                 }
             }
             Err(e) => {
-                let _ = store.complete_code_execution(exec.id, 1, None, Some(&e.to_string()));
+                let _ = store.complete_code_execution(exec.id, 1, None, Some(e.to_string())).await;
                 format!("[Code execution error]\n{e}")
             }
         };
 
         if let Some(ptc_id) = exec.pending_tool_call_id {
-            let _ = store.complete_tool_call(ptc_id, &result_text);
+            let _ = store.complete_tool_call(ptc_id, result_text).await;
         }
     }
 

@@ -29,6 +29,7 @@ interface EditingState {
 const editing = ref<EditingState | null>(null)
 const isNew = ref(false)
 const vendorOpen = ref(false)
+const saving = ref(false)
 const preflightRunning = ref(false)
 const preflightLog = ref<string[]>([])
 const preflightDone = ref<'success' | 'error' | null>(null)
@@ -70,7 +71,7 @@ function defaultConfig(type: ProviderType): HttpProviderConfig | ClaudeCodeConfi
 }
 
 const canSave = computed(() => {
-  if (!editing.value || !editing.value.name.trim() || preflightRunning.value || preflightDone.value) return false
+  if (!editing.value || !editing.value.name.trim() || saving.value || preflightRunning.value || preflightDone.value) return false
   const { type, config } = editing.value
 
   if (type === 'claude_code') {
@@ -127,10 +128,17 @@ function cancelEdit() {
 }
 
 async function saveEdit() {
-  if (!editing.value || !canSave.value) return
+  if (!editing.value || !canSave.value || saving.value) return
   const { id, type, name, config } = editing.value
 
-  await saveProviderInstance(id, type, name, config)
+  saving.value = true
+  try {
+    await saveProviderInstance(id, type, name, config)
+  } catch (err) {
+    saving.value = false
+    return
+  }
+  saving.value = false
 
   if (type === 'claude_code') {
     preflightRunning.value = true
@@ -356,9 +364,10 @@ async function removeProvider(id: string) {
             <ActionButton
               @click="saveEdit"
               :disabled="!canSave"
-              class="px-5 py-2 rounded-xl text-sm font-medium bg-ronna-600 text-white hover:bg-ronna-700 disabled:opacity-30 transition-all duration-150"
+              class="flex items-center gap-2 px-5 py-2 rounded-xl text-sm font-medium bg-ronna-600 text-white hover:bg-ronna-700 disabled:opacity-30 transition-all duration-150"
             >
-              {{ preflightRunning ? 'Building...' : isNew ? 'Add' : 'Save' }}
+              <div v-if="saving" class="w-3.5 h-3.5 border-2 border-white border-t-transparent rounded-full animate-spin" />
+              {{ saving ? 'Saving...' : preflightRunning ? 'Building...' : isNew ? 'Add' : 'Save' }}
             </ActionButton>
           </template>
         </div>

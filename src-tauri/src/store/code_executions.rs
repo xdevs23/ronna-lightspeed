@@ -3,65 +3,69 @@ use rusqlite::{OptionalExtension, params};
 use super::{CodeExecution, Store, StoreError, now_iso8601};
 
 impl Store {
-    pub fn insert_code_execution(
+    pub async fn insert_code_execution(
         &self,
         conversation_id: i64,
-        code: &str,
+        code: String,
         pending_tool_call_id: Option<i64>,
     ) -> Result<i64, StoreError> {
-        let conn = self.conn()?;
-        conn.execute(
-            "INSERT INTO code_executions (conversation_id, code, pending_tool_call_id, created_at)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![conversation_id, code, pending_tool_call_id, now_iso8601()],
-        )?;
-        Ok(conn.last_insert_rowid())
+        self.run(move |conn| {
+            conn.execute(
+                "INSERT INTO code_executions (conversation_id, code, pending_tool_call_id, created_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![conversation_id, code, pending_tool_call_id, now_iso8601()],
+            )?;
+            Ok(conn.last_insert_rowid())
+        }).await
     }
 
-    pub fn complete_code_execution(
+    pub async fn complete_code_execution(
         &self,
         id: i64,
         exit_code: i32,
-        result_json: Option<&str>,
-        stderr: Option<&str>,
+        result_json: Option<String>,
+        stderr: Option<String>,
     ) -> Result<(), StoreError> {
-        let conn = self.conn()?;
-        conn.execute(
-            "UPDATE code_executions
-                SET exit_code = ?1, result_json = ?2, stderr = ?3,
-                    completed_at = ?4
-              WHERE id = ?5",
-            params![exit_code, result_json, stderr, now_iso8601(), id],
-        )?;
-        Ok(())
+        self.run(move |conn| {
+            conn.execute(
+                "UPDATE code_executions
+                    SET exit_code = ?1, result_json = ?2, stderr = ?3,
+                        completed_at = ?4
+                  WHERE id = ?5",
+                params![exit_code, result_json, stderr, now_iso8601(), id],
+            )?;
+            Ok(())
+        }).await
     }
 
-    pub fn find_code_execution(&self, id: i64) -> Result<Option<CodeExecution>, StoreError> {
-        let conn = self.conn()?;
-        conn.prepare(
-            "SELECT id, conversation_id, code, exit_code, result_json, stderr,
-                    created_at, completed_at, pending_tool_call_id
-               FROM code_executions WHERE id = ?1",
-        )?
-        .query_row(params![id], row_to_code_execution)
-        .optional()
-        .map_err(Into::into)
+    pub async fn find_code_execution(&self, id: i64) -> Result<Option<CodeExecution>, StoreError> {
+        self.run(move |conn| {
+            conn.prepare(
+                "SELECT id, conversation_id, code, exit_code, result_json, stderr,
+                        created_at, completed_at, pending_tool_call_id
+                   FROM code_executions WHERE id = ?1",
+            )?
+            .query_row(params![id], row_to_code_execution)
+            .optional()
+            .map_err(Into::into)
+        }).await
     }
 
-    pub fn find_pending_executions(
+    pub async fn find_pending_executions(
         &self,
         conversation_id: i64,
     ) -> Result<Vec<CodeExecution>, StoreError> {
-        let conn = self.conn()?;
-        let mut stmt = conn.prepare(
-            "SELECT id, conversation_id, code, exit_code, result_json, stderr,
-                    created_at, completed_at, pending_tool_call_id
-               FROM code_executions
-              WHERE conversation_id = ?1 AND exit_code IS NULL
-              ORDER BY id",
-        )?;
-        let rows = stmt.query_map(params![conversation_id], row_to_code_execution)?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+        self.run(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, conversation_id, code, exit_code, result_json, stderr,
+                        created_at, completed_at, pending_tool_call_id
+                   FROM code_executions
+                  WHERE conversation_id = ?1 AND exit_code IS NULL
+                  ORDER BY id",
+            )?;
+            let rows = stmt.query_map(params![conversation_id], row_to_code_execution)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+        }).await
     }
 }
 

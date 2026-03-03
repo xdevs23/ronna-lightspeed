@@ -1,6 +1,7 @@
 pub mod anthropic;
 pub mod claude_code;
 pub mod config;
+pub mod http_store;
 pub mod openai;
 pub mod provider_module;
 pub mod providers;

@@ -12,9 +12,9 @@ mod sessions;
 mod tool_calls;
 
 use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard};
 
 use rusqlite::Connection;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::reactivity::ChangeLog;
 
@@ -52,23 +52,49 @@ pub struct ProviderInstance {
 pub enum StoreError {
     #[error("database error: {0}")]
     Sqlite(#[from] rusqlite::Error),
-    #[error("lock poisoned")]
-    LockPoisoned,
+    #[error("store actor stopped")]
+    ActorStopped,
     #[error("path is not valid UTF-8: {0}")]
     InvalidPath(String),
     #[error("{0}")]
     Other(String),
 }
 
+/// An operation sent to the store actor thread.
+pub enum StoreOp {
+    /// A domain submits its migrations. The actor runs them and signals
+    /// completion via `done`. All queries for this domain block until this fires.
+    Migration {
+        domain: &'static str,
+        sqls: Vec<&'static str>,
+        done: oneshot::Sender<Result<(), StoreError>>,
+    },
+    /// A domain query. Runs immediately if the domain's migrations have
+    /// completed; deferred otherwise.
+    Query {
+        domain: &'static str,
+        f: Box<dyn FnOnce(&mut Connection) + Send>,
+    },
+}
+
+/// Handle to the store actor's channel. Domain-specific stores hold this
+/// to send closures to the shared actor thread.
+pub type StoreTx = mpsc::UnboundedSender<StoreOp>;
+
 #[derive(Clone)]
 pub struct Store {
-    conn: Arc<Mutex<Connection>>,
+    tx: StoreTx,
     /// Fires whenever a relevant table changes. Backed by rusqlite's
     /// `update_hook`. Carries `(action, table, rowid)` per change.
     pub changes: ChangeLog,
 }
 
 impl Store {
+    /// Clone the actor channel sender for use by domain-specific stores.
+    pub fn tx(&self) -> StoreTx {
+        self.tx.clone()
+    }
+
     pub fn open(db_path: &Path, config_dir: &Path) -> Result<Self, StoreError> {
         let conn = Connection::open(db_path)?;
         Self::init(conn, Some(config_dir))
@@ -80,7 +106,6 @@ impl Store {
     }
 
     fn init(conn: Connection, config_dir: Option<&Path>) -> Result<Self, StoreError> {
-        // §15: SQLite persistence strategy
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
@@ -103,31 +128,129 @@ impl Store {
             ));
         });
 
-        let store = Self {
-            conn: Arc::new(Mutex::new(conn)),
-            changes,
-        };
-
         if let Some(dir) = config_dir {
-            store.migrate_json(dir);
+            // Run JSON migration synchronously before spawning the actor.
+            // Uses a temporary Store with a direct conn reference.
+            Self::migrate_json_with_conn(&conn, dir);
         }
 
-        Ok(store)
+        let (tx, rx) = mpsc::unbounded_channel();
+        std::thread::spawn(move || Self::actor(rx, conn));
+
+        Ok(Self { tx, changes })
     }
 
-    fn conn(&self) -> Result<MutexGuard<'_, Connection>, StoreError> {
-        self.conn.lock().map_err(|_| StoreError::LockPoisoned)
+    /// The actor loop — owns the connection, executes operations sequentially.
+    /// Migrations for each domain run before any queries for that domain.
+    fn actor(mut rx: mpsc::UnboundedReceiver<StoreOp>, mut conn: Connection) {
+        use std::collections::{HashMap, HashSet, VecDeque};
+
+        let mut migrated: HashSet<&'static str> = HashSet::new();
+        let mut deferred: HashMap<&'static str, VecDeque<Box<dyn FnOnce(&mut Connection) + Send>>> =
+            HashMap::new();
+
+        // Core domain is pre-migrated (runs in init before actor starts).
+        migrated.insert("core");
+
+        while let Some(op) = rx.blocking_recv() {
+            match op {
+                StoreOp::Migration { domain, sqls, done } => {
+                    let result = (|| {
+                        conn.execute_batch(
+                            "CREATE TABLE IF NOT EXISTS domain_migrations (
+                                domain TEXT PRIMARY KEY,
+                                version INTEGER NOT NULL DEFAULT 0
+                            );"
+                        )?;
+
+                        let current_version: usize = match conn.query_row(
+                            "SELECT version FROM domain_migrations WHERE domain = ?1",
+                            [domain],
+                            |row| row.get(0)
+                        ) {
+                            Ok(v) => v,
+                            Err(rusqlite::Error::QueryReturnedNoRows) => 0,
+                            Err(e) => return Err(e),
+                        };
+
+                        for (i, sql) in sqls.iter().enumerate() {
+                            let version = i + 1;
+                            if version > current_version {
+                                conn.execute_batch(sql)?;
+                                conn.execute(
+                                    "INSERT INTO domain_migrations (domain, version) VALUES (?1, ?2)
+                                     ON CONFLICT(domain) DO UPDATE SET version = excluded.version",
+                                    rusqlite::params![domain, version],
+                                )?;
+                                tracing::info!(domain, version, "applied domain migration");
+                            }
+                        }
+                        Ok(())
+                    })();
+
+                    if result.is_ok() {
+                        migrated.insert(domain);
+                    }
+                    let _ = done.send(result.map_err(StoreError::from));
+
+                    // Drain any deferred queries for this domain.
+                    if let Some(queue) = deferred.remove(domain) {
+                        for f in queue {
+                            f(&mut conn);
+                        }
+                    }
+                }
+                StoreOp::Query { domain, f } => {
+                    if migrated.contains(domain) {
+                        f(&mut conn);
+                    } else {
+                        deferred.entry(domain).or_default().push_back(f);
+                    }
+                }
+            }
+        }
     }
 
-    /// Run a closure with exclusive DB access. The mutex is acquired once,
-    /// the closure runs, and the lock is released — callers never see the guard.
-    pub fn with_conn<F, R>(&self, f: F) -> Result<R, StoreError>
+    /// Send a closure to the actor and await the result.
+    pub async fn run<F, R>(&self, f: F) -> Result<R, StoreError>
     where
-        F: FnOnce(&Connection) -> Result<R, StoreError>,
+        F: FnOnce(&mut Connection) -> Result<R, StoreError> + Send + 'static,
+        R: Send + 'static,
     {
-        let conn = self.conn()?;
-        f(&conn)
+        domain_run(&self.tx, "core", f).await
     }
+
+}
+
+// ─── Domain store helpers ────────────────────────────────────────────────────
+
+/// Submit a query for a specific domain. Blocks behind that domain's
+/// migrations if they haven't completed yet.
+pub async fn domain_run<F, R>(tx: &StoreTx, domain: &'static str, f: F) -> Result<R, StoreError>
+where
+    F: FnOnce(&mut Connection) -> Result<R, StoreError> + Send + 'static,
+    R: Send + 'static,
+{
+    let (resp_tx, resp_rx) = oneshot::channel();
+    tx.send(StoreOp::Query {
+        domain,
+        f: Box::new(move |conn| { let _ = resp_tx.send(f(conn)); }),
+    }).map_err(|_| StoreError::ActorStopped)?;
+    resp_rx.await.map_err(|_| StoreError::ActorStopped)?
+}
+
+/// Submit migrations for a domain. Returns when all migrations have been
+/// executed on the actor thread. Queries for this domain that were submitted
+/// before this call will wait; queries submitted after will proceed normally.
+pub async fn domain_migrate(
+    tx: &StoreTx,
+    domain: &'static str,
+    sqls: Vec<&'static str>,
+) -> Result<(), StoreError> {
+    let (done_tx, done_rx) = oneshot::channel();
+    tx.send(StoreOp::Migration { domain, sqls, done: done_tx })
+        .map_err(|_| StoreError::ActorStopped)?;
+    done_rx.await.map_err(|_| StoreError::ActorStopped)?
 }
 
 /// ISO 8601 timestamp with local timezone offset.
@@ -147,10 +270,9 @@ fn path_to_str(path: &Path) -> Result<&str, StoreError> {
 mod tests {
     use std::path::PathBuf;
     use std::sync::Arc;
-    use std::thread;
 
     use super::*;
-    use crate::chat::{BlockContent, DraftBlock, InputBlock, Role};
+    use crate::chat::{DraftBlock, InputBlock, Role};
     use crate::project::tracked::TrackedProject;
     use crate::session::types::{SessionConfig, SessionId};
 
@@ -158,221 +280,214 @@ mod tests {
         Store::in_memory().unwrap()
     }
 
-    #[test]
-    fn projects_crud() {
+    async fn make_conv(s: &Store, provider_id: &str, model: &str) -> i64 {
+        s.create_conversation(provider_id.into(), model.into(), model.into(), "".into()).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn projects_crud() {
         let s = store();
-        s.add_project(&TrackedProject {
-            id: "1".into(),
-            name: "alpha".into(),
-            path: PathBuf::from("/alpha"),
-        }).unwrap();
-        s.add_project(&TrackedProject {
-            id: "2".into(),
-            name: "beta".into(),
-            path: PathBuf::from("/beta"),
-        }).unwrap();
+        s.add_project(TrackedProject {
+            id: "1".into(), name: "alpha".into(), path: PathBuf::from("/alpha"),
+        }).await.unwrap();
+        s.add_project(TrackedProject {
+            id: "2".into(), name: "beta".into(), path: PathBuf::from("/beta"),
+        }).await.unwrap();
 
-        assert_eq!(s.list_projects().unwrap().len(), 2);
+        assert_eq!(s.list_projects().await.unwrap().len(), 2);
 
-        s.add_project(&TrackedProject {
-            id: "3".into(),
-            name: "gamma".into(),
-            path: PathBuf::from("/alpha"),
-        }).unwrap();
-        assert_eq!(s.list_projects().unwrap().len(), 2);
+        s.add_project(TrackedProject {
+            id: "3".into(), name: "gamma".into(), path: PathBuf::from("/alpha"),
+        }).await.unwrap();
+        assert_eq!(s.list_projects().await.unwrap().len(), 2);
 
-        s.untrack_project("1").unwrap();
-        let projects = s.list_projects().unwrap();
+        s.untrack_project("1".into()).await.unwrap();
+        let projects = s.list_projects().await.unwrap();
         assert_eq!(projects.len(), 1);
         assert_eq!(projects[0].id, "2");
     }
 
-    #[test]
-    fn provider_instances_crud() {
+    #[tokio::test]
+    async fn provider_instances_crud() {
         let s = store();
-        s.save_provider_instance(&ProviderInstance {
-            id: "p1".into(),
-            provider_type: "anthropic".into(),
-            name: "Test".into(),
-        }).unwrap();
+        s.save_provider_instance(ProviderInstance {
+            id: "p1".into(), provider_type: "anthropic".into(), name: "Test".into(),
+        }).await.unwrap();
 
-        assert_eq!(s.list_provider_instances().unwrap().len(), 1);
+        assert_eq!(s.list_provider_instances().await.unwrap().len(), 1);
 
-        s.save_provider_instance(&ProviderInstance {
-            id: "p1".into(),
-            provider_type: "openai".into(),
-            name: "Updated".into(),
-        }).unwrap();
+        s.save_provider_instance(ProviderInstance {
+            id: "p1".into(), provider_type: "openai".into(), name: "Updated".into(),
+        }).await.unwrap();
 
-        let instances = s.list_provider_instances().unwrap();
+        let instances = s.list_provider_instances().await.unwrap();
         assert_eq!(instances.len(), 1);
         assert_eq!(instances[0].name, "Updated");
 
-        s.delete_provider_instance("p1").unwrap();
-        assert!(s.list_provider_instances().unwrap().is_empty());
+        s.delete_provider_instance("p1".into()).await.unwrap();
+        assert!(s.list_provider_instances().await.unwrap().is_empty());
     }
 
-    #[test]
-    fn sessions_crud() {
+    #[tokio::test]
+    async fn sessions_crud() {
         let s = store();
         let id = SessionId::new();
         let config = SessionConfig { project_path: PathBuf::from("/project") };
 
-        s.insert_session(&id, &config).unwrap();
-        let sessions = s.list_sessions().unwrap();
+        s.insert_session(id.clone(), config).await.unwrap();
+        let sessions = s.list_sessions().await.unwrap();
         assert_eq!(sessions.len(), 1);
         assert!(sessions[0].branch.is_none());
 
-        s.update_session_branch(&id, Some("main")).unwrap();
-        assert_eq!(s.list_sessions().unwrap()[0].branch.as_deref(), Some("main"));
+        s.update_session_branch(id.clone(), Some("main".into())).await.unwrap();
+        assert_eq!(s.list_sessions().await.unwrap()[0].branch.as_deref(), Some("main"));
 
-        s.delete_session(&id).unwrap();
-        assert!(s.list_sessions().unwrap().is_empty());
+        s.delete_session(id).await.unwrap();
+        assert!(s.list_sessions().await.unwrap().is_empty());
     }
 
-    #[test]
-    fn concurrent_access() {
+    #[tokio::test]
+    async fn concurrent_access() {
         let s = Arc::new(store());
         let mut handles = Vec::new();
         for i in 0..8 {
             let store = Arc::clone(&s);
-            handles.push(thread::spawn(move || {
-                store.add_project(&TrackedProject {
+            handles.push(tokio::spawn(async move {
+                store.add_project(TrackedProject {
                     id: format!("p{i}"),
                     name: format!("project-{i}"),
                     path: PathBuf::from(format!("/path/{i}")),
-                }).unwrap();
-                store.list_projects().unwrap();
+                }).await.unwrap();
+                store.list_projects().await.unwrap();
             }));
         }
         for h in handles {
-            h.join().unwrap();
+            h.await.unwrap();
         }
-        assert_eq!(s.list_projects().unwrap().len(), 8);
+        assert_eq!(s.list_projects().await.unwrap().len(), 8);
     }
 
-    fn make_conv(s: &Store, provider_id: &str, model: &str) -> i64 {
-        s.create_conversation(provider_id, model, model, "").unwrap()
-    }
-
-    #[test]
-    fn conversations_crud() {
+    #[tokio::test]
+    async fn conversations_crud() {
         let s = store();
-        let c1 = make_conv(&s, "p1", "gpt-4");
-        let c2 = make_conv(&s, "p1", "claude-sonnet");
+        let c1 = make_conv(&s, "p1", "gpt-4").await;
+        let c2 = make_conv(&s, "p1", "claude-sonnet").await;
 
-        let convs = s.list_conversations().unwrap();
+        let convs = s.list_conversations().await.unwrap();
         assert_eq!(convs.len(), 2);
         assert!(convs[0].title.is_none());
         assert!(convs[0].title_volatile);
 
-        s.update_conversation_title(c1, "Test chat", false).unwrap();
-        let conv = s.find_conversation(c1).unwrap().unwrap();
+        s.update_conversation_title(c1, "Test chat".into(), false).await.unwrap();
+        let conv = s.find_conversation(c1).await.unwrap().unwrap();
         assert_eq!(conv.title.as_deref(), Some("Test chat"));
         assert!(!conv.title_volatile);
         assert_eq!(conv.model.external_id, "gpt-4");
 
-        s.delete_conversation(c1).unwrap();
-        assert_eq!(s.list_conversations().unwrap().len(), 1);
+        s.delete_conversation(c1).await.unwrap();
+        assert_eq!(s.list_conversations().await.unwrap().len(), 1);
         let _ = c2;
     }
 
-    #[test]
-    fn blocks_crud() {
+    #[tokio::test]
+    async fn blocks_crud() {
         let s = store();
-        let c1 = make_conv(&s, "p1", "model");
+        let c1 = make_conv(&s, "p1", "model").await;
 
-        let b1 = s.insert_text_block(c1, Role::User, "hello").unwrap();
-        let b2 = s.insert_text_block(c1, Role::Assistant, "hi there").unwrap();
+        let b1 = s.insert_text_block(c1, Role::User, "hello".into()).await.unwrap();
+        let b2 = s.insert_text_block(c1, Role::Assistant, "hi there".into()).await.unwrap();
 
-        let block = s.find_block(b1).unwrap().unwrap();
+        let block = s.find_block(b1).await.unwrap().unwrap();
         assert_eq!(block.role, Role::User);
-        assert!(matches!(&block.content, BlockContent::Text { content } if content == "hello"));
+        assert_eq!(block.block_type, "text");
+        assert_eq!(block.fields["content"].as_str().unwrap(), "hello");
 
-        let block2 = s.find_block(b2).unwrap().unwrap();
+        let block2 = s.find_block(b2).await.unwrap().unwrap();
         assert_eq!(block2.role, Role::Assistant);
 
-        let blocks = s.list_blocks(c1).unwrap();
+        let blocks = s.list_blocks(c1).await.unwrap();
         assert_eq!(blocks.len(), 2);
     }
 
-    #[test]
-    fn block_level_operations() {
+    #[tokio::test]
+    async fn block_level_operations() {
         let s = store();
-        let c1 = make_conv(&s, "p1", "model");
+        let c1 = make_conv(&s, "p1", "model").await;
         let now = now_iso8601();
 
-        let _tb = s.insert_thinking_block(c1, Role::Assistant).unwrap();
-        let _xb = s.insert_text_block(c1, Role::Assistant, "").unwrap();
+        s.insert_thinking_block(c1, Role::Assistant).await.unwrap();
+        s.insert_text_block(c1, Role::Assistant, "".into()).await.unwrap();
 
-        s.append_to_latest_block(c1, Role::Assistant, "thinking", "hmm", &now).unwrap();
-        s.append_to_latest_block(c1, Role::Assistant, "thinking", " let me think", &now).unwrap();
-        s.append_to_latest_block(c1, Role::Assistant, "text", "Hello", &now).unwrap();
-        s.append_to_latest_block(c1, Role::Assistant, "text", " world", &now).unwrap();
+        s.append_to_latest_block(c1, Role::Assistant, "thinking".into(), "hmm".into(), now.clone()).await.unwrap();
+        s.append_to_latest_block(c1, Role::Assistant, "thinking".into(), " let me think".into(), now.clone()).await.unwrap();
+        s.append_to_latest_block(c1, Role::Assistant, "text".into(), "Hello".into(), now.clone()).await.unwrap();
+        s.append_to_latest_block(c1, Role::Assistant, "text".into(), " world".into(), now.clone()).await.unwrap();
 
-        let blocks = s.list_blocks(c1).unwrap();
+        let blocks = s.list_blocks(c1).await.unwrap();
         assert_eq!(blocks.len(), 2);
-        assert!(matches!(&blocks[0].content, BlockContent::Thinking { content, .. } if content == "hmm let me think"));
-        assert!(matches!(&blocks[1].content, BlockContent::Text { content } if content == "Hello world"));
+        assert_eq!(blocks[0].block_type, "thinking");
+        assert_eq!(blocks[0].fields["content"].as_str().unwrap(), "hmm let me think");
+        assert_eq!(blocks[1].block_type, "text");
+        assert_eq!(blocks[1].fields["content"].as_str().unwrap(), "Hello world");
 
-        s.set_latest_block_text(c1, Role::Assistant, "text", "Replaced", &now, None).unwrap();
-        let blocks = s.list_blocks(c1).unwrap();
-        assert!(matches!(&blocks[1].content, BlockContent::Text { content } if content == "Replaced"));
+        s.set_latest_block_text(c1, Role::Assistant, "text".into(), "Replaced".into(), now, None).await.unwrap();
+        let blocks = s.list_blocks(c1).await.unwrap();
+        assert_eq!(blocks[1].fields["content"].as_str().unwrap(), "Replaced");
     }
 
-    #[test]
-    fn interleaved_thinking_text_blocks() {
+    #[tokio::test]
+    async fn interleaved_thinking_text_blocks() {
         let s = store();
-        let c1 = make_conv(&s, "p1", "model");
+        let c1 = make_conv(&s, "p1", "model").await;
 
-        s.insert_thinking_block(c1, Role::Assistant).unwrap();
-        s.insert_text_block(c1, Role::Assistant, "").unwrap();
-        s.insert_thinking_block(c1, Role::Assistant).unwrap();
-        s.insert_text_block(c1, Role::Assistant, "").unwrap();
+        s.insert_thinking_block(c1, Role::Assistant).await.unwrap();
+        s.insert_text_block(c1, Role::Assistant, "".into()).await.unwrap();
+        s.insert_thinking_block(c1, Role::Assistant).await.unwrap();
+        s.insert_text_block(c1, Role::Assistant, "".into()).await.unwrap();
 
-        let blocks = s.list_blocks(c1).unwrap();
+        let blocks = s.list_blocks(c1).await.unwrap();
         assert_eq!(blocks.len(), 4);
-        assert!(matches!(&blocks[0].content, BlockContent::Thinking { .. }));
-        assert!(matches!(&blocks[1].content, BlockContent::Text { .. }));
-        assert!(matches!(&blocks[2].content, BlockContent::Thinking { .. }));
-        assert!(matches!(&blocks[3].content, BlockContent::Text { .. }));
+        assert_eq!(blocks[0].block_type, "thinking");
+        assert_eq!(blocks[1].block_type, "text");
+        assert_eq!(blocks[2].block_type, "thinking");
+        assert_eq!(blocks[3].block_type, "text");
     }
 
-    #[test]
-    fn fork_conversation_shares_blocks() {
+    #[tokio::test]
+    async fn fork_conversation_shares_blocks() {
         let s = store();
-        let c1 = make_conv(&s, "p1", "gpt-4");
+        let c1 = make_conv(&s, "p1", "gpt-4").await;
 
-        let b1 = s.insert_text_block(c1, Role::User, "hello").unwrap();
-        let b2 = s.insert_text_block(c1, Role::Assistant, "hi").unwrap();
-        let _b3 = s.insert_text_block(c1, Role::User, "how are you").unwrap();
+        let b1 = s.insert_text_block(c1, Role::User, "hello".into()).await.unwrap();
+        let b2 = s.insert_text_block(c1, Role::Assistant, "hi".into()).await.unwrap();
+        s.insert_text_block(c1, Role::User, "how are you".into()).await.unwrap();
 
-        let c2 = s.fork_conversation(c1, b2, None, None, None, None).unwrap();
-        let fork = s.find_conversation(c2).unwrap().unwrap();
+        let c2 = s.fork_conversation(c1, b2, None, None, None, None).await.unwrap();
+        let fork = s.find_conversation(c2).await.unwrap().unwrap();
         assert_eq!(fork.parent_id, Some(c1));
 
-        let fork_blocks = s.list_blocks(c2).unwrap();
+        let fork_blocks = s.list_blocks(c2).await.unwrap();
         assert_eq!(fork_blocks.len(), 2);
         assert_eq!(fork_blocks[0].id, b1);
         assert_eq!(fork_blocks[1].id, b2);
 
-        assert_eq!(s.list_blocks(c1).unwrap().len(), 3);
+        assert_eq!(s.list_blocks(c1).await.unwrap().len(), 3);
     }
 
-    #[test]
-    fn branch_points() {
+    #[tokio::test]
+    async fn branch_points() {
         let s = store();
-        let c1 = make_conv(&s, "p1", "model");
+        let c1 = make_conv(&s, "p1", "model").await;
 
-        let _b1 = s.insert_text_block(c1, Role::User, "hello").unwrap();
-        let b2 = s.insert_text_block(c1, Role::Assistant, "hi").unwrap();
-        let b3 = s.insert_text_block(c1, Role::User, "how are you").unwrap();
+        s.insert_text_block(c1, Role::User, "hello".into()).await.unwrap();
+        let b2 = s.insert_text_block(c1, Role::Assistant, "hi".into()).await.unwrap();
+        let b3 = s.insert_text_block(c1, Role::User, "how are you".into()).await.unwrap();
 
-        let _fork_a = s.fork_conversation(c1, b2, None, None, None, None).unwrap();
-        let _fork_b = s.fork_conversation(c1, b2, None, None, None, None).unwrap();
-        let _fork_c = s.fork_conversation(c1, b3, None, None, None, None).unwrap();
+        s.fork_conversation(c1, b2, None, None, None, None).await.unwrap();
+        s.fork_conversation(c1, b2, None, None, None, None).await.unwrap();
+        s.fork_conversation(c1, b3, None, None, None, None).await.unwrap();
 
-        let mut bps = s.branch_points(c1).unwrap();
+        let mut bps = s.branch_points(c1).await.unwrap();
         assert_eq!(bps.len(), 2);
         bps.sort_by_key(|bp| bp.block_id);
         assert_eq!(bps[0].block_id, b2);
@@ -381,55 +496,55 @@ mod tests {
         assert_eq!(bps[1].branch_count, 1);
     }
 
-    #[test]
-    fn gc_orphan_blocks() {
+    #[tokio::test]
+    async fn gc_orphan_blocks() {
         let s = store();
-        let c1 = make_conv(&s, "p1", "model");
-        s.insert_text_block(c1, Role::User, "hello").unwrap();
-        s.insert_text_block(c1, Role::Assistant, "hi").unwrap();
+        let c1 = make_conv(&s, "p1", "model").await;
+        s.insert_text_block(c1, Role::User, "hello".into()).await.unwrap();
+        s.insert_text_block(c1, Role::Assistant, "hi".into()).await.unwrap();
 
-        s.delete_conversation(c1).unwrap();
-        let cleaned = s.gc_orphan_blocks().unwrap();
+        s.delete_conversation(c1).await.unwrap();
+        let cleaned = s.gc_orphan_blocks().await.unwrap();
         assert_eq!(cleaned, 2);
     }
 
-    #[test]
-    fn drafts_save_load_delete() {
+    #[tokio::test]
+    async fn drafts_save_load_delete() {
         let s = store();
-        let c1 = make_conv(&s, "p1", "model");
+        let c1 = make_conv(&s, "p1", "model").await;
 
-        assert!(s.load_draft(c1).unwrap().is_empty());
+        assert!(s.load_draft(c1).await.unwrap().is_empty());
 
-        s.save_draft(c1, &[
+        s.save_draft(c1, vec![
             InputBlock::Text { content: "hello world".into() },
-        ]).unwrap();
+        ]).await.unwrap();
 
-        let blocks = s.load_draft(c1).unwrap();
+        let blocks = s.load_draft(c1).await.unwrap();
         assert_eq!(blocks.len(), 1);
         match &blocks[0] {
             DraftBlock::Text { content } => assert_eq!(content, "hello world"),
             _ => panic!("expected text block"),
         }
 
-        s.save_draft(c1, &[
+        s.save_draft(c1, vec![
             InputBlock::Text { content: "updated".into() },
             InputBlock::Text { content: "second block".into() },
-        ]).unwrap();
+        ]).await.unwrap();
 
-        let blocks = s.load_draft(c1).unwrap();
+        let blocks = s.load_draft(c1).await.unwrap();
         assert_eq!(blocks.len(), 2);
 
-        s.delete_draft(c1).unwrap();
-        assert!(s.load_draft(c1).unwrap().is_empty());
+        s.delete_draft(c1).await.unwrap();
+        assert!(s.load_draft(c1).await.unwrap().is_empty());
     }
 
-    #[test]
-    fn draft_quote_resolves_text() {
+    #[tokio::test]
+    async fn draft_quote_resolves_text() {
         let s = store();
-        let c1 = make_conv(&s, "p1", "model");
-        let b1 = s.insert_text_block(c1, Role::Assistant, "The quick brown fox jumps over the lazy dog").unwrap();
+        let c1 = make_conv(&s, "p1", "model").await;
+        let b1 = s.insert_text_block(c1, Role::Assistant, "The quick brown fox jumps over the lazy dog".into()).await.unwrap();
 
-        s.save_draft(c1, &[
+        s.save_draft(c1, vec![
             InputBlock::Quote {
                 start_block_id: b1,
                 start_pos: 4,
@@ -437,9 +552,9 @@ mod tests {
                 end_pos: 19,
             },
             InputBlock::Text { content: "I agree with this".into() },
-        ]).unwrap();
+        ]).await.unwrap();
 
-        let blocks = s.load_draft(c1).unwrap();
+        let blocks = s.load_draft(c1).await.unwrap();
         assert_eq!(blocks.len(), 2);
         match &blocks[0] {
             DraftBlock::Quote { text, start_block_id, .. } => {
@@ -450,13 +565,13 @@ mod tests {
         }
     }
 
-    #[test]
-    fn promote_draft_creates_blocks() {
+    #[tokio::test]
+    async fn promote_draft_creates_blocks() {
         let s = store();
-        let c1 = make_conv(&s, "p1", "model");
-        let b1 = s.insert_text_block(c1, Role::Assistant, "some text to quote").unwrap();
+        let c1 = make_conv(&s, "p1", "model").await;
+        let b1 = s.insert_text_block(c1, Role::Assistant, "some text to quote".into()).await.unwrap();
 
-        s.save_draft(c1, &[
+        s.save_draft(c1, vec![
             InputBlock::Text { content: "promoted text".into() },
             InputBlock::Quote {
                 start_block_id: b1,
@@ -464,52 +579,53 @@ mod tests {
                 end_block_id: b1,
                 end_pos: 9,
             },
-        ]).unwrap();
+        ]).await.unwrap();
 
-        let new_ids = s.promote_draft(c1).unwrap();
+        let new_ids = s.promote_draft(c1).await.unwrap();
         assert_eq!(new_ids.len(), 2);
 
-        let blocks = s.list_blocks(c1).unwrap();
-        // 1 assistant block + 2 promoted user blocks
+        let blocks = s.list_blocks(c1).await.unwrap();
         assert_eq!(blocks.len(), 3);
         assert_eq!(blocks[0].role, Role::Assistant);
         assert_eq!(blocks[1].role, Role::User);
-        assert!(matches!(&blocks[1].content, BlockContent::Text { content } if content == "promoted text"));
+        assert_eq!(blocks[1].block_type, "text");
+        assert_eq!(blocks[1].fields["content"].as_str().unwrap(), "promoted text");
         assert_eq!(blocks[2].role, Role::User);
-        assert!(matches!(&blocks[2].content, BlockContent::Quote { text, .. } if text == "some text"));
+        assert_eq!(blocks[2].block_type, "quote");
+        assert_eq!(blocks[2].fields["text"].as_str().unwrap(), "some text");
 
-        assert!(s.load_draft(c1).unwrap().is_empty());
+        assert!(s.load_draft(c1).await.unwrap().is_empty());
     }
 
-    #[test]
-    fn promote_draft_fails_without_draft() {
+    #[tokio::test]
+    async fn promote_draft_fails_without_draft() {
         let s = store();
-        let c1 = make_conv(&s, "p1", "model");
-        assert!(s.promote_draft(c1).is_err());
+        let c1 = make_conv(&s, "p1", "model").await;
+        assert!(s.promote_draft(c1).await.is_err());
     }
 
-    #[test]
-    fn draft_deleted_on_conversation_delete() {
+    #[tokio::test]
+    async fn draft_deleted_on_conversation_delete() {
         let s = store();
-        let c1 = make_conv(&s, "p1", "model");
+        let c1 = make_conv(&s, "p1", "model").await;
 
-        s.save_draft(c1, &[
+        s.save_draft(c1, vec![
             InputBlock::Text { content: "draft content".into() },
-        ]).unwrap();
-        assert_eq!(s.load_draft(c1).unwrap().len(), 1);
+        ]).await.unwrap();
+        assert_eq!(s.load_draft(c1).await.unwrap().len(), 1);
 
-        s.delete_conversation(c1).unwrap();
-        assert!(s.load_draft(c1).unwrap().is_empty());
+        s.delete_conversation(c1).await.unwrap();
+        assert!(s.load_draft(c1).await.unwrap().is_empty());
     }
 
-    #[test]
-    fn resolve_model_idempotent() {
+    #[tokio::test]
+    async fn resolve_model_idempotent() {
         let s = store();
-        let id1 = s.resolve_model("p1", "gpt-4", "GPT-4", "OpenAI").unwrap();
-        let id2 = s.resolve_model("p1", "gpt-4", "GPT-4", "OpenAI").unwrap();
+        let id1 = s.resolve_model("p1".into(), "gpt-4".into(), "GPT-4".into(), "OpenAI".into()).await.unwrap();
+        let id2 = s.resolve_model("p1".into(), "gpt-4".into(), "GPT-4".into(), "OpenAI".into()).await.unwrap();
         assert_eq!(id1, id2);
 
-        let id3 = s.resolve_model("p2", "gpt-4", "GPT-4", "OpenAI").unwrap();
+        let id3 = s.resolve_model("p2".into(), "gpt-4".into(), "GPT-4".into(), "OpenAI".into()).await.unwrap();
         assert_ne!(id1, id3);
     }
 }

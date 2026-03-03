@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 // --- Conversation ---
 
@@ -59,60 +60,44 @@ impl Role {
 
 /// A block is the primary conversational unit. Each block carries its own
 /// role and belongs to one or more conversations via the junction table.
-#[derive(Debug, Clone, Serialize)]
+/// The `block_type` field is the DB block_type string (text, streaming,
+/// quote, code, tool_call, tool_result, thinking, status).
+/// The `fields` map carries the type-specific payload — serialized flat
+/// alongside id/role/block_type/created_at.
+#[derive(Debug, Clone)]
 pub struct Block {
     pub id: i64,
     pub role: Role,
+    pub block_type: String,
     pub created_at: String,
-    #[serde(flatten)]
-    pub content: BlockContent,
+    pub fields: serde_json::Map<String, Value>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum BlockContent {
-    Text {
-        content: String,
-    },
-    Quote {
-        start_block_id: i64,
-        start_pos: i64,
-        end_block_id: i64,
-        end_pos: i64,
-        text: String,
-    },
-    Code {
-        language: Option<String>,
-        content: String,
-    },
-    ToolCall {
-        tool_call_id: String,
-        name: String,
-        input: String,
-    },
-    ToolResult {
-        tool_call_id: String,
-        content: String,
-    },
-    Thinking {
-        title: Option<String>,
-        content: String,
-    },
-    Status {
-        status: String,
-        subtitle: Option<String>,
-    },
+impl Serialize for Block {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("id", &self.id)?;
+        map.serialize_entry("role", &self.role)?;
+        map.serialize_entry("type", &self.block_type)?;
+        map.serialize_entry("created_at", &self.created_at)?;
+        for (k, v) in &self.fields {
+            map.serialize_entry(k, v)?;
+        }
+        map.end()
+    }
 }
 
 /// Concatenate text content from a slice of blocks.
 pub fn text_content(blocks: &[Block]) -> String {
     let mut out = String::new();
     for block in blocks {
-        match &block.content {
-            BlockContent::Text { content, .. } => out.push_str(content),
-            BlockContent::Code { content, .. } => out.push_str(content),
-            BlockContent::Thinking { content, .. } => out.push_str(content),
-            BlockContent::ToolResult { content, .. } => out.push_str(content),
+        match block.block_type.as_str() {
+            "text" | "streaming" | "code" | "thinking" | "tool_result" => {
+                if let Some(Value::String(s)) = block.fields.get("content") {
+                    out.push_str(s);
+                }
+            }
             _ => {}
         }
     }

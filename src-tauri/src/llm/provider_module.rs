@@ -1,10 +1,8 @@
 use std::future::Future;
 use std::pin::Pin;
 
-use rusqlite::Connection;
 use serde_json::Value;
 
-use crate::chat::Block;
 use crate::store::StoreError;
 
 use super::types::{EventStream, LlmError, ModelInfo, ToolDefinition};
@@ -14,9 +12,8 @@ use super::types::{EventStream, LlmError, ModelInfo, ToolDefinition};
 pub struct StreamContext {
     pub config: Value,
     pub conversation_id: i64,
-    pub blocks: Vec<Block>,
+    pub blocks: Vec<crate::chat::Block>,
     pub model: String,
-    pub session_id: Option<String>,
     pub tools: Vec<ToolDefinition>,
 }
 
@@ -24,7 +21,6 @@ pub struct StreamContext {
 /// provider-side state that the caller should persist (e.g., new session ID).
 pub struct StreamOutput {
     pub events: EventStream,
-    pub session_id: Option<String>,
 }
 
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -38,13 +34,13 @@ pub fn mask_secret(s: &str) -> String {
     }
 }
 
-/// A self-contained provider module that owns its storage, config schema,
+/// A self-contained provider module that owns its domain store, config schema,
 /// and LLM interaction logic. Each provider type (Anthropic, OpenAI,
 /// OpenRouter, Claude Code) implements this trait.
 ///
 /// Design principles:
-/// - Sync methods receive `&Connection` (caller holds the MutexGuard briefly)
-/// - Async methods receive owned data (no DB reference across await points)
+/// - Each provider owns a domain-specific store (e.g., `ClaudeCodeStore`)
+/// - All DB access is async through domain store channels — no `&Connection`
 /// - Object-safe via boxed futures
 pub trait ProviderModule: Send + Sync {
     // --- Identity ---
@@ -53,26 +49,20 @@ pub trait ProviderModule: Send + Sync {
     fn display_name(&self) -> &'static str;
     fn description(&self) -> &'static str;
 
-    // --- Storage lifecycle ---
-
-    /// Called once on app startup. Provider creates its own config tables.
-    fn initialize_storage(&self, conn: &Connection) -> Result<(), StoreError>;
-
     // --- Instance CRUD ---
 
     /// Read provider-specific config for an instance.
-    fn get_config(&self, conn: &Connection, provider_id: &str) -> Result<Value, StoreError>;
+    fn get_config(&self, provider_id: String) -> BoxFuture<'_, Result<Option<Value>, StoreError>>;
 
     /// Write provider-specific config for an instance (upsert).
     fn save_config(
         &self,
-        conn: &Connection,
-        provider_id: &str,
+        provider_id: String,
         config: Value,
-    ) -> Result<(), StoreError>;
+    ) -> BoxFuture<'_, Result<(), StoreError>>;
 
     /// Remove provider-specific config for an instance.
-    fn delete_config(&self, conn: &Connection, provider_id: &str) -> Result<(), StoreError>;
+    fn delete_config(&self, provider_id: String) -> BoxFuture<'_, Result<(), StoreError>>;
 
     // --- LLM operations ---
 
@@ -94,10 +84,7 @@ pub trait ProviderModule: Send + Sync {
     // --- Display ---
 
     /// Short subtitle shown in the provider list (e.g., masked API key, CLI path).
-    fn summary(&self, conn: &Connection, provider_id: &str) -> Result<Option<String>, StoreError> {
-        let _ = (conn, provider_id);
-        Ok(None)
-    }
+    fn summary(&self, provider_id: String) -> BoxFuture<'_, Result<Option<String>, StoreError>>;
 
     // --- Environment probe (optional) ---
 
@@ -125,8 +112,6 @@ pub trait ProviderModule: Send + Sync {
     /// Called once at app startup for each existing provider instance.
     /// Providers that need async initialization (e.g., `nix build` to resolve
     /// a fresh binary) override this. Returns the (potentially updated) config.
-    /// On failure the caller keeps the existing config — implementations should
-    /// log warnings internally rather than returning hard errors.
     fn startup_init(&self, config: Value) -> BoxFuture<'_, Result<Value, LlmError>> {
         Box::pin(async move { Ok(config) })
     }
@@ -134,17 +119,11 @@ pub trait ProviderModule: Send + Sync {
     // --- Interrupt (optional) ---
 
     /// Whether this provider supports graceful interrupt of a running stream.
-    /// When true, the frontend shows a stop button and `interrupt()` sends
-    /// a provider-specific signal (e.g., CC stdin control_cancel_request).
-    /// The stream is expected to wind down naturally after the signal.
     fn supports_interrupt(&self) -> bool {
         false
     }
 
-    /// Signal a running stream to stop gracefully. The provider sends whatever
-    /// protocol-specific message is needed; the stream should end on its own
-    /// after receiving the signal. The caller must NOT hard-abort the task —
-    /// wait for the stream to terminate naturally.
+    /// Signal a running stream to stop gracefully.
     fn interrupt(&self, conversation_id: i64) -> BoxFuture<'_, Result<(), LlmError>> {
         let _ = conversation_id;
         Box::pin(async { Ok(()) })

@@ -186,8 +186,10 @@ export type Block = BlockBase & (
   | { type: 'code'; language: string | null; content: string }
   | { type: 'tool_call'; tool_call_id: string; name: string; input: string }
   | { type: 'tool_result'; tool_call_id: string; content: string }
-  | { type: 'thinking'; title: string | null; content: string }
+  | { type: 'thinking'; content: string }
+  | { type: 'streaming_thinking'; content: string }
   | { type: 'status'; status: string; subtitle: string | null }
+  | { type: 'streaming'; content: string }
 )
 
 /** A visual grouping of contiguous blocks sharing the same role. */

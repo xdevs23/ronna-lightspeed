@@ -38,7 +38,6 @@ pub(super) struct ProcessEntry {
     /// Stdout line receiver. `None` when a turn is in progress (taken by TurnStream).
     pub line_rx: Option<mpsc::UnboundedReceiver<String>>,
     pub last_activity: tokio::time::Instant,
-    pub session_id: String,
     pub model: String,
     /// Set to false by the stdout reader task when the process exits.
     pub alive: Arc<AtomicBool>,
@@ -51,7 +50,6 @@ pub(super) struct ProcessEntry {
 pub(super) struct AcquiredProcess {
     pub stdin: Arc<tokio::sync::Mutex<tokio::process::ChildStdin>>,
     pub line_rx: mpsc::UnboundedReceiver<String>,
-    pub session_id: String,
     pub sent_block_id: i64,
 }
 
@@ -113,7 +111,6 @@ impl ProcessPool {
         Some(AcquiredProcess {
             stdin: entry.stdin.clone(),
             line_rx: rx,
-            session_id: entry.session_id.clone(),
             sent_block_id: entry.sent_block_id,
         })
     }

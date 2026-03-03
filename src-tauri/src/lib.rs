@@ -6,6 +6,7 @@ pub mod actions;
 pub mod agent;
 pub mod chat;
 pub mod context;
+pub mod deferred;
 pub mod lattice;
 pub mod llm;
 pub mod project;
@@ -24,6 +25,7 @@ use chat::{
     Block, BranchPoint, Conversation, DraftBlock,
     InputBlock, ModelEntry,
 };
+use deferred::Deferred;
 use llm::ProviderRegistry;
 use platform::Platform;
 use project::tracked::TrackedProject;
@@ -53,8 +55,9 @@ fn show_window_controls() -> bool {
 #[tauri::command]
 async fn probe_provider(
     type_id: String,
-    registry: tauri::State<'_, ProviderRegistry>,
+    registry: tauri::State<'_, Deferred<ProviderRegistry>>,
 ) -> Result<serde_json::Value, String> {
+    let registry = registry.get().await;
     let module = registry
         .get(&type_id)
         .ok_or_else(|| format!("unknown provider type: {type_id}"))?;
@@ -70,38 +73,38 @@ struct ProviderInstanceRow {
 }
 
 #[tauri::command]
-fn list_provider_instances(
+async fn list_provider_instances(
     store: tauri::State<'_, Store>,
-    registry: tauri::State<'_, ProviderRegistry>,
+    registry: tauri::State<'_, Deferred<ProviderRegistry>>,
 ) -> Result<Vec<ProviderInstanceRow>, String> {
-    let instances = store.list_provider_instances().map_err(|e| e.to_string())?;
+    let registry = registry.get().await;
+    let instances = store.list_provider_instances().await.map_err(|e| e.to_string())?;
 
-    let rows = store.with_conn(|conn| {
-        Ok(instances
-            .into_iter()
-            .map(|inst| {
-                let subtitle = registry
-                    .get(&inst.provider_type)
-                    .and_then(|m| m.summary(conn, &inst.id).ok().flatten());
-                ProviderInstanceRow {
-                    instance: inst,
-                    subtitle,
-                }
-            })
-            .collect())
-    }).map_err(|e: store::StoreError| e.to_string())?;
+    let mut rows = Vec::new();
+    for inst in instances {
+        let subtitle = match registry.get(&inst.provider_type) {
+            Some(m) => m.summary(inst.id.clone()).await.ok().flatten(),
+            None => None,
+        };
+        rows.push(ProviderInstanceRow {
+            instance: inst,
+            subtitle,
+        });
+    }
 
     Ok(rows)
 }
 
 #[tauri::command]
-fn get_provider_config(
+async fn get_provider_config(
     provider_id: String,
     store: tauri::State<'_, Store>,
-    registry: tauri::State<'_, ProviderRegistry>,
+    registry: tauri::State<'_, Deferred<ProviderRegistry>>,
 ) -> Result<serde_json::Value, String> {
+    let registry = registry.get().await;
     let instance = store
-        .find_provider_instance(&provider_id)
+        .find_provider_instance(provider_id.clone())
+        .await
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("provider {provider_id} not found"))?;
 
@@ -109,52 +112,69 @@ fn get_provider_config(
         .get(&instance.provider_type)
         .ok_or_else(|| format!("unknown provider type: {}", instance.provider_type))?;
 
-    store.with_conn(|conn| module.get_config(conn, &provider_id))
-        .map_err(|e| e.to_string())
+    let config = module.get_config(provider_id).await
+        .map_err(|e| e.to_string())?;
+    config.ok_or_else(|| "provider config not found".to_string())
 }
 
 #[tauri::command]
-fn save_provider_instance(
+async fn save_provider_instance(
     id: String,
     type_id: String,
     name: String,
     config: serde_json::Value,
     store: tauri::State<'_, Store>,
-    registry: tauri::State<'_, ProviderRegistry>,
+    registry: tauri::State<'_, Deferred<ProviderRegistry>>,
 ) -> Result<(), String> {
+    tracing::info!(id, type_id, name, "save_provider_instance: awaiting registry");
+    let registry = registry.get().await;
+    tracing::info!("save_provider_instance: registry acquired");
+
     let module = registry
         .get(&type_id)
         .ok_or_else(|| format!("unknown provider type: {type_id}"))?;
+    tracing::info!("save_provider_instance: module found");
 
     store
-        .save_provider_instance(&ProviderInstance {
+        .save_provider_instance(ProviderInstance {
             id: id.clone(),
             provider_type: type_id,
             name,
         })
+        .await
         .map_err(|e| e.to_string())?;
+    tracing::info!("save_provider_instance: instance saved");
 
-    store.with_conn(|conn| module.save_config(conn, &id, config))
-        .map_err(|e| e.to_string())
+    tracing::info!(config = %config, "save_provider_instance: saving config");
+    module.save_config(id, config).await
+        .map_err(|e| {
+            tracing::error!(error = %e, "save_provider_instance: save_config failed");
+            e.to_string()
+        })?;
+    tracing::info!("save_provider_instance: config saved");
+    Ok(())
 }
 
 #[tauri::command]
-fn delete_provider_instance(
+async fn delete_provider_instance(
     provider_id: String,
     store: tauri::State<'_, Store>,
-    registry: tauri::State<'_, ProviderRegistry>,
+    registry: tauri::State<'_, Deferred<ProviderRegistry>>,
 ) -> Result<(), String> {
+    let registry = registry.get().await;
     let instance = store
-        .find_provider_instance(&provider_id)
+        .find_provider_instance(provider_id.clone())
+        .await
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("provider {provider_id} not found"))?;
 
     if let Some(module) = registry.get(&instance.provider_type) {
-        let _ = store.with_conn(|conn| module.delete_config(conn, &provider_id));
+        let _ = module.delete_config(provider_id.clone()).await;
     }
 
     store
-        .delete_provider_instance(&provider_id)
+        .delete_provider_instance(provider_id)
+        .await
         .map_err(|e| e.to_string())
 }
 
@@ -162,10 +182,12 @@ fn delete_provider_instance(
 async fn list_models(
     provider_id: String,
     store: tauri::State<'_, Store>,
-    registry: tauri::State<'_, ProviderRegistry>,
+    registry: tauri::State<'_, Deferred<ProviderRegistry>>,
 ) -> Result<Vec<llm::types::ModelInfo>, String> {
+    let registry = registry.get().await;
     let instance = store
-        .find_provider_instance(&provider_id)
+        .find_provider_instance(provider_id.clone())
+        .await
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("provider {provider_id} not found"))?;
 
@@ -173,8 +195,9 @@ async fn list_models(
         .get(&instance.provider_type)
         .ok_or_else(|| format!("unknown provider type: {}", instance.provider_type))?;
 
-    let config = store.with_conn(|conn| module.get_config(conn, &provider_id))
-        .map_err(|e| e.to_string())?;
+    let config = module.get_config(provider_id.clone()).await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("provider {provider_id} config not found"))?;
 
     module.list_models(config).await.map_err(|e| {
         tracing::warn!(provider_id, error = %e, "list_models failed");
@@ -185,9 +208,10 @@ async fn list_models(
 #[tauri::command]
 async fn list_all_models(
     store: tauri::State<'_, Store>,
-    registry: tauri::State<'_, ProviderRegistry>,
+    registry: tauri::State<'_, Deferred<ProviderRegistry>>,
 ) -> Result<Vec<ModelEntry>, String> {
-    let instances = store.list_provider_instances().map_err(|e| e.to_string())?;
+    let registry = registry.get().await;
+    let instances = store.list_provider_instances().await.map_err(|e| e.to_string())?;
 
     let mut all_models = Vec::new();
 
@@ -197,9 +221,9 @@ async fn list_all_models(
             None => continue,
         };
 
-        let config = match store.with_conn(|conn| module.get_config(conn, &inst.id)) {
-            Ok(c) => c,
-            Err(_) => continue,
+        let config = match module.get_config(inst.id.clone()).await {
+            Ok(Some(c)) => c,
+            _ => continue,
         };
 
         match module.list_models(config).await {
@@ -233,10 +257,12 @@ async fn provider_preflight(
     provider_id: String,
     on_progress: tauri::ipc::Channel<String>,
     store: tauri::State<'_, Store>,
-    registry: tauri::State<'_, ProviderRegistry>,
+    registry: tauri::State<'_, Deferred<ProviderRegistry>>,
 ) -> Result<(), String> {
+    let registry = registry.get().await;
     let instance = store
-        .find_provider_instance(&provider_id)
+        .find_provider_instance(provider_id.clone())
+        .await
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("provider {provider_id} not found"))?;
 
@@ -244,8 +270,9 @@ async fn provider_preflight(
         .get(&instance.provider_type)
         .ok_or_else(|| format!("unknown provider type: {}", instance.provider_type))?;
 
-    let config = store.with_conn(|conn| module.get_config(conn, &provider_id))
-        .map_err(|e| e.to_string())?;
+    let config = module.get_config(provider_id.clone()).await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("provider {provider_id} config not found"))?;
 
     let channel = on_progress.clone();
     let progress: Box<dyn Fn(String) + Send + Sync> = Box::new(move |msg| {
@@ -257,44 +284,44 @@ async fn provider_preflight(
         .await
         .map_err(|e| e.to_string())?;
 
-    store.with_conn(|conn| module.save_config(conn, &provider_id, updated_config))
+    module.save_config(provider_id, updated_config).await
         .map_err(|e| e.to_string())?;
 
     Ok(())
 }
 
 #[tauri::command]
-fn recent_models(
+async fn recent_models(
     limit: usize,
     store: tauri::State<'_, Store>,
 ) -> Result<Vec<ModelEntry>, String> {
-    store.recent_models(limit).map_err(|e| e.to_string())
+    store.recent_models(limit).await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn frequent_models(
+async fn frequent_models(
     limit: usize,
     exclude_ids: Vec<i64>,
     store: tauri::State<'_, Store>,
 ) -> Result<Vec<ModelEntry>, String> {
-    store.frequent_models(limit, &exclude_ids).map_err(|e| e.to_string())
+    store.frequent_models(limit, exclude_ids).await.map_err(|e| e.to_string())
 }
 
 // --- Project commands ---
 
 #[tauri::command]
-fn list_projects(store: tauri::State<'_, Store>) -> Result<Vec<TrackedProject>, String> {
-    store.list_projects().map_err(|e| e.to_string())
+async fn list_projects(store: tauri::State<'_, Store>) -> Result<Vec<TrackedProject>, String> {
+    store.list_projects().await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn add_project(project: TrackedProject, store: tauri::State<'_, Store>) -> Result<(), String> {
-    store.add_project(&project).map_err(|e| e.to_string())
+async fn add_project(project: TrackedProject, store: tauri::State<'_, Store>) -> Result<(), String> {
+    store.add_project(project).await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn untrack_project(project_id: String, store: tauri::State<'_, Store>) -> Result<(), String> {
-    store.untrack_project(&project_id).map_err(|e| e.to_string())
+async fn untrack_project(project_id: String, store: tauri::State<'_, Store>) -> Result<(), String> {
+    store.untrack_project(project_id).await.map_err(|e| e.to_string())
 }
 
 // --- Session commands ---
@@ -303,8 +330,9 @@ fn untrack_project(project_id: String, store: tauri::State<'_, Store>) -> Result
 async fn create_session(
     project_path: String,
     store: tauri::State<'_, Store>,
-    manager: tauri::State<'_, SessionManager>,
+    manager: tauri::State<'_, Deferred<SessionManager>>,
 ) -> Result<String, String> {
+    let manager = manager.get().await;
     let config = session::types::SessionConfig {
         project_path: project_path.into(),
     };
@@ -324,8 +352,9 @@ async fn start_session(
     profile_id: String,
     branch: Option<String>,
     store: tauri::State<'_, Store>,
-    manager: tauri::State<'_, SessionManager>,
+    manager: tauri::State<'_, Deferred<SessionManager>>,
 ) -> Result<(), String> {
+    let manager = manager.get().await;
     let uuid = uuid::Uuid::parse_str(&session_id).map_err(|e| e.to_string())?;
     let id = session::types::SessionId(uuid);
 
@@ -349,8 +378,9 @@ async fn start_session(
 
 #[tauri::command]
 async fn list_sessions(
-    manager: tauri::State<'_, SessionManager>,
+    manager: tauri::State<'_, Deferred<SessionManager>>,
 ) -> Result<Vec<SessionInfo>, String> {
+    let manager = manager.get().await;
     Ok(manager.list().await)
 }
 
@@ -358,8 +388,9 @@ async fn list_sessions(
 async fn destroy_session(
     session_id: String,
     store: tauri::State<'_, Store>,
-    manager: tauri::State<'_, SessionManager>,
+    manager: tauri::State<'_, Deferred<SessionManager>>,
 ) -> Result<(), String> {
+    let manager = manager.get().await;
     let uuid = uuid::Uuid::parse_str(&session_id).map_err(|e| e.to_string())?;
     let id = session::types::SessionId(uuid);
     manager.destroy(&id, &store).await?;
@@ -369,7 +400,7 @@ async fn destroy_session(
 // --- Chat commands ---
 
 #[tauri::command]
-fn create_conversation(
+async fn create_conversation(
     provider_id: String,
     external_id: String,
     display_name: String,
@@ -377,61 +408,66 @@ fn create_conversation(
     store: tauri::State<'_, Store>,
 ) -> Result<Conversation, String> {
     let id = store
-        .create_conversation(&provider_id, &external_id, &display_name, &vendor)
+        .create_conversation(provider_id, external_id, display_name, vendor)
+        .await
         .map_err(|e| e.to_string())?;
 
     store
         .find_conversation(id)
+        .await
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "conversation not found after creation".into())
 }
 
 #[tauri::command]
-fn list_conversations(store: tauri::State<'_, Store>) -> Result<Vec<Conversation>, String> {
-    store.list_conversations().map_err(|e| e.to_string())
+async fn list_conversations(store: tauri::State<'_, Store>) -> Result<Vec<Conversation>, String> {
+    store.list_conversations().await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn delete_conversation(
+async fn delete_conversation(
     conversation_id: i64,
     store: tauri::State<'_, Store>,
 ) -> Result<(), String> {
     store
         .delete_conversation(conversation_id)
+        .await
         .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn list_blocks(
+async fn list_blocks(
     conversation_id: i64,
     store: tauri::State<'_, Store>,
 ) -> Result<Vec<Block>, String> {
     store
         .list_blocks(conversation_id)
+        .await
         .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn render_conversation(
+async fn render_conversation(
     conversation_id: i64,
     store: tauri::State<'_, Store>,
 ) -> Result<String, String> {
-    let blocks = store.list_blocks(conversation_id).map_err(|e| e.to_string())?;
+    let blocks = store.list_blocks(conversation_id).await.map_err(|e| e.to_string())?;
     Ok(llm::render::render_conversation(&blocks))
 }
 
 #[tauri::command]
-fn find_block(
+async fn find_block(
     block_id: i64,
     store: tauri::State<'_, Store>,
 ) -> Result<Option<Block>, String> {
     store
         .find_block(block_id)
+        .await
         .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn fork_conversation(
+async fn fork_conversation(
     conversation_id: i64,
     block_id: i64,
     provider_id: Option<String>,
@@ -444,57 +480,63 @@ fn fork_conversation(
         .fork_conversation(
             conversation_id,
             block_id,
-            provider_id.as_deref(),
-            external_id.as_deref(),
-            display_name.as_deref(),
-            vendor.as_deref(),
+            provider_id,
+            external_id,
+            display_name,
+            vendor,
         )
+        .await
         .map_err(|e| e.to_string())?;
 
     store
         .find_conversation(fork_id)
+        .await
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "forked conversation not found after creation".into())
 }
 
 #[tauri::command]
-fn unlink_conversation(
+async fn unlink_conversation(
     conversation_id: i64,
     store: tauri::State<'_, Store>,
 ) -> Result<(), String> {
     store
         .unlink_conversation(conversation_id)
+        .await
         .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn list_branch_points(
+async fn list_branch_points(
     conversation_id: i64,
     store: tauri::State<'_, Store>,
 ) -> Result<Vec<BranchPoint>, String> {
     store
         .branch_points(conversation_id)
+        .await
         .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn save_draft(
+async fn save_draft(
     conversation_id: i64,
     blocks: Vec<InputBlock>,
     store: tauri::State<'_, Store>,
 ) -> Result<(), String> {
     store
-        .save_draft(conversation_id, &blocks)
+        .save_draft(conversation_id, blocks)
+        .await
         .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn load_draft(
+async fn load_draft(
     conversation_id: i64,
     store: tauri::State<'_, Store>,
 ) -> Result<Vec<DraftBlock>, String> {
     store
         .load_draft(conversation_id)
+        .await
         .map_err(|e| e.to_string())
 }
 
@@ -517,12 +559,15 @@ fn list_branches(project_path: String) -> Result<Vec<String>, String> {
     Ok(branches)
 }
 
-fn build_registry(mcp: std::sync::Arc<runtime::mcp::McpServer>) -> ProviderRegistry {
+async fn build_registry(
+    mcp: std::sync::Arc<runtime::mcp::McpServer>,
+    tx: store::StoreTx,
+) -> ProviderRegistry {
     let mut registry = ProviderRegistry::new();
-    registry.register(Box::new(llm::anthropic::AnthropicModule));
-    registry.register(Box::new(llm::openai::OpenAiModule));
-    registry.register(Box::new(llm::openai::OpenRouterModule));
-    registry.register(Box::new(llm::claude_code::ClaudeCodeModule::new(mcp)));
+    registry.register(Box::new(llm::anthropic::AnthropicModule::new(tx.clone()).await));
+    registry.register(Box::new(llm::openai::OpenAiModule::new(tx.clone()).await));
+    registry.register(Box::new(llm::openai::OpenRouterModule::new(tx.clone()).await));
+    registry.register(Box::new(llm::claude_code::ClaudeCodeModule::new(mcp, tx).await));
     registry
 }
 
@@ -553,8 +598,6 @@ pub fn run() {
             let store =
                 Store::open(&db_path, &config_dir).expect("failed to open database");
 
-            let manager = SessionManager::load(&store);
-
             let bus = std::sync::Arc::new(EventBus::new());
 
             let tool_registry = tools::ToolRegistry::with_builtins();
@@ -563,15 +606,15 @@ pub fn run() {
                 bus.clone(),
             ).expect("failed to bind MCP server");
 
-            let registry = build_registry(mcp_server.clone());
-            store.with_conn(|conn| {
-                registry.initialize_all(conn)?;
-                Ok(())
-            }).expect("failed to initialize provider storage");
+            let deferred_registry = Deferred::<ProviderRegistry>::new();
+            let deferred_manager = Deferred::<SessionManager>::new();
+
+            let registry_handle = deferred_registry.handle();
+            let manager_handle = deferred_manager.handle();
 
             app.manage(store);
-            app.manage(registry);
-            app.manage(manager);
+            app.manage(deferred_registry);
+            app.manage(deferred_manager);
             app.manage(bus);
             app.manage(tool_registry);
             app.manage(mcp_server.clone());
@@ -579,13 +622,26 @@ pub fn run() {
             mcp_server.spawn(mcp_listener);
             turns::spawn_reactor(app.handle().clone());
 
-            // Run async startup init (e.g., nix build for nix_flake providers)
-            // in the background so the window appears immediately.
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let store = handle.state::<Store>();
-                let registry = handle.state::<ProviderRegistry>();
-                registry.startup_init_all(&store).await;
+                let tx = store.tx();
+                let mcp = handle.state::<std::sync::Arc<runtime::mcp::McpServer>>();
+
+                tracing::info!("deferred init: building registry");
+                let registry = build_registry((*mcp).clone(), tx).await;
+                tracing::info!("deferred init: registry built");
+
+                let manager = SessionManager::load(&store).await;
+                tracing::info!("deferred init: session manager loaded");
+
+                registry_handle.set(registry);
+                manager_handle.set(manager);
+                tracing::info!("deferred init: state published");
+
+                let registry = handle.state::<Deferred<ProviderRegistry>>();
+                registry.get().await.startup_init_all(&store).await;
+                tracing::info!("deferred init: startup_init_all done");
             });
 
             Ok(())

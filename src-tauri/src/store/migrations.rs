@@ -38,34 +38,6 @@ const MIGRATIONS: &[&str] = &[
         created_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
 
-    -- Per-provider config tables
-    CREATE TABLE IF NOT EXISTS provider_anthropic (
-        provider_id TEXT PRIMARY KEY REFERENCES provider_instances(id) ON DELETE CASCADE,
-        api_key     TEXT NOT NULL,
-        base_url    TEXT
-    );
-
-    CREATE TABLE IF NOT EXISTS provider_openai (
-        provider_id TEXT PRIMARY KEY REFERENCES provider_instances(id) ON DELETE CASCADE,
-        api_key     TEXT NOT NULL,
-        base_url    TEXT
-    );
-
-    CREATE TABLE IF NOT EXISTS provider_openrouter (
-        provider_id TEXT PRIMARY KEY REFERENCES provider_instances(id) ON DELETE CASCADE,
-        api_key     TEXT NOT NULL,
-        base_url    TEXT
-    );
-
-    CREATE TABLE IF NOT EXISTS provider_claude_code (
-        provider_id      TEXT PRIMARY KEY REFERENCES provider_instances(id) ON DELETE CASCADE,
-        source           TEXT NOT NULL DEFAULT 'auto_detect',
-        flake_url        TEXT,
-        binary_path      TEXT,
-        use_subscription INTEGER NOT NULL DEFAULT 1,
-        api_key          TEXT
-    );
-
     -- Models: normalized metadata, survives provider delisting
     CREATE TABLE IF NOT EXISTS models (
         id           INTEGER PRIMARY KEY,
@@ -240,14 +212,6 @@ const MIGRATIONS: &[&str] = &[
 
     CREATE INDEX IF NOT EXISTS idx_pending_tool_calls_conversation
         ON pending_tool_calls(conversation_id);
-
-    -- Claude Code session tracking (conversation ↔ CLI session)
-    CREATE TABLE IF NOT EXISTS provider_claude_code_sessions (
-        conversation_id INTEGER PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE,
-        provider_id     TEXT NOT NULL REFERENCES provider_instances(id) ON DELETE CASCADE,
-        session_id      TEXT NOT NULL,
-        created_at      TEXT NOT NULL DEFAULT (datetime('now'))
-    );
     ",
 ];
 

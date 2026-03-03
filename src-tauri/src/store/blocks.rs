@@ -1,6 +1,7 @@
 use rusqlite::Connection;
+use serde_json::Value;
 
-use crate::chat::{Block, BlockContent, Role};
+use crate::chat::{Block, Role};
 
 use super::StoreError;
 
@@ -61,60 +62,84 @@ fn row_to_block(row: &rusqlite::Row<'_>) -> rusqlite::Result<Block> {
     let role = match role_str.as_str() {
         "assistant" => Role::Assistant,
         "system" => Role::System,
+        "tool" => Role::Tool,
         _ => Role::User,
     };
 
-    let content = match block_type.as_str() {
-        "text" => BlockContent::Text {
-            content: row.get::<_, Option<String>>(4)?.unwrap_or_default(),
-        },
-        "quote" => BlockContent::Quote {
-            start_block_id: row.get(5)?,
-            start_pos: row.get(6)?,
-            end_block_id: row.get(7)?,
-            end_pos: row.get(8)?,
-            text: String::new(),
-        },
-        "code" => BlockContent::Code {
-            language: row.get(9)?,
-            content: row.get::<_, Option<String>>(10)?.unwrap_or_default(),
-        },
-        "tool_call" => BlockContent::ToolCall {
-            tool_call_id: row.get::<_, Option<String>>(11)?.unwrap_or_default(),
-            name: row.get::<_, Option<String>>(12)?.unwrap_or_default(),
-            input: row.get::<_, Option<String>>(13)?.unwrap_or_default(),
-        },
-        "tool_result" => BlockContent::ToolResult {
-            tool_call_id: row.get::<_, Option<String>>(14)?.unwrap_or_default(),
-            content: row.get::<_, Option<String>>(15)?.unwrap_or_default(),
-        },
-        "thinking" => BlockContent::Thinking {
-            content: row.get::<_, Option<String>>(16)?.unwrap_or_default(),
-            title: row.get::<_, Option<String>>(17)?,
-        },
-        "status" => BlockContent::Status {
-            status: row.get::<_, Option<String>>(18)?.unwrap_or_default(),
-            subtitle: row.get::<_, Option<String>>(19)?,
-        },
-        _ => BlockContent::Text {
-            content: String::new(),
-        },
-    };
+    let mut fields = serde_json::Map::new();
 
-    Ok(Block { id, role, created_at, content })
+    match block_type.as_str() {
+        "text" | "streaming" => {
+            fields.insert("content".into(), Value::String(
+                row.get::<_, Option<String>>(4)?.unwrap_or_default(),
+            ));
+        }
+        "quote" => {
+            fields.insert("start_block_id".into(), Value::Number(row.get::<_, i64>(5)?.into()));
+            fields.insert("start_pos".into(), Value::Number(row.get::<_, i64>(6)?.into()));
+            fields.insert("end_block_id".into(), Value::Number(row.get::<_, i64>(7)?.into()));
+            fields.insert("end_pos".into(), Value::Number(row.get::<_, i64>(8)?.into()));
+            fields.insert("text".into(), Value::String(String::new()));
+        }
+        "code" => {
+            let lang: Option<String> = row.get(9)?;
+            fields.insert("language".into(), lang.map_or(Value::Null, Value::String));
+            fields.insert("content".into(), Value::String(
+                row.get::<_, Option<String>>(10)?.unwrap_or_default(),
+            ));
+        }
+        "tool_call" => {
+            fields.insert("tool_call_id".into(), Value::String(
+                row.get::<_, Option<String>>(11)?.unwrap_or_default(),
+            ));
+            fields.insert("name".into(), Value::String(
+                row.get::<_, Option<String>>(12)?.unwrap_or_default(),
+            ));
+            fields.insert("input".into(), Value::String(
+                row.get::<_, Option<String>>(13)?.unwrap_or_default(),
+            ));
+        }
+        "tool_result" => {
+            fields.insert("tool_call_id".into(), Value::String(
+                row.get::<_, Option<String>>(14)?.unwrap_or_default(),
+            ));
+            fields.insert("content".into(), Value::String(
+                row.get::<_, Option<String>>(15)?.unwrap_or_default(),
+            ));
+        }
+        "thinking" | "streaming_thinking" => {
+            fields.insert("content".into(), Value::String(
+                row.get::<_, Option<String>>(4)?.unwrap_or_default(),
+            ));
+        }
+        "status" => {
+            fields.insert("status".into(), Value::String(
+                row.get::<_, Option<String>>(18)?.unwrap_or_default(),
+            ));
+            let subtitle: Option<String> = row.get(19)?;
+            fields.insert("subtitle".into(), subtitle.map_or(Value::Null, Value::String));
+        }
+        _ => {
+            fields.insert("content".into(), Value::String(String::new()));
+        }
+    }
+
+    Ok(Block { id, role, block_type, created_at, fields })
 }
 
 fn resolve_quotes(conn: &Connection, mut blocks: Vec<Block>) -> Vec<Block> {
     for block in &mut blocks {
-        if let BlockContent::Quote {
-            start_block_id,
-            start_pos,
-            end_block_id,
-            end_pos,
-            text,
-        } = &mut block.content
-        {
-            *text = resolve_quote_text(conn, *start_block_id, *start_pos, *end_block_id, *end_pos);
+        if block.block_type == "quote" {
+            let start_block_id = block.fields.get("start_block_id")
+                .and_then(|v| v.as_i64()).unwrap_or(0);
+            let start_pos = block.fields.get("start_pos")
+                .and_then(|v| v.as_i64()).unwrap_or(0);
+            let end_block_id = block.fields.get("end_block_id")
+                .and_then(|v| v.as_i64()).unwrap_or(0);
+            let end_pos = block.fields.get("end_pos")
+                .and_then(|v| v.as_i64()).unwrap_or(0);
+            let text = resolve_quote_text(conn, start_block_id, start_pos, end_block_id, end_pos);
+            block.fields.insert("text".into(), Value::String(text));
         }
     }
     blocks

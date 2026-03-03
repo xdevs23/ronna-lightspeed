@@ -1,5 +1,6 @@
 mod parse;
 mod pool;
+pub mod store;
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -9,7 +10,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use futures::stream::{self, StreamExt};
-use rusqlite::{Connection, OptionalExtension};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
@@ -35,11 +35,12 @@ result — wait for the follow-up message.";
 
 // --- Auth status ---
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AuthStatus {
     Authenticated,
     NotAuthenticated,
+    #[default]
     CliNotFound,
 }
 
@@ -221,11 +222,15 @@ fn cli_version(binary: &str) -> Option<String> {
 pub struct ClaudeCodeModule {
     pool: ProcessPool,
     mcp: Arc<crate::runtime::mcp::McpServer>,
+    store: store::ClaudeCodeStore,
 }
 
 impl ClaudeCodeModule {
-    pub fn new(mcp: Arc<crate::runtime::mcp::McpServer>) -> Self {
-        Self { pool: ProcessPool::new(), mcp }
+    pub async fn new(mcp: Arc<crate::runtime::mcp::McpServer>, tx: crate::store::StoreTx) -> Self {
+        let store = store::ClaudeCodeStore::new(tx)
+            .await
+            .expect("claude_code domain migration failed");
+        Self { pool: ProcessPool::new(), mcp, store }
     }
 
     /// Spawn a new Claude Code subprocess with bidirectional stream-json I/O.
@@ -267,9 +272,13 @@ impl ClaudeCodeModule {
             }
         });
 
-        let session_id = ctx.session_id.clone()
+        let existing_session = self.store
+            .get_session(conversation_id)
+            .await
+            .unwrap_or(None);
+        let session_id = existing_session.clone()
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-        let is_resume = ctx.session_id.is_some();
+        let is_resume = existing_session.is_some();
 
         let mcp_tool_names = self.mcp.prefixed_tool_names();
 
@@ -305,10 +314,7 @@ impl ClaudeCodeModule {
         // First system block becomes the system prompt.
         let first_system = ctx.blocks.iter()
             .find(|b| b.role == crate::chat::Role::System)
-            .and_then(|b| match &b.content {
-                crate::chat::BlockContent::Text { content } => Some(content.clone()),
-                _ => None,
-            });
+            .and_then(|b| b.fields.get("content").and_then(|v| v.as_str()).map(String::from));
 
         {
             let mut prompt = first_system.unwrap_or_default();
@@ -378,22 +384,31 @@ impl ClaudeCodeModule {
 
         let stdin_arc = Arc::new(tokio::sync::Mutex::new(stdin));
 
+        let persisted_watermark = if is_resume {
+            self.store.load_sent_block_id(conversation_id).await.unwrap_or(0)
+        } else {
+            0
+        };
+
         self.pool.register(conversation_id, ProcessEntry {
             stdin: stdin_arc.clone(),
             line_rx: None, // taken — returned by TurnStream on drop
             last_activity: tokio::time::Instant::now(),
-            session_id: session_id.clone(),
             model: ctx.model.clone(),
             alive,
-            sent_block_id: 0,
+            sent_block_id: persisted_watermark,
             _child: child,
         });
+
+        if !is_resume {
+            self.store.save_session(conversation_id, session_id.clone()).await
+                .map_err(|e| LlmError::Config(format!("failed to persist session: {e}")))?;
+        }
 
         Ok(AcquiredProcess {
             stdin: stdin_arc,
             line_rx: rx,
-            session_id,
-            sent_block_id: 0,
+            sent_block_id: persisted_watermark,
         })
     }
 
@@ -402,7 +417,7 @@ impl ClaudeCodeModule {
     /// message to write to CC's stdin. Tool result blocks become their own
     /// user message; regular user text blocks are grouped together.
     fn build_stdin_messages(blocks: &[crate::chat::Block], sent_block_id: i64) -> Vec<String> {
-        use crate::chat::{BlockContent, Role as ChatRole};
+        use crate::chat::Role as ChatRole;
 
         let new_blocks: Vec<_> = blocks.iter()
             .filter(|b| b.id > sent_block_id && b.role != ChatRole::System && b.role != ChatRole::Assistant)
@@ -433,12 +448,16 @@ impl ClaudeCodeModule {
         };
 
         for block in &new_blocks {
-            match &block.content {
-                BlockContent::Text { content } => {
-                    user_text_parts.push(escape_delimiters(content));
+            let str_field = |key: &str| -> &str {
+                block.fields.get(key).and_then(|v| v.as_str()).unwrap_or("")
+            };
+            match block.block_type.as_str() {
+                "text" => {
+                    user_text_parts.push(escape_delimiters(str_field("content")));
                 }
-                BlockContent::ToolResult { content, .. } => {
+                "tool_result" => {
                     flush_user_text(&mut user_text_parts, &mut messages);
+                    let content = str_field("content");
                     let msg = StdinMessage::User {
                         message: StdinUserContent {
                             role: "user",
@@ -447,11 +466,12 @@ impl ClaudeCodeModule {
                     };
                     messages.push(serde_json::to_string(&msg).unwrap());
                 }
-                BlockContent::Quote { text, .. } => {
-                    user_text_parts.push(super::render::render_quote(text));
+                "quote" => {
+                    user_text_parts.push(super::render::render_quote(str_field("text")));
                 }
-                BlockContent::Code { language, content, .. } => {
-                    user_text_parts.push(super::render::render_code(language.as_deref(), content));
+                "code" => {
+                    let lang = block.fields.get("language").and_then(|v| v.as_str());
+                    user_text_parts.push(super::render::render_code(lang, str_field("content")));
                 }
                 _ => {}
             }
@@ -479,110 +499,39 @@ impl ProviderModule for ClaudeCodeModule {
         Some("claude-haiku-4-5-20251001")
     }
 
-    fn initialize_storage(&self, conn: &Connection) -> Result<(), StoreError> {
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS provider_claude_code (
-                provider_id      TEXT PRIMARY KEY REFERENCES provider_instances(id) ON DELETE CASCADE,
-                source           TEXT NOT NULL DEFAULT 'auto_detect',
-                flake_url        TEXT,
-                binary_path      TEXT,
-                use_subscription INTEGER NOT NULL DEFAULT 1,
-                api_key          TEXT
-            );
-
-            CREATE TABLE IF NOT EXISTS provider_claude_code_sessions (
-                conversation_id INTEGER PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE,
-                provider_id     TEXT NOT NULL REFERENCES provider_instances(id) ON DELETE CASCADE,
-                session_id      TEXT NOT NULL,
-                created_at      TEXT NOT NULL DEFAULT (datetime('now'))
-            );",
-        )?;
-        Ok(())
+    fn summary(&self, provider_id: String) -> Pin<Box<dyn Future<Output = Result<Option<String>, StoreError>> + Send + '_>> {
+        Box::pin(async move { self.store.summary(provider_id).await })
     }
 
-    fn summary(&self, conn: &Connection, provider_id: &str) -> Result<Option<String>, StoreError> {
-        let config = self.get_config(conn, provider_id)?;
-        if config.is_null() {
-            return Ok(None);
-        }
-
-        let binary = config["binary_path"].as_str();
-        let auth = check_auth(binary);
-
-        let mut parts = Vec::new();
-        if let Some(path) = binary {
-            if let Some(version) = cli_version(path) {
-                parts.push(version);
-            }
-        }
-        match auth {
-            AuthStatus::Authenticated => parts.push("Authenticated".into()),
-            AuthStatus::NotAuthenticated => parts.push("Not authenticated".into()),
-            AuthStatus::CliNotFound => parts.push("CLI not found".into()),
-        }
-        Ok(if parts.is_empty() { None } else { Some(parts.join(" · ")) })
+    fn get_config(&self, provider_id: String) -> Pin<Box<dyn Future<Output = Result<Option<Value>, StoreError>> + Send + '_>> {
+        Box::pin(async move {
+            let config = self.store.get_config(provider_id).await?;
+            Ok(config.map(|c| {
+                let auth_status = check_auth(c.binary_path.as_deref());
+                let mut val = serde_json::to_value(c).unwrap();
+                val["auth_status"] = serde_json::to_value(auth_status).unwrap();
+                val
+            }))
+        })
     }
 
-    fn get_config(&self, conn: &Connection, provider_id: &str) -> Result<Value, StoreError> {
-        let result = conn
-            .prepare(
-                "SELECT source, flake_url, binary_path, use_subscription, api_key
-                 FROM provider_claude_code WHERE provider_id = ?1",
-            )?
-            .query_row([provider_id], |row| {
-                let binary_path: Option<String> = row.get(2)?;
-                let auth_status = check_auth(binary_path.as_deref());
-
-                Ok(serde_json::json!({
-                    "source": row.get::<_, String>(0)?,
-                    "flake_url": row.get::<_, Option<String>>(1)?,
-                    "binary_path": binary_path,
-                    "use_subscription": row.get::<_, i64>(3)? != 0,
-                    "api_key": row.get::<_, Option<String>>(4)?,
-                    "auth_status": auth_status,
-                }))
-            })
-            .optional()?;
-        Ok(result.unwrap_or(Value::Null))
+    fn save_config(&self, provider_id: String, config: Value) -> Pin<Box<dyn Future<Output = Result<(), StoreError>> + Send + '_>> {
+        Box::pin(async move {
+            tracing::info!(provider_id, config = %config, "cc save_config: deserializing");
+            let typed: store::ClaudeCodeConfig = serde_json::from_value(config)
+                .map_err(|e| {
+                    tracing::error!(error = %e, "cc save_config: deserialization failed");
+                    StoreError::Other(e.to_string())
+                })?;
+            tracing::info!(provider_id, "cc save_config: writing to store");
+            self.store.save_config(provider_id, typed).await?;
+            tracing::info!("cc save_config: done");
+            Ok(())
+        })
     }
 
-    fn save_config(
-        &self,
-        conn: &Connection,
-        provider_id: &str,
-        config: Value,
-    ) -> Result<(), StoreError> {
-        let source = config["source"].as_str().unwrap_or("auto_detect");
-        let flake_url = config["flake_url"].as_str();
-        let binary_path = config["binary_path"].as_str();
-        let use_subscription = if config["use_subscription"].as_bool().unwrap_or(true) {
-            1
-        } else {
-            0
-        };
-        let api_key = config["api_key"].as_str();
-
-        conn.execute(
-            "INSERT INTO provider_claude_code
-                (provider_id, source, flake_url, binary_path, use_subscription, api_key)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT(provider_id) DO UPDATE SET
-                 source = excluded.source,
-                 flake_url = excluded.flake_url,
-                 binary_path = excluded.binary_path,
-                 use_subscription = excluded.use_subscription,
-                 api_key = excluded.api_key",
-            (provider_id, source, flake_url, binary_path, use_subscription, api_key),
-        )?;
-        Ok(())
-    }
-
-    fn delete_config(&self, conn: &Connection, provider_id: &str) -> Result<(), StoreError> {
-        conn.execute(
-            "DELETE FROM provider_claude_code WHERE provider_id = ?1",
-            [provider_id],
-        )?;
-        Ok(())
+    fn delete_config(&self, provider_id: String) -> Pin<Box<dyn Future<Output = Result<(), StoreError>> + Send + '_>> {
+        Box::pin(async move { self.store.delete_config(provider_id).await })
     }
 
     fn probe(&self) -> Pin<Box<dyn Future<Output = Result<Value, LlmError>> + Send + '_>> {
@@ -617,9 +566,12 @@ impl ProviderModule for ClaudeCodeModule {
                 return Err(LlmError::Stream("no new blocks to send".into()));
             }
 
-            // Update watermark to highest block id
+            // Update watermark to highest block id — in memory and persisted
             let max_block_id = ctx.blocks.iter().map(|b| b.id).max().unwrap_or(0);
             self.pool.update_sent_block_id(conv_id, max_block_id);
+            if let Err(e) = self.store.update_sent_block_id(conv_id, max_block_id).await {
+                tracing::warn!(conversation_id = conv_id, error = %e, "failed to persist sent_block_id watermark");
+            }
 
             info!(
                 conversation_id = conv_id,
@@ -648,7 +600,6 @@ impl ProviderModule for ClaudeCodeModule {
 
             Ok(StreamOutput {
                 events: event_stream,
-                session_id: Some(acquired.session_id),
             })
         })
     }

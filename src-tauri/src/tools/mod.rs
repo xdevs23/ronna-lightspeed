@@ -94,16 +94,16 @@ impl ToolRegistry {
 ///
 /// For each new pending row, marks it as started so the executor can pick it up.
 /// The tool_call block was already created by the stream handler or ConversationActor.
-fn accept_new_tool_calls(conv_id: i64, app: &tauri::AppHandle) {
+async fn accept_new_tool_calls(conv_id: i64, app: &tauri::AppHandle) {
     let store = app.state::<Store>();
 
-    let rows = match store.find_new_tool_calls(conv_id) {
+    let rows = match store.find_new_tool_calls(conv_id).await {
         Ok(r) if !r.is_empty() => r,
         _ => return,
     };
 
     for row in &rows {
-        if let Err(e) = store.mark_tool_call_started(row.id) {
+        if let Err(e) = store.mark_tool_call_started(row.id).await {
             warn!(error = %e, id = row.id, "failed to mark tool call started");
         } else {
             info!(conv_id, name = %row.name, id = row.id, "tool call accepted");
@@ -119,7 +119,7 @@ fn accept_new_tool_calls(conv_id: i64, app: &tauri::AppHandle) {
 async fn execute_tool_calls(conv_id: i64, app: &tauri::AppHandle, registry: &ToolRegistry) {
     let store = app.state::<Store>();
 
-    let rows = match store.find_in_progress_tool_calls(conv_id) {
+    let rows = match store.find_in_progress_tool_calls(conv_id).await {
         Ok(r) if !r.is_empty() => r,
         _ => return,
     };
@@ -129,7 +129,7 @@ async fn execute_tool_calls(conv_id: i64, app: &tauri::AppHandle, registry: &Too
             Some(h) => h,
             None => {
                 warn!(name = %row.name, "no handler registered for tool");
-                let _ = store.fail_tool_call(row.id, &format!("unknown tool: {}", row.name));
+                let _ = store.fail_tool_call(row.id, format!("unknown tool: {}", row.name)).await;
                 continue;
             }
         };
@@ -145,7 +145,7 @@ async fn execute_tool_calls(conv_id: i64, app: &tauri::AppHandle, registry: &Too
         let outcome = handler.execute(&row.input, ctx).await;
 
         if let ToolOutcome::Done(result) = outcome {
-            let _ = store.complete_tool_call(row.id, &result);
+            let _ = store.complete_tool_call(row.id, result).await;
         }
     }
 }
@@ -154,21 +154,21 @@ async fn execute_tool_calls(conv_id: i64, app: &tauri::AppHandle, registry: &Too
 ///
 /// For each finished row (result or error), persists a `block_tool_result`
 /// on the conversation and deletes the pending row.
-fn finalize_tool_calls(conv_id: i64, app: &tauri::AppHandle) {
+async fn finalize_tool_calls(conv_id: i64, app: &tauri::AppHandle) {
     let store = app.state::<Store>();
 
-    let rows = match store.find_finished_tool_calls(conv_id) {
+    let rows = match store.find_finished_tool_calls(conv_id).await {
         Ok(r) if !r.is_empty() => r,
         _ => return,
     };
 
-    for row in &rows {
-        if let Err(e) = store.finalize_tool_result(row) {
-            warn!(conv_id, id = row.id, error = %e, "failed to finalize tool result");
+    for row in rows {
+        if let Err(e) = store.finalize_tool_result(row).await {
+            warn!(conv_id, error = %e, "failed to finalize tool result");
         }
     }
 
-    info!(conv_id, count = rows.len(), "finalized tool calls");
+    info!(conv_id, "finalized tool calls");
 }
 
 // ─── Reactive loops ─────────────────────────────────────────────────────────
@@ -196,7 +196,7 @@ async fn run_acceptor(conv_id: i64, app: tauri::AppHandle) {
 
     reactive! {
         db_changes.react();
-        accept_new_tool_calls(conv_id, &app);
+        accept_new_tool_calls(conv_id, &app).await;
     }
 }
 
@@ -217,6 +217,6 @@ async fn run_finalizer(conv_id: i64, app: tauri::AppHandle) {
 
     reactive! {
         db_changes.react();
-        finalize_tool_calls(conv_id, &app);
+        finalize_tool_calls(conv_id, &app).await;
     }
 }

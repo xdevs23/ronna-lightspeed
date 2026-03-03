@@ -8,36 +8,33 @@ use crate::project::tracked::TrackedProject;
 use super::{Store, StoreError, path_to_str};
 
 impl Store {
-    // ─── JSON migration (one-time) ──────────────────────────────────────
+    // ─── JSON migration (one-time, runs before actor starts) ─────────
 
-    pub(super) fn migrate_json(&self, config_dir: &Path) {
-        self.migrate_json_projects(&config_dir.join("projects.json"));
+    pub(super) fn migrate_json_with_conn(conn: &rusqlite::Connection, config_dir: &Path) {
+        Self::migrate_json_projects(conn, &config_dir.join("projects.json"));
     }
 
-    fn migrate_json_projects(&self, path: &Path) {
+    fn migrate_json_projects(conn: &rusqlite::Connection, path: &Path) {
         let items = match Self::read_json_file::<TrackedProject>(path) {
             Some(items) => items,
             None => return,
         };
 
         let count = items.len();
-        match self.import_projects(&items) {
+        match Self::import_projects(conn, &items) {
             Ok(()) => Self::rename_migrated(path, count),
             Err(e) => warn!(file = %path.display(), error = %e, "failed to import projects"),
         }
     }
 
-    fn import_projects(&self, items: &[TrackedProject]) -> Result<(), StoreError> {
-        let mut conn = self.conn()?;
-        let tx = conn.transaction()?;
+    fn import_projects(conn: &rusqlite::Connection, items: &[TrackedProject]) -> Result<(), StoreError> {
         for p in items {
             let path_str = path_to_str(&p.path)?;
-            tx.execute(
+            conn.execute(
                 "INSERT OR IGNORE INTO projects (id, name, path) VALUES (?1, ?2, ?3)",
                 (&p.id, &p.name, path_str),
             )?;
         }
-        tx.commit()?;
         Ok(())
     }
 
@@ -75,39 +72,42 @@ impl Store {
 
     // ─── Projects ───────────────────────────────────────────────────────
 
-    pub fn list_projects(&self) -> Result<Vec<TrackedProject>, StoreError> {
-        let conn = self.conn()?;
-        let mut stmt = conn.prepare("SELECT id, name, path FROM projects ORDER BY name")?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok(TrackedProject {
-                    id: row.get(0)?,
-                    name: row.get(1)?,
-                    path: row.get::<_, String>(2)?.into(),
-                })
-            })?
-            .filter_map(|r| r.map_err(|e| warn!(error = %e, "skipping corrupted project row")).ok())
-            .collect();
-        Ok(rows)
+    pub async fn list_projects(&self) -> Result<Vec<TrackedProject>, StoreError> {
+        self.run(|conn| {
+            let mut stmt = conn.prepare("SELECT id, name, path FROM projects ORDER BY name")?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok(TrackedProject {
+                        id: row.get(0)?,
+                        name: row.get(1)?,
+                        path: row.get::<_, String>(2)?.into(),
+                    })
+                })?
+                .filter_map(|r| r.map_err(|e| warn!(error = %e, "skipping corrupted project row")).ok())
+                .collect();
+            Ok(rows)
+        }).await
     }
 
-    pub fn add_project(&self, project: &TrackedProject) -> Result<(), StoreError> {
-        let conn = self.conn()?;
-        let path_str = path_to_str(&project.path)?;
-        conn.execute(
-            "INSERT OR IGNORE INTO projects (id, name, path) VALUES (?1, ?2, ?3)",
-            (&project.id, &project.name, path_str),
-        )?;
-        Ok(())
+    pub async fn add_project(&self, project: TrackedProject) -> Result<(), StoreError> {
+        self.run(move |conn| {
+            let path_str = path_to_str(&project.path)?;
+            conn.execute(
+                "INSERT OR IGNORE INTO projects (id, name, path) VALUES (?1, ?2, ?3)",
+                (&project.id, &project.name, path_str),
+            )?;
+            Ok(())
+        }).await
     }
 
-    pub fn untrack_project(&self, id: &str) -> Result<(), StoreError> {
-        let conn = self.conn()?;
-        conn.execute(
-            "DELETE FROM sessions WHERE project_path = (SELECT path FROM projects WHERE id = ?1)",
-            [id],
-        )?;
-        conn.execute("DELETE FROM projects WHERE id = ?1", [id])?;
-        Ok(())
+    pub async fn untrack_project(&self, id: String) -> Result<(), StoreError> {
+        self.run(move |conn| {
+            conn.execute(
+                "DELETE FROM sessions WHERE project_path = (SELECT path FROM projects WHERE id = ?1)",
+                [&id],
+            )?;
+            conn.execute("DELETE FROM projects WHERE id = ?1", [&id])?;
+            Ok(())
+        }).await
     }
 }

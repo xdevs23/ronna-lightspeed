@@ -5,7 +5,6 @@ use eventsource_stream::Eventsource;
 use futures::stream::{self, StreamExt};
 use reqwest::Client;
 use reqwest::header::{HeaderMap, HeaderValue};
-use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::{debug, info, warn};
@@ -13,7 +12,7 @@ use tracing::{debug, info, warn};
 use crate::store::StoreError;
 
 use super::LlmProvider;
-use super::provider_module::{mask_secret, ProviderModule, StreamContext, StreamOutput};
+use super::provider_module::{ProviderModule, StreamContext, StreamOutput};
 use super::types::*;
 
 const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
@@ -431,83 +430,20 @@ struct WireModel {
 
 // --- ProviderModule implementations ---
 
-use rusqlite::OptionalExtension;
-
-fn http_provider_save(
-    conn: &Connection,
-    table: &str,
-    provider_id: &str,
-    config: &Value,
-) -> Result<(), StoreError> {
-    let api_key = config["api_key"].as_str().unwrap_or("");
-    let base_url = config["base_url"].as_str();
-    conn.execute(
-        &format!(
-            "INSERT INTO {table} (provider_id, api_key, base_url)
-             VALUES (?1, ?2, ?3)
-             ON CONFLICT(provider_id) DO UPDATE SET
-                 api_key = excluded.api_key,
-                 base_url = excluded.base_url"
-        ),
-        (provider_id, api_key, base_url),
-    )?;
-    Ok(())
-}
-
-fn http_provider_get(
-    conn: &Connection,
-    table: &str,
-    provider_id: &str,
-) -> Result<Value, StoreError> {
-    let result = conn
-        .prepare(&format!(
-            "SELECT api_key, base_url FROM {table} WHERE provider_id = ?1"
-        ))?
-        .query_row([provider_id], |row| {
-            Ok(serde_json::json!({
-                "api_key": row.get::<_, String>(0)?,
-                "base_url": row.get::<_, Option<String>>(1)?,
-            }))
-        })
-        .optional()?;
-    Ok(result.unwrap_or(Value::Null))
-}
-
-fn http_provider_delete(
-    conn: &Connection,
-    table: &str,
-    provider_id: &str,
-) -> Result<(), StoreError> {
-    conn.execute(
-        &format!("DELETE FROM {table} WHERE provider_id = ?1"),
-        [provider_id],
-    )?;
-    Ok(())
-}
-
-fn http_provider_summary(
-    conn: &Connection,
-    table: &str,
-    provider_id: &str,
-) -> Result<Option<String>, StoreError> {
-    let config = http_provider_get(conn, table, provider_id)?;
-    if config.is_null() {
-        return Ok(None);
-    }
-
-    let mut parts = Vec::new();
-    if let Some(key) = config["api_key"].as_str().filter(|k| !k.is_empty()) {
-        parts.push(mask_secret(key));
-    }
-    if let Some(url) = config["base_url"].as_str() {
-        parts.push(url.to_string());
-    }
-    Ok(if parts.is_empty() { None } else { Some(parts.join(" · ")) })
-}
-
 // --- OpenAI ---
 
-pub struct OpenAiModule;
+pub struct OpenAiModule {
+    store: super::http_store::HttpProviderStore,
+}
+
+impl OpenAiModule {
+    pub async fn new(tx: crate::store::StoreTx) -> Self {
+        let store = super::http_store::HttpProviderStore::new(tx, "openai", "provider_openai")
+            .await
+            .expect("openai domain migration failed");
+        Self { store }
+    }
+}
 
 impl ProviderModule for OpenAiModule {
     fn type_id(&self) -> &'static str {
@@ -526,36 +462,27 @@ impl ProviderModule for OpenAiModule {
         Some("gpt-5-nano")
     }
 
-    fn initialize_storage(&self, conn: &Connection) -> Result<(), StoreError> {
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS provider_openai (
-                provider_id TEXT PRIMARY KEY REFERENCES provider_instances(id) ON DELETE CASCADE,
-                api_key     TEXT NOT NULL,
-                base_url    TEXT
-            )",
-        )?;
-        Ok(())
+    fn get_config(&self, provider_id: String) -> Pin<Box<dyn Future<Output = Result<Option<Value>, StoreError>> + Send + '_>> {
+        Box::pin(async move {
+            let config = self.store.get_config(provider_id).await?;
+            Ok(config.map(|c| serde_json::to_value(c).unwrap()))
+        })
     }
 
-    fn get_config(&self, conn: &Connection, provider_id: &str) -> Result<Value, StoreError> {
-        http_provider_get(conn, "provider_openai", provider_id)
+    fn save_config(&self, provider_id: String, config: Value) -> Pin<Box<dyn Future<Output = Result<(), StoreError>> + Send + '_>> {
+        Box::pin(async move {
+            let typed: super::http_store::HttpProviderConfig = serde_json::from_value(config)
+                .map_err(|e| StoreError::Other(e.to_string()))?;
+            self.store.save_config(provider_id, typed).await
+        })
     }
 
-    fn save_config(
-        &self,
-        conn: &Connection,
-        provider_id: &str,
-        config: Value,
-    ) -> Result<(), StoreError> {
-        http_provider_save(conn, "provider_openai", provider_id, &config)
+    fn delete_config(&self, provider_id: String) -> Pin<Box<dyn Future<Output = Result<(), StoreError>> + Send + '_>> {
+        Box::pin(async move { self.store.delete_config(provider_id).await })
     }
 
-    fn delete_config(&self, conn: &Connection, provider_id: &str) -> Result<(), StoreError> {
-        http_provider_delete(conn, "provider_openai", provider_id)
-    }
-
-    fn summary(&self, conn: &Connection, provider_id: &str) -> Result<Option<String>, StoreError> {
-        http_provider_summary(conn, "provider_openai", provider_id)
+    fn summary(&self, provider_id: String) -> Pin<Box<dyn Future<Output = Result<Option<String>, StoreError>> + Send + '_>> {
+        Box::pin(async move { self.store.summary(provider_id).await })
     }
 
     fn stream(
@@ -582,7 +509,6 @@ impl ProviderModule for OpenAiModule {
             let events = provider.stream(request).await?;
             Ok(StreamOutput {
                 events,
-                session_id: None,
             })
         })
     }
@@ -606,7 +532,18 @@ impl ProviderModule for OpenAiModule {
 
 // --- OpenRouter ---
 
-pub struct OpenRouterModule;
+pub struct OpenRouterModule {
+    store: super::http_store::HttpProviderStore,
+}
+
+impl OpenRouterModule {
+    pub async fn new(tx: crate::store::StoreTx) -> Self {
+        let store = super::http_store::HttpProviderStore::new(tx, "openrouter", "provider_openrouter")
+            .await
+            .expect("openrouter domain migration failed");
+        Self { store }
+    }
+}
 
 impl ProviderModule for OpenRouterModule {
     fn type_id(&self) -> &'static str {
@@ -625,36 +562,27 @@ impl ProviderModule for OpenRouterModule {
         Some("openrouter/free")
     }
 
-    fn initialize_storage(&self, conn: &Connection) -> Result<(), StoreError> {
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS provider_openrouter (
-                provider_id TEXT PRIMARY KEY REFERENCES provider_instances(id) ON DELETE CASCADE,
-                api_key     TEXT NOT NULL,
-                base_url    TEXT
-            )",
-        )?;
-        Ok(())
+    fn get_config(&self, provider_id: String) -> Pin<Box<dyn Future<Output = Result<Option<Value>, StoreError>> + Send + '_>> {
+        Box::pin(async move {
+            let config = self.store.get_config(provider_id).await?;
+            Ok(config.map(|c| serde_json::to_value(c).unwrap()))
+        })
     }
 
-    fn get_config(&self, conn: &Connection, provider_id: &str) -> Result<Value, StoreError> {
-        http_provider_get(conn, "provider_openrouter", provider_id)
+    fn save_config(&self, provider_id: String, config: Value) -> Pin<Box<dyn Future<Output = Result<(), StoreError>> + Send + '_>> {
+        Box::pin(async move {
+            let typed: super::http_store::HttpProviderConfig = serde_json::from_value(config)
+                .map_err(|e| StoreError::Other(e.to_string()))?;
+            self.store.save_config(provider_id, typed).await
+        })
     }
 
-    fn save_config(
-        &self,
-        conn: &Connection,
-        provider_id: &str,
-        config: Value,
-    ) -> Result<(), StoreError> {
-        http_provider_save(conn, "provider_openrouter", provider_id, &config)
+    fn delete_config(&self, provider_id: String) -> Pin<Box<dyn Future<Output = Result<(), StoreError>> + Send + '_>> {
+        Box::pin(async move { self.store.delete_config(provider_id).await })
     }
 
-    fn delete_config(&self, conn: &Connection, provider_id: &str) -> Result<(), StoreError> {
-        http_provider_delete(conn, "provider_openrouter", provider_id)
-    }
-
-    fn summary(&self, conn: &Connection, provider_id: &str) -> Result<Option<String>, StoreError> {
-        http_provider_summary(conn, "provider_openrouter", provider_id)
+    fn summary(&self, provider_id: String) -> Pin<Box<dyn Future<Output = Result<Option<String>, StoreError>> + Send + '_>> {
+        Box::pin(async move { self.store.summary(provider_id).await })
     }
 
     fn stream(
@@ -681,7 +609,6 @@ impl ProviderModule for OpenRouterModule {
             let events = provider.stream(request).await?;
             Ok(StreamOutput {
                 events,
-                session_id: None,
             })
         })
     }

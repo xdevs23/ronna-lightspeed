@@ -4,10 +4,6 @@ use tracing::{info, warn};
 use crate::store::Store;
 
 /// Trait for handling proxy requests from Deno.
-///
-/// The runtime calls `handle()` when the Deno process sends a
-/// `proxy_request` message. Implementations route to the appropriate
-/// subsystem (store, LSP, Lattice).
 #[async_trait::async_trait]
 pub trait ProxyHandler: Send + Sync {
     async fn handle(&self, method: &str, params: Value) -> Result<Value, String>;
@@ -39,7 +35,8 @@ impl ProxyHandler for AppProxyHandler<'_> {
                     .as_str()
                     .ok_or("store.get: missing 'key' param")?;
                 self.store
-                    .agent_store_get(self.conversation_id, key)
+                    .agent_store_get(self.conversation_id, key.to_string())
+                    .await
                     .map(|v| v.unwrap_or(Value::Null))
                     .map_err(|e| e.to_string())
             }
@@ -48,9 +45,10 @@ impl ProxyHandler for AppProxyHandler<'_> {
                 let key = params["key"]
                     .as_str()
                     .ok_or("store.set: missing 'key' param")?;
-                let value = &params["value"];
+                let value = params["value"].clone();
                 self.store
-                    .agent_store_set(self.conversation_id, key, value)
+                    .agent_store_set(self.conversation_id, key.to_string(), value)
+                    .await
                     .map(|_| Value::Null)
                     .map_err(|e| e.to_string())
             }
@@ -60,7 +58,8 @@ impl ProxyHandler for AppProxyHandler<'_> {
                     .as_str()
                     .ok_or("store.delete: missing 'key' param")?;
                 self.store
-                    .agent_store_delete(self.conversation_id, key)
+                    .agent_store_delete(self.conversation_id, key.to_string())
+                    .await
                     .map(|_| Value::Null)
                     .map_err(|e| e.to_string())
             }
@@ -68,6 +67,7 @@ impl ProxyHandler for AppProxyHandler<'_> {
             "store.list" => self
                 .store
                 .agent_store_list(self.conversation_id)
+                .await
                 .map(|entries| {
                     Value::Object(
                         entries
@@ -78,13 +78,11 @@ impl ProxyHandler for AppProxyHandler<'_> {
                 .map_err(|e| e.to_string()),
 
             method if method.starts_with("lsp.") => {
-                // TODO: Wire to app LSP connections in a future PR
                 warn!(method, "lsp proxy not yet implemented");
                 Err(format!("{method} not yet implemented"))
             }
 
             method if method.starts_with("agent.") => {
-                // TODO: Wire to Lattice in a future PR
                 warn!(method, "agent proxy not yet implemented");
                 Err(format!("{method} not yet implemented"))
             }

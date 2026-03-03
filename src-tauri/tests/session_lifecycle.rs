@@ -77,7 +77,7 @@ async fn draft_persists_to_store() {
     let h = Harness::new();
     let id = h.draft().await;
 
-    let rows = h.store.list_sessions().unwrap();
+    let rows = h.store.list_sessions().await.unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].id, id.to_string());
 }
@@ -197,9 +197,9 @@ async fn destroy_removes_from_store() {
     let h = Harness::new();
     let id = h.draft().await;
 
-    assert_eq!(h.store.list_sessions().unwrap().len(), 1);
+    assert_eq!(h.store.list_sessions().await.unwrap().len(), 1);
     h.manager.destroy(&id, &h.store).await.unwrap();
-    assert!(h.store.list_sessions().unwrap().is_empty());
+    assert!(h.store.list_sessions().await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -219,7 +219,7 @@ async fn rehydrate_from_store() {
         .unwrap();
 
     // simulate restart: new manager loads from same store
-    let manager2 = SessionManager::load(&store);
+    let manager2 = SessionManager::load(&store).await;
     let sessions = manager2.list().await;
 
     assert_eq!(sessions.len(), 1);
@@ -233,7 +233,7 @@ async fn start_persists_branch_to_store() {
     let id = h.draft().await;
     h.start(&id, profile::PAIR).await;
 
-    let rows = h.store.list_sessions().unwrap();
+    let rows = h.store.list_sessions().await.unwrap();
     assert_eq!(rows[0].branch.as_deref(), Some("main"));
 }
 

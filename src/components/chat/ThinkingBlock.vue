@@ -5,7 +5,6 @@ import { renderMarkdown } from '@/lib/markdown'
 
 const props = defineProps<{
   content: string
-  title?: string | null
   done: boolean
 }>()
 
@@ -47,7 +46,7 @@ watch(hovered, (isHovered) => {
         :class="{ 'rotate-90': expanded }"
       />
       <span class="text-[11px] font-medium tracking-wide uppercase text-ronna-400 group-hover/toggle:text-ronna-500 transition-colors duration-150">
-        {{ title ?? 'Thinking' }}
+        Thinking
       </span>
       <span
         v-if="!done"
