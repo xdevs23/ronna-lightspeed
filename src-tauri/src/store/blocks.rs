@@ -4,14 +4,14 @@ use serde_json::Value;
 use crate::chat::{Block, Role};
 
 use super::StoreError;
-
-const BLOCKS_QUERY: &str =
-    "SELECT b.id, b.role, b.block_type, b.created_at,
+const BLOCKS_QUERY: &str = "SELECT b.id, b.role, b.block_type, b.created_at,
             bt.content,
             bq.start_block_id, bq.start_pos, bq.end_block_id, bq.end_pos,
             bc.language, bc.content,
             btc.tool_call_id, btc.name, btc.input,
+            bstc.tool_call_id, bstc.name, bstc.input,
             btr.tool_call_id, btr.content,
+            bte.tool_call_id, bte.error,
             bth.content, bth.title,
             bs.status, bs.subtitle
      FROM blocks b
@@ -19,7 +19,9 @@ const BLOCKS_QUERY: &str =
      LEFT JOIN block_quote bq ON bq.block_id = b.id
      LEFT JOIN block_code bc ON bc.block_id = b.id
      LEFT JOIN block_tool_call btc ON btc.block_id = b.id
+     LEFT JOIN block_streaming_tool_call bstc ON bstc.block_id = b.id
      LEFT JOIN block_tool_result btr ON btr.block_id = b.id
+     LEFT JOIN block_tool_error bte ON bte.block_id = b.id
      LEFT JOIN block_thinking bth ON bth.block_id = b.id
      LEFT JOIN block_status bs ON bs.block_id = b.id";
 
@@ -44,12 +46,8 @@ pub(super) fn load_single_block(
     conn: &Connection,
     block_id: i64,
 ) -> Result<Option<Block>, StoreError> {
-    let mut stmt = conn.prepare(&format!(
-        "{BLOCKS_QUERY} WHERE b.id = ?1"
-    ))?;
-    let block = stmt
-        .query_row([block_id], row_to_block)
-        .ok();
+    let mut stmt = conn.prepare(&format!("{BLOCKS_QUERY} WHERE b.id = ?1"))?;
+    let block = stmt.query_row([block_id], row_to_block).ok();
     Ok(block.map(|b| resolve_quotes(conn, vec![b]).into_iter().next().unwrap()))
 }
 
@@ -70,74 +68,140 @@ fn row_to_block(row: &rusqlite::Row<'_>) -> rusqlite::Result<Block> {
 
     match block_type.as_str() {
         "text" | "streaming" => {
-            fields.insert("content".into(), Value::String(
-                row.get::<_, Option<String>>(4)?.unwrap_or_default(),
-            ));
+            fields.insert(
+                "content".into(),
+                Value::String(row.get::<_, Option<String>>(4)?.unwrap_or_default()),
+            );
         }
         "quote" => {
-            fields.insert("start_block_id".into(), Value::Number(row.get::<_, i64>(5)?.into()));
-            fields.insert("start_pos".into(), Value::Number(row.get::<_, i64>(6)?.into()));
-            fields.insert("end_block_id".into(), Value::Number(row.get::<_, i64>(7)?.into()));
-            fields.insert("end_pos".into(), Value::Number(row.get::<_, i64>(8)?.into()));
+            fields.insert(
+                "start_block_id".into(),
+                Value::Number(row.get::<_, i64>(5)?.into()),
+            );
+            fields.insert(
+                "start_pos".into(),
+                Value::Number(row.get::<_, i64>(6)?.into()),
+            );
+            fields.insert(
+                "end_block_id".into(),
+                Value::Number(row.get::<_, i64>(7)?.into()),
+            );
+            fields.insert(
+                "end_pos".into(),
+                Value::Number(row.get::<_, i64>(8)?.into()),
+            );
             fields.insert("text".into(), Value::String(String::new()));
         }
         "code" => {
             let lang: Option<String> = row.get(9)?;
             fields.insert("language".into(), lang.map_or(Value::Null, Value::String));
-            fields.insert("content".into(), Value::String(
-                row.get::<_, Option<String>>(10)?.unwrap_or_default(),
-            ));
+            fields.insert(
+                "content".into(),
+                Value::String(row.get::<_, Option<String>>(10)?.unwrap_or_default()),
+            );
         }
         "tool_call" => {
-            fields.insert("tool_call_id".into(), Value::String(
-                row.get::<_, Option<String>>(11)?.unwrap_or_default(),
-            ));
-            fields.insert("name".into(), Value::String(
-                row.get::<_, Option<String>>(12)?.unwrap_or_default(),
-            ));
-            fields.insert("input".into(), Value::String(
-                row.get::<_, Option<String>>(13)?.unwrap_or_default(),
-            ));
+            fields.insert(
+                "tool_call_id".into(),
+                Value::String(row.get::<_, Option<String>>(11)?.unwrap_or_default()),
+            );
+            fields.insert(
+                "name".into(),
+                Value::String(row.get::<_, Option<String>>(12)?.unwrap_or_default()),
+            );
+            fields.insert(
+                "input".into(),
+                Value::String(row.get::<_, Option<String>>(13)?.unwrap_or_default()),
+            );
+        }
+        "streaming_tool_call" => {
+            fields.insert(
+                "tool_call_id".into(),
+                Value::String(row.get::<_, Option<String>>(14)?.unwrap_or_default()),
+            );
+            fields.insert(
+                "name".into(),
+                Value::String(row.get::<_, Option<String>>(15)?.unwrap_or_default()),
+            );
+            fields.insert(
+                "input".into(),
+                Value::String(row.get::<_, Option<String>>(16)?.unwrap_or_default()),
+            );
         }
         "tool_result" => {
-            fields.insert("tool_call_id".into(), Value::String(
-                row.get::<_, Option<String>>(14)?.unwrap_or_default(),
-            ));
-            fields.insert("content".into(), Value::String(
-                row.get::<_, Option<String>>(15)?.unwrap_or_default(),
-            ));
+            fields.insert(
+                "tool_call_id".into(),
+                Value::String(row.get::<_, Option<String>>(17)?.unwrap_or_default()),
+            );
+            fields.insert(
+                "content".into(),
+                Value::String(row.get::<_, Option<String>>(18)?.unwrap_or_default()),
+            );
+        }
+        "tool_error" => {
+            fields.insert(
+                "tool_call_id".into(),
+                Value::String(row.get::<_, Option<String>>(19)?.unwrap_or_default()),
+            );
+            fields.insert(
+                "error".into(),
+                Value::String(row.get::<_, Option<String>>(20)?.unwrap_or_default()),
+            );
         }
         "thinking" | "streaming_thinking" => {
-            fields.insert("content".into(), Value::String(
-                row.get::<_, Option<String>>(4)?.unwrap_or_default(),
-            ));
+            fields.insert(
+                "content".into(),
+                Value::String(row.get::<_, Option<String>>(21)?.unwrap_or_default()),
+            );
         }
         "status" => {
-            fields.insert("status".into(), Value::String(
-                row.get::<_, Option<String>>(18)?.unwrap_or_default(),
-            ));
-            let subtitle: Option<String> = row.get(19)?;
-            fields.insert("subtitle".into(), subtitle.map_or(Value::Null, Value::String));
+            fields.insert(
+                "status".into(),
+                Value::String(row.get::<_, Option<String>>(23)?.unwrap_or_default()),
+            );
+            let subtitle: Option<String> = row.get(24)?;
+            fields.insert(
+                "subtitle".into(),
+                subtitle.map_or(Value::Null, Value::String),
+            );
         }
         _ => {
             fields.insert("content".into(), Value::String(String::new()));
         }
     }
 
-    Ok(Block { id, role, block_type, created_at, fields })
+    Ok(Block {
+        id,
+        role,
+        block_type,
+        created_at,
+        fields,
+    })
 }
 
 fn resolve_quotes(conn: &Connection, mut blocks: Vec<Block>) -> Vec<Block> {
     for block in &mut blocks {
         if block.block_type == "quote" {
-            let start_block_id = block.fields.get("start_block_id")
-                .and_then(|v| v.as_i64()).unwrap_or(0);
-            let start_pos = block.fields.get("start_pos")
-                .and_then(|v| v.as_i64()).unwrap_or(0);
-            let end_block_id = block.fields.get("end_block_id")
-                .and_then(|v| v.as_i64()).unwrap_or(0);
-            let end_pos = block.fields.get("end_pos")
-                .and_then(|v| v.as_i64()).unwrap_or(0);
+            let start_block_id = block
+                .fields
+                .get("start_block_id")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            let start_pos = block
+                .fields
+                .get("start_pos")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            let end_block_id = block
+                .fields
+                .get("end_block_id")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            let end_pos = block
+                .fields
+                .get("end_pos")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
             let text = resolve_quote_text(conn, start_block_id, start_pos, end_block_id, end_pos);
             block.fields.insert("text".into(), Value::String(text));
         }

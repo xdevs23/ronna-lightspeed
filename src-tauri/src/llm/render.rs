@@ -30,12 +30,12 @@ pub fn render_code(language: Option<&str>, content: &str) -> String {
     format!("```{lang}\n{content}\n```")
 }
 
-pub fn render_tool_call(name: &str, input: &str) -> String {
-    format!("[Tool call: {name}]\n{input}")
+pub fn render_tool_result(content: &str) -> String {
+    content.to_string()
 }
 
-pub fn render_tool_result(content: &str) -> String {
-    format!("[Tool result]\n{content}")
+pub fn render_tool_error(error: &str) -> String {
+    error.to_string()
 }
 
 fn str_field<'a>(block: &'a Block, key: &str) -> &'a str {
@@ -52,11 +52,25 @@ fn render_block(block: &Block) -> Option<String> {
     match block.block_type.as_str() {
         "text" => Some(render_text(str_field(block, "content"))),
         "quote" => Some(render_quote(str_field(block, "text"))),
-        "code" => Some(render_code(opt_str_field(block, "language"), str_field(block, "content"))),
-        "tool_call" => Some(render_tool_call(str_field(block, "name"), str_field(block, "input"))),
+        "code" => Some(render_code(
+            opt_str_field(block, "language"),
+            str_field(block, "content"),
+        )),
         "tool_result" => Some(render_tool_result(str_field(block, "content"))),
-        "thinking" | "status" | "streaming" => None,
-        _ => None,
+        "tool_error" => Some(render_tool_error(str_field(block, "error"))),
+        // LLM's own request - don't send back
+        "tool_call" => None,
+        // Transient UI blocks - not sent to LLM
+        "streaming" | "streaming_tool_call" | "streaming_thinking" | "thinking" | "status" => None,
+        // Unknown block type - log warning and exclude
+        unknown => {
+            tracing::warn!(
+                block_type = unknown,
+                block_id = block.id,
+                "unknown block type in render"
+            );
+            None
+        }
     }
 }
 
@@ -73,6 +87,7 @@ pub fn blocks_to_messages(blocks: &[Block]) -> Vec<Message> {
         while i < blocks.len() && blocks[i].role == role {
             i += 1;
         }
+        let group = &blocks[start..i];
         let llm_role = match role {
             ChatRole::System => super::types::Role::System,
             ChatRole::Assistant => super::types::Role::Assistant,
@@ -80,10 +95,75 @@ pub fn blocks_to_messages(blocks: &[Block]) -> Vec<Message> {
         };
         messages.push(Message {
             role: llm_role,
-            content: render_blocks_to_text(&blocks[start..i]),
+            content: render_group(group),
         });
     }
     messages
+}
+
+/// Render a group of same-role blocks. Uses native ContentParts when tool
+/// blocks are present, falls back to plain text otherwise.
+fn render_group(blocks: &[Block]) -> MessageContent {
+    let has_tool_blocks = blocks.iter().any(|b| {
+        matches!(
+            b.block_type.as_str(),
+            "tool_call" | "tool_result" | "tool_error"
+        )
+    });
+
+    if !has_tool_blocks {
+        return render_blocks_to_text(blocks);
+    }
+
+    let parts: Vec<super::types::ContentPart> = blocks
+        .iter()
+        .filter_map(|block| match block.block_type.as_str() {
+            "text" => Some(super::types::ContentPart::Text {
+                text: str_field(block, "content").to_string(),
+            }),
+            "tool_call" => {
+                let input = str_field(block, "input");
+                let input_value = serde_json::from_str(input)
+                    .unwrap_or(serde_json::Value::String(input.to_string()));
+                Some(super::types::ContentPart::ToolUse {
+                    id: str_field(block, "tool_call_id").to_string(),
+                    name: str_field(block, "name").to_string(),
+                    input: input_value,
+                })
+            }
+            "tool_result" => Some(super::types::ContentPart::ToolResult {
+                tool_use_id: str_field(block, "tool_call_id").to_string(),
+                content: str_field(block, "content").to_string(),
+            }),
+            "tool_error" => Some(super::types::ContentPart::ToolResult {
+                tool_use_id: str_field(block, "tool_call_id").to_string(),
+                content: str_field(block, "error").to_string(),
+            }),
+            "quote" => Some(super::types::ContentPart::Text {
+                text: render_quote(str_field(block, "text")),
+            }),
+            "code" => Some(super::types::ContentPart::Text {
+                text: render_code(
+                    block.fields.get("language").and_then(|v| v.as_str()),
+                    str_field(block, "content"),
+                ),
+            }),
+            // Skip streaming and internal blocks
+            "streaming" | "streaming_tool_call" | "streaming_thinking" | "thinking" | "status" => {
+                None
+            }
+            unknown => {
+                tracing::warn!(
+                    block_type = unknown,
+                    block_id = block.id,
+                    "unknown block type in render_group"
+                );
+                None
+            }
+        })
+        .collect();
+
+    super::types::MessageContent::Parts(parts)
 }
 
 /// Render a message's blocks into a single text content using the default
@@ -192,10 +272,7 @@ mod tests {
 
     #[test]
     fn code_no_language() {
-        assert_eq!(
-            render_code(None, "some code"),
-            "```\nsome code\n```"
-        );
+        assert_eq!(render_code(None, "some code"), "```\nsome code\n```");
     }
 
     #[test]
@@ -213,10 +290,7 @@ mod tests {
 
     #[test]
     fn blocks_to_text_with_quote() {
-        let blocks = vec![
-            quote_block(1, "hello"),
-            text_block(2, "I agree"),
-        ];
+        let blocks = vec![quote_block(1, "hello"), text_block(2, "I agree")];
         match render_blocks_to_text(&blocks) {
             MessageContent::Text(t) => assert_eq!(t, "> hello\n\nI agree"),
             _ => panic!("expected text content"),

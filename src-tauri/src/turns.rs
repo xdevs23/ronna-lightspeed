@@ -224,12 +224,7 @@ impl ConversationActor {
             tool_call_id.clone(), name.to_owned(), input.to_owned(),
         ).await;
 
-        match store.enqueue_tool_call(
-            self.id, tool_call_id.clone(), name.to_owned(), input.to_owned(),
-        ).await {
-            Ok(id) => tracing::info!(conversation_id = self.id, pending_id = id, name, "tool call enqueued"),
-            Err(e) => tracing::error!(conversation_id = self.id, error = %e, "failed to enqueue tool call"),
-        }
+        tracing::info!(conversation_id = self.id, tool_call_id = %tool_call_id, name, "tool call block inserted");
     }
 
     fn handle_interrupt(&self) {
@@ -813,13 +808,14 @@ async fn run_chat_stream_inner(
     let mut events = stream_output.events;
     let mut final_stop_reason: Option<llm::types::StopReason> = None;
 
-    // No block-tracking state — each event resolves its target block via
-    // timestamp-ordered DB lookup (most recent block of matching type).
+    // Block ID tracking — ensures each stream only updates its own block.
+    let mut current_streaming_block: Option<i64> = None;
+    let mut current_thinking_block: Option<i64> = None;
     let mut content_final_received = false;
 
-    // Tool use tracking — accumulates the input JSON across deltas.
-    // On ToolUseEnd the block is finalized and a pending_tool_calls row is enqueued.
-    let mut current_tool_call: Option<(i64, String, String, String)> = None; // (block_id, tool_call_id, name, input_json)
+    // Tool use tracking — streaming_tool_call block ID and metadata.
+    // Input is appended directly to DB, not tracked in memory.
+    let mut current_streaming_tool_call: Option<(i64, String, String)> = None; // (block_id, tool_call_id, name)
 
     while let Some(event) = events.next().await {
         let now = crate::store::now_iso8601();
@@ -845,10 +841,11 @@ async fn run_chat_stream_inner(
             // --- Text blocks ---
 
             Ok(llm::types::StreamEvent::TextBlockStart) => {
-                store
+                let block_id = store
                     .insert_streaming_block(conversation_id, Role::Assistant)
                     .await
                     .map_err(|e| e.to_string())?;
+                current_streaming_block = Some(block_id);
 
                 bus.send(BusEvent::StreamStatus {
                     conversation_id,
@@ -858,19 +855,20 @@ async fn run_chat_stream_inner(
             }
 
             Ok(llm::types::StreamEvent::TextDelta { text }) => {
-                let found = store
-                    .append_to_latest_block(conversation_id, Role::Assistant, "streaming".into(), text.clone(), now.clone())
-                    .await
-                    .map_err(|e| e.to_string())?;
-
-                // Lazy block creation for providers that don't emit TextBlockStart
-                if !found {
+                // Use tracked block ID if available, otherwise lazy-create
+                if let Some(block_id) = current_streaming_block {
                     store
+                        .append_to_block_by_id(block_id, "block_text", text, now)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                } else {
+                    let block_id = store
                         .insert_streaming_block(conversation_id, Role::Assistant)
                         .await
                         .map_err(|e| e.to_string())?;
+                    current_streaming_block = Some(block_id);
                     store
-                        .append_to_latest_block(conversation_id, Role::Assistant, "streaming".into(), text, now)
+                        .append_to_block_by_id(block_id, "block_text", text.clone(), now)
                         .await
                         .map_err(|e| e.to_string())?;
                 }
@@ -879,10 +877,11 @@ async fn run_chat_stream_inner(
             // --- Thinking blocks ---
 
             Ok(llm::types::StreamEvent::ThinkingStart) => {
-                store
+                let block_id = store
                     .insert_streaming_thinking_block(conversation_id, Role::Assistant)
                     .await
                     .map_err(|e| e.to_string())?;
+                current_thinking_block = Some(block_id);
 
                 bus.send(BusEvent::StreamStatus {
                     conversation_id,
@@ -892,10 +891,23 @@ async fn run_chat_stream_inner(
             }
 
             Ok(llm::types::StreamEvent::ThinkingDelta { text }) => {
-                store
-                    .append_to_latest_block(conversation_id, Role::Assistant, "streaming_thinking".into(), text, now)
-                    .await
-                    .map_err(|e| e.to_string())?;
+                // Use tracked block ID if available, otherwise lazy-create
+                if let Some(block_id) = current_thinking_block {
+                    store
+                        .append_to_block_by_id(block_id, "block_thinking", text, now)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                } else {
+                    let block_id = store
+                        .insert_streaming_thinking_block(conversation_id, Role::Assistant)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    current_thinking_block = Some(block_id);
+                    store
+                        .append_to_block_by_id(block_id, "block_thinking", text.clone(), now)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                }
             }
 
             Ok(llm::types::StreamEvent::ThinkingEnd) => {}
@@ -910,13 +922,15 @@ async fn run_chat_stream_inner(
                                 .await.map_err(|e| e.to_string())?;
                         }
                         llm::types::FinalContentBlock::Thinking { text } => {
-                            let id = store.insert_thinking_block(conversation_id, Role::Assistant)
-                                .await.map_err(|e| e.to_string())?;
-                            store.append_to_latest_block(
-                                conversation_id, Role::Assistant,
-                                "thinking".into(), text.clone(), now.clone(),
+                            let block_id = if let Some(id) = current_thinking_block {
+                                id
+                            } else {
+                                store.insert_thinking_block(conversation_id, Role::Assistant)
+                                    .await.map_err(|e| e.to_string())?
+                            };
+                            store.append_to_block_by_id(
+                                block_id, "block_thinking", text.clone(), now.clone(),
                             ).await.map_err(|e| e.to_string())?;
-                            let _ = id;
                         }
                     }
                 }
@@ -935,6 +949,24 @@ async fn run_chat_stream_inner(
             // --- Message lifecycle ---
 
             Ok(llm::types::StreamEvent::MessageEnd { usage, stop_reason }) => {
+                // Fallback: if no text block was created, read streaming block content and create one
+                if !content_final_received {
+                    if let Some(block_id) = current_streaming_block {
+                        match store.get_block_content(block_id, "block_text").await {
+                            Ok(Some(content)) => {
+                                tracing::debug!(conversation_id, len = content.len(), "stream: MessageEnd fallback persist from streaming block");
+                                let _ = store.insert_text_block(conversation_id, Role::Assistant, content).await;
+                            }
+                            Ok(None) => {
+                                tracing::warn!(conversation_id, "stream: streaming block has no content");
+                            }
+                            Err(e) => {
+                                tracing::error!(conversation_id, error = %e, "stream: failed to read streaming block content");
+                            }
+                        }
+                    }
+                }
+
                 bus.send(BusEvent::StreamDone {
                     conversation_id,
                     usage: Some(StreamUsage {
@@ -959,27 +991,42 @@ async fn run_chat_stream_inner(
 
             Ok(llm::types::StreamEvent::ToolUseStart { id, name }) => {
                 let block_id = store
-                    .insert_tool_call_block(conversation_id, Role::Assistant, id.clone(), name.clone(), String::new())
+                    .insert_streaming_tool_call_block(conversation_id, Role::Assistant, id.clone(), name.clone())
                     .await
                     .map_err(|e| e.to_string())?;
-                current_tool_call = Some((block_id, id, name, String::new()));
+                current_streaming_tool_call = Some((block_id, id, name));
             }
 
             Ok(llm::types::StreamEvent::ToolUseInputDelta { json }) => {
-                if let Some((_, _, _, ref mut input_buf)) = current_tool_call {
-                    input_buf.push_str(&json);
+                if let Some((block_id, _, _)) = current_streaming_tool_call {
+                    store
+                        .append_to_streaming_tool_call(block_id, json, now)
+                        .await
+                        .map_err(|e| e.to_string())?;
                 }
             }
 
             Ok(llm::types::StreamEvent::ToolUseEnd) => {
-                if let Some((block_id, tool_call_id, name, input_json)) = current_tool_call.take() {
-                    let _ = store.update_tool_call_block_input(block_id, input_json.clone()).await;
+                if let Some((streaming_block_id, tool_call_id, name)) = current_streaming_tool_call.take() {
+                    tracing::debug!(conversation_id, tool_call_id = %tool_call_id, name = %name, "stream: ToolUseEnd");
+                    
+                    // Read the accumulated input from the streaming block
+                    let input = store
+                        .get_streaming_tool_call_input(streaming_block_id)
+                        .await
+                        .map_err(|e| e.to_string())?
+                        .unwrap_or_default();
 
-                    // Enqueue directly — no bus event needed for streaming tool calls
-                    match store.enqueue_tool_call(conversation_id, tool_call_id, name.clone(), input_json).await {
-                        Ok(id) => tracing::info!(conversation_id, pending_id = id, name = %name, "tool call enqueued from stream"),
-                        Err(e) => tracing::error!(conversation_id, error = %e, "failed to enqueue tool call from stream"),
+                    if input.is_empty() {
+                        tracing::warn!(conversation_id, tool_call_id = %tool_call_id, name = %name, "tool call with empty input - skipping");
+                        continue;
                     }
+
+                    // Insert the final tool_call block
+                    let _ = store
+                        .insert_tool_call_block(conversation_id, Role::Assistant, tool_call_id.clone(), name, input)
+                        .await;
+                    tracing::info!(conversation_id, tool_call_id = %tool_call_id, "tool call block inserted from stream");
                 }
             }
 
@@ -1028,6 +1075,30 @@ pub(crate) fn unlatch_all(
     bus: tauri::State<'_, std::sync::Arc<EventBus>>,
 ) -> Result<(), String> {
     bus.send(BusEvent::UnlatchAll {});
+    Ok(())
+}
+
+/// IPC: retry a failed tool call by creating a new tool_call block.
+///
+/// Inserts a new tool_call block with the same name/input but new tool_call_id,
+/// then unlatches the conversation so the scheduler picks it up.
+#[tauri::command]
+pub(crate) async fn retry_tool_call(
+    conversation_id: i64,
+    _old_tool_call_id: String,
+    name: String,
+    input: String,
+    store: tauri::State<'_, Store>,
+    bus: tauri::State<'_, std::sync::Arc<EventBus>>,
+) -> Result<(), String> {
+    let tool_call_id = uuid::Uuid::new_v4().to_string();
+    
+    store
+        .insert_tool_call_block(conversation_id, Role::Assistant, tool_call_id, name, input)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    bus.send(BusEvent::UnlatchRequested { conversation_id });
     Ok(())
 }
 

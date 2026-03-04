@@ -12,8 +12,7 @@ use super::{ToolContext, ToolHandler, ToolOutcome};
 /// Enqueues code for the CER — does not execute it directly.
 ///
 /// Inserts a `code_executions` row (pending). The CER independently picks
-/// it up, runs it in Deno, and writes the result back. The framework
-/// closes the loop by draining completed executions into tool results.
+/// it up, runs it in Deno, and writes the result back as a tool_result block.
 pub struct ExecuteCodeHandler;
 
 #[async_trait::async_trait]
@@ -43,13 +42,13 @@ impl ToolHandler for ExecuteCodeHandler {
             .and_then(|v| v["code"].as_str().map(String::from))
         {
             Some(c) => c,
-            None => return ToolOutcome::Done("missing 'code' argument".to_string()),
+            None => return ToolOutcome::Error("missing 'code' argument".to_string()),
         };
 
         let store = ctx.app.state::<Store>();
-        match store.insert_code_execution(ctx.conversation_id, code, Some(ctx.pending_tool_call_id)).await {
+        match store.insert_code_execution(ctx.conversation_id, code, Some(ctx.tool_call_id.to_string())).await {
             Ok(_) => ToolOutcome::Pending,
-            Err(e) => ToolOutcome::Done(format!("failed to enqueue: {e}")),
+            Err(e) => ToolOutcome::Error(format!("failed to enqueue: {e}")),
         }
     }
 
@@ -59,7 +58,7 @@ impl ToolHandler for ExecuteCodeHandler {
 }
 
 /// Watches `code_executions` for pending rows, runs them in Deno, and
-/// bridges results back to `pending_tool_calls`.
+/// writes results back as tool_result/tool_error blocks.
 async fn run_executor(conv_id: i64, app: tauri::AppHandle) {
     let store = app.state::<Store>();
     let db_changes = store.changes.clone();
@@ -71,11 +70,7 @@ async fn run_executor(conv_id: i64, app: tauri::AppHandle) {
     }
 }
 
-/// Run all pending code executions and persist results.
-///
-/// After completing each execution, bridges the result back to the
-/// `pending_tool_calls` row (if linked). The framework's `drain_completed`
-/// then moves results into the chat as tool_result blocks.
+/// Run all pending code executions and persist results as tool blocks.
 pub(super) async fn run_pending(
     conv_id: i64,
     app: &tauri::AppHandle,
@@ -98,11 +93,11 @@ pub(super) async fn run_pending(
             Err(e) => {
                 tracing::error!(conversation_id = conv_id, error = %e, "failed to spawn deno runtime");
                 // Fail all pending executions to prevent infinite retry
-                let error_msg = format!("[Code execution error]\n{e}");
+                let error_msg = e.to_string();
                 for exec in &pending {
                     let _ = store.complete_code_execution(exec.id, 1, None, Some(e.to_string())).await;
-                    if let Some(ptc_id) = exec.pending_tool_call_id {
-                        let _ = store.complete_tool_call(ptc_id, error_msg.clone()).await;
+                    if let Some(tool_call_id) = &exec.tool_call_id {
+                        let _ = store.fail_tool_call_block(conv_id, tool_call_id.clone(), error_msg.clone()).await;
                     }
                 }
                 return;
@@ -117,7 +112,7 @@ pub(super) async fn run_pending(
         let exec_id_str = exec.id.to_string();
         let result = rt.execute(&exec_id_str, &exec.code, &proxy).await;
 
-        let result_text = match &result {
+        match &result {
             Ok(r) => {
                 let exit_code = if r.ok { 0 } else { 1 };
                 let result_json = serde_json::to_string(&r.value).ok();
@@ -127,22 +122,34 @@ pub(super) async fn run_pending(
                     result_json,
                     r.error.clone(),
                 ).await;
-                if r.ok {
-                    format!("[Code execution completed]\nResult: {}", r.value)
-                } else {
-                    "[Code execution failed] Try to be less invasive. \
-                     Accessing environment variables, file system and the like is not allowed."
-                        .to_string()
+                
+                if let Some(tool_call_id) = &exec.tool_call_id {
+                    if r.ok {
+                        let _ = store.complete_tool_call_block(
+                            conv_id,
+                            tool_call_id.clone(),
+                            r.value.to_string(),
+                        ).await;
+                    } else {
+                        let _ = store.fail_tool_call_block(
+                            conv_id,
+                            tool_call_id.clone(),
+                            "Execution failed. Try to be less invasive. \
+                             Accessing environment variables, file system and the like is not allowed.".to_string(),
+                        ).await;
+                    }
                 }
             }
             Err(e) => {
                 let _ = store.complete_code_execution(exec.id, 1, None, Some(e.to_string())).await;
-                format!("[Code execution error]\n{e}")
+                if let Some(tool_call_id) = &exec.tool_call_id {
+                    let _ = store.fail_tool_call_block(
+                        conv_id,
+                        tool_call_id.clone(),
+                        e.to_string(),
+                    ).await;
+                }
             }
-        };
-
-        if let Some(ptc_id) = exec.pending_tool_call_id {
-            let _ = store.complete_tool_call(ptc_id, result_text).await;
         }
     }
 

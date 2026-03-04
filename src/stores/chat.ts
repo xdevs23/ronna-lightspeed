@@ -41,6 +41,17 @@ export const useChatStore = defineStore('chat', () => {
     return map
   })
 
+  /** Map tool_call_id → tool_error message for the active conversation. */
+  const toolErrors = computed(() => {
+    const map = new Map<string, string>()
+    for (const block of activeBlocks.value) {
+      if (block.type === 'tool_error') {
+        map.set(block.tool_call_id, block.error)
+      }
+    }
+    return map
+  })
+
   /** Set of tool_call_ids that have a subsequent non-tool block after them. */
   const collapsedToolCalls = computed(() => {
     const set = new Set<string>()
@@ -50,7 +61,7 @@ export const useChatStore = defineStore('chat', () => {
     for (const block of blocks) {
       if (block.type === 'tool_call') {
         openToolCallIds.push(block.tool_call_id)
-      } else if (block.type !== 'tool_result') {
+      } else if (block.type !== 'tool_result' && block.type !== 'tool_error') {
         for (const id of openToolCallIds) set.add(id)
         openToolCallIds.length = 0
       }
@@ -267,6 +278,7 @@ export const useChatStore = defineStore('chat', () => {
     streamErrors,
     branchPoints,
     toolResults,
+    toolErrors,
     collapsedToolCalls,
     ensureLoaded,
     selectConversation,

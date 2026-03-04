@@ -51,7 +51,7 @@ fn str_field<'a>(block: &'a Block, key: &str) -> &'a str {
 
 fn render_group(blocks: &[Block]) -> MessageContent {
     let has_tool_blocks = blocks.iter().any(|b| {
-        matches!(b.block_type.as_str(), "tool_call" | "tool_result")
+        matches!(b.block_type.as_str(), "tool_call" | "tool_result" | "tool_error")
     });
 
     if !has_tool_blocks {
@@ -78,7 +78,13 @@ fn render_group(blocks: &[Block]) -> MessageContent {
                     content: str_field(block, "content").to_string(),
                 })
             }
-            "thinking" | "status" | "streaming" => None,
+            "tool_error" => {
+                Some(ContentPart::ToolResult {
+                    tool_use_id: str_field(block, "tool_call_id").to_string(),
+                    content: str_field(block, "error").to_string(),
+                })
+            }
+            "thinking" | "status" | "streaming" | "streaming_tool_call" | "streaming_thinking" => None,
             "quote" => Some(ContentPart::Text {
                 text: super::render::render_quote(str_field(block, "text")),
             }),
@@ -88,7 +94,10 @@ fn render_group(blocks: &[Block]) -> MessageContent {
                     str_field(block, "content"),
                 ),
             }),
-            _ => None,
+            unknown => {
+                tracing::warn!(block_type = unknown, block_id = block.id, "unknown block type in render_group");
+                None
+            }
         })
         .collect();
 

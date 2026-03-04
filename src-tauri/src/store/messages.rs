@@ -128,6 +128,59 @@ impl Store {
         }).await
     }
 
+    pub async fn insert_streaming_tool_call_block(
+        &self,
+        conversation_id: i64,
+        role: Role,
+        tool_call_id: String,
+        name: String,
+    ) -> Result<i64, StoreError> {
+        self.run(move |conn| {
+            let block_id = insert_block(conn, conversation_id, role.as_str(), "streaming_tool_call")?;
+            conn.execute(
+                "INSERT INTO block_streaming_tool_call (block_id, tool_call_id, name, input) VALUES (?1, ?2, ?3, '')",
+                params![block_id, tool_call_id, name],
+            )?;
+            Ok(block_id)
+        }).await
+    }
+
+    pub async fn append_to_streaming_tool_call(
+        &self,
+        block_id: i64,
+        input_delta: String,
+        updated_at: String,
+    ) -> Result<(), StoreError> {
+        self.run(move |conn| {
+            let tx = conn.transaction()?;
+            tx.execute(
+                "UPDATE block_streaming_tool_call SET input = input || ?1 WHERE block_id = ?2",
+                params![input_delta, block_id],
+            )?;
+            tx.execute(
+                "UPDATE blocks SET updated_at = ?1 WHERE id = ?2",
+                params![updated_at, block_id],
+            )?;
+            tx.commit()?;
+            Ok(())
+        }).await
+    }
+
+    pub async fn get_streaming_tool_call_input(
+        &self,
+        block_id: i64,
+    ) -> Result<Option<String>, StoreError> {
+        self.run(move |conn| {
+            conn.query_row(
+                "SELECT input FROM block_streaming_tool_call WHERE block_id = ?1",
+                [block_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
+        }).await
+    }
+
     pub async fn insert_tool_result_block(
         &self,
         conversation_id: i64,
@@ -140,6 +193,23 @@ impl Store {
             conn.execute(
                 "INSERT INTO block_tool_result (block_id, tool_call_id, content) VALUES (?1, ?2, ?3)",
                 params![block_id, tool_call_id, content],
+            )?;
+            Ok(block_id)
+        }).await
+    }
+
+    pub async fn insert_tool_error_block(
+        &self,
+        conversation_id: i64,
+        role: Role,
+        tool_call_id: String,
+        error: String,
+    ) -> Result<i64, StoreError> {
+        self.run(move |conn| {
+            let block_id = insert_block(conn, conversation_id, role.as_str(), "tool_error")?;
+            conn.execute(
+                "INSERT INTO block_tool_error (block_id, tool_call_id, error) VALUES (?1, ?2, ?3)",
+                params![block_id, tool_call_id, error],
             )?;
             Ok(block_id)
         }).await
@@ -284,6 +354,22 @@ impl Store {
             }
             tx.commit()?;
             Ok(())
+        }).await
+    }
+
+    pub async fn get_block_content(
+        &self,
+        block_id: i64,
+        table: &'static str,
+    ) -> Result<Option<String>, StoreError> {
+        self.run(move |conn| {
+            conn.query_row(
+                &format!("SELECT content FROM {table} WHERE block_id = ?1"),
+                [block_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
         }).await
     }
 

@@ -185,7 +185,9 @@ export type Block = BlockBase & (
   | { type: 'quote'; start_block_id: number; start_pos: number; end_block_id: number; end_pos: number; text: string }
   | { type: 'code'; language: string | null; content: string }
   | { type: 'tool_call'; tool_call_id: string; name: string; input: string }
+  | { type: 'streaming_tool_call'; tool_call_id: string; name: string; input: string }
   | { type: 'tool_result'; tool_call_id: string; content: string }
+  | { type: 'tool_error'; tool_call_id: string; error: string }
   | { type: 'thinking'; content: string }
   | { type: 'streaming_thinking'; content: string }
   | { type: 'status'; status: string; subtitle: string | null }

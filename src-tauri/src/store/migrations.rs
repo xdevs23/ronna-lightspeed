@@ -110,10 +110,23 @@ const MIGRATIONS: &[&str] = &[
         input        TEXT NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS block_streaming_tool_call (
+        block_id     INTEGER PRIMARY KEY REFERENCES blocks(id) ON DELETE CASCADE,
+        tool_call_id TEXT NOT NULL,
+        name         TEXT NOT NULL,
+        input        TEXT NOT NULL
+    );
+
     CREATE TABLE IF NOT EXISTS block_tool_result (
         block_id     INTEGER PRIMARY KEY REFERENCES blocks(id) ON DELETE CASCADE,
         tool_call_id TEXT NOT NULL,
         content      TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS block_tool_error (
+        block_id     INTEGER PRIMARY KEY REFERENCES blocks(id) ON DELETE CASCADE,
+        tool_call_id TEXT NOT NULL,
+        error        TEXT NOT NULL
     );
 
     CREATE TABLE IF NOT EXISTS block_thinking (
@@ -179,39 +192,13 @@ const MIGRATIONS: &[&str] = &[
         exit_code            INTEGER,
         result_json          TEXT,
         stderr               TEXT,
-        pending_tool_call_id INTEGER REFERENCES pending_tool_calls(id) ON DELETE SET NULL,
+        tool_call_id         TEXT,
         created_at           TEXT NOT NULL DEFAULT (datetime('now')),
         completed_at         TEXT
     );
 
     CREATE INDEX IF NOT EXISTS idx_code_executions_conversation
         ON code_executions(conversation_id);
-
-    -- Generic tool call queue
-    --
-    -- Decoupled from the chat: handlers write results here, the framework
-    -- atomically moves them into tool_result blocks and deletes the row.
-    --
-    -- Lifecycle:
-    --   started_at IS NULL                                    → new
-    --   started_at IS NOT NULL AND result IS NULL AND error IS NULL → in progress
-    --   result IS NOT NULL                                    → succeeded
-    --   error IS NOT NULL                                     → failed
-    CREATE TABLE IF NOT EXISTS pending_tool_calls (
-        id              INTEGER PRIMARY KEY,
-        conversation_id INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
-        tool_call_id    TEXT NOT NULL,
-        name            TEXT NOT NULL,
-        input           TEXT NOT NULL,
-        result          TEXT,
-        started_at      TEXT,
-        error           TEXT,
-        completed_at    TEXT,
-        created_at      TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-
-    CREATE INDEX IF NOT EXISTS idx_pending_tool_calls_conversation
-        ON pending_tool_calls(conversation_id);
     ",
 ];
 

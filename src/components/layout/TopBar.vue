@@ -5,7 +5,7 @@ import { useSettingsStore } from '@/stores/settings'
 import { useChatStore } from '@/stores/chat'
 import { STATE_COLORS } from '@/lib/agentState'
 import { computed, ref } from 'vue'
-import { Zap, Sun, Moon, MessageSquare, Copy, Check } from 'lucide-vue-next'
+import { Zap, Sun, Moon, MessageSquare, Copy, Check, FileJson } from 'lucide-vue-next'
 import * as tauri from '@/lib/tauri'
 import WindowControls from './WindowControls.vue'
 import ActionButton from '@/components/shared/ActionButton.vue'
@@ -27,6 +27,7 @@ const themeIcon = computed(() => {
 const isAuto = computed(() => settings.theme === 'system')
 
 const copied = ref(false)
+const copiedJson = ref(false)
 
 async function copyConversation() {
   if (!chat.activeConversationId || copied.value) return
@@ -35,6 +36,16 @@ async function copyConversation() {
   await writeText(text)
   copied.value = true
   setTimeout(() => { copied.value = false }, 1500)
+}
+
+async function copyBlocksAsJson() {
+  if (!chat.activeConversationId || copiedJson.value) return
+  const blocks = chat.activeBlocks
+  const json = JSON.stringify(blocks, null, 2)
+  const { writeText } = await import('@tauri-apps/plugin-clipboard-manager')
+  await writeText(json)
+  copiedJson.value = true
+  setTimeout(() => { copiedJson.value = false }, 1500)
 }
 </script>
 
@@ -79,6 +90,15 @@ async function copyConversation() {
       >
         <Check v-if="copied" class="w-4 h-4 text-emerald-500" />
         <Copy v-else class="w-4 h-4" />
+      </ActionButton>
+      <ActionButton
+        v-if="chat.activeConversation && chat.activeBlocks.length > 0"
+        @click="copyBlocksAsJson"
+        class="flex items-center justify-center w-8 h-8 rounded-lg text-text-muted hover:text-text-secondary hover:bg-bg/50 transition-colors duration-150"
+        title="Copy blocks as JSON"
+      >
+        <Check v-if="copiedJson" class="w-4 h-4 text-emerald-500" />
+        <FileJson v-else class="w-4 h-4" />
       </ActionButton>
       <ActionButton
         @click="settings.cycleTheme()"

@@ -288,14 +288,17 @@ impl LlmProvider for OpenAiProvider {
                         }
 
                         info!("openai stream connected");
-                        let sse = response.bytes_stream().eventsource().filter_map(
-                            |result| async move {
+                        let sse = response.bytes_stream().eventsource().flat_map(
+                            |result| {
                                 match result {
-                                    Ok(event) if event.data == SSE_DONE => None,
-                                    Ok(event) => parse_sse_chunk(&event.data),
+                                    Ok(event) if event.data == SSE_DONE => stream::empty().boxed(),
+                                    Ok(event) => {
+                                        let events = parse_sse_chunk(&event.data).unwrap_or_default();
+                                        stream::iter(events.into_iter().map(Ok::<_, LlmError>)).boxed()
+                                    }
                                     Err(e) => {
                                         warn!("SSE stream error: {e}");
-                                        Some(Err(LlmError::Stream(e.to_string())))
+                                        stream::once(async move { Err(LlmError::Stream(e.to_string())) }).boxed()
                                     }
                                 }
                             },
@@ -314,10 +317,10 @@ impl LlmProvider for OpenAiProvider {
     }
 }
 
-fn parse_sse_chunk(data: &str) -> Option<Result<StreamEvent, LlmError>> {
+fn parse_sse_chunk(data: &str) -> Option<Vec<StreamEvent>> {
     let value: Value = match serde_json::from_str(data) {
         Ok(v) => v,
-        Err(e) => return Some(Err(LlmError::Json(e))),
+        Err(_) => return None,
     };
 
     let choice = value["choices"].get(0)?;
@@ -326,26 +329,27 @@ fn parse_sse_chunk(data: &str) -> Option<Result<StreamEvent, LlmError>> {
     if let Some(content) = delta["content"].as_str()
         && !content.is_empty()
     {
-        return Some(Ok(StreamEvent::TextDelta {
+        return Some(vec![StreamEvent::TextDelta {
             text: content.to_string(),
-        }));
+        }]);
     }
 
     if let Some(tool_calls) = delta["tool_calls"].as_array() {
         for tc in tool_calls {
+            debug!(tool_call = ?tc, "openai tool_call chunk");
             if let Some(name) = tc["function"]["name"].as_str() {
                 let id = tc["id"].as_str().unwrap_or("").to_string();
-                return Some(Ok(StreamEvent::ToolUseStart {
+                return Some(vec![StreamEvent::ToolUseStart {
                     id,
                     name: name.to_string(),
-                }));
+                }]);
             }
             if let Some(args) = tc["function"]["arguments"].as_str()
                 && !args.is_empty()
             {
-                return Some(Ok(StreamEvent::ToolUseInputDelta {
+                return Some(vec![StreamEvent::ToolUseInputDelta {
                     json: args.to_string(),
-                }));
+                }]);
             }
         }
     }
@@ -356,10 +360,20 @@ fn parse_sse_chunk(data: &str) -> Option<Result<StreamEvent, LlmError>> {
             "length" => StopReason::MaxTokens,
             _ => StopReason::EndTurn,
         };
-        return Some(Ok(StreamEvent::MessageEnd {
+        // Emit ToolUseEnd before MessageEnd when finish_reason is tool_calls
+        if stop_reason == StopReason::ToolUse {
+            return Some(vec![
+                StreamEvent::ToolUseEnd,
+                StreamEvent::MessageEnd {
+                    usage: Usage::default(),
+                    stop_reason,
+                },
+            ]);
+        }
+        return Some(vec![StreamEvent::MessageEnd {
             usage: Usage::default(),
             stop_reason,
-        }));
+        }]);
     }
 
     None

@@ -169,6 +169,11 @@ function onForkSwitchModel(blockId: number, entry: ModelEntry, opts: { backgroun
 function onForkNewThread(blockId: number, opts: { background?: boolean }) {
   chat.forkNewThread(blockId, opts)
 }
+
+async function retryToolCall(toolCallId: string, name: string, input: string) {
+  if (!chat.activeConversationId) return
+  await tauri.retryToolCall(chat.activeConversationId, toolCallId, name, input)
+}
 </script>
 
 <template>
@@ -268,7 +273,15 @@ function onForkNewThread(blockId: number, opts: { background?: boolean }) {
                   :name="block.name"
                   :input="block.input"
                   :result="chat.toolResults.get(block.tool_call_id)"
+                  :error="chat.toolErrors.get(block.tool_call_id)"
                   :collapsed="chat.collapsedToolCalls.has(block.tool_call_id)"
+                  @retry="retryToolCall(block.tool_call_id, block.name, block.input)"
+                />
+                <ToolCallBlock
+                  v-else-if="block.type === 'streaming_tool_call' && !group.blocks.some(b => b.type === 'tool_call' && b.tool_call_id === block.tool_call_id)"
+                  :name="block.name"
+                  :input="block.input"
+                  :collapsed="false"
                 />
                 <div
                   v-else-if="block.type === 'text'"

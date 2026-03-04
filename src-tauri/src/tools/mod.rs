@@ -12,10 +12,12 @@ use crate::store::Store;
 
 /// The outcome of a tool handler invocation.
 pub enum ToolOutcome {
-    /// Handler completed synchronously. Result is ready.
+    /// Handler completed successfully. Result is ready.
     Done(String),
+    /// Handler failed with an error message.
+    Error(String),
     /// Handler enqueued work in a backing store. The backing system
-    /// will call `complete_tool_call` when the work finishes.
+    /// will call `complete_tool_call_block` when the work finishes.
     Pending,
 }
 
@@ -23,7 +25,6 @@ pub enum ToolOutcome {
 pub struct ToolContext<'a> {
     pub conversation_id: i64,
     pub tool_call_id: &'a str,
-    pub pending_tool_call_id: i64,
     pub app: &'a tauri::AppHandle,
 }
 
@@ -86,89 +87,67 @@ impl ToolRegistry {
 
 // ─── Tool call lifecycle ────────────────────────────────────────────────────
 //
-// Phase 1 (accept):    new row (started_at IS NULL) → mark started
-// Phase 2 (execute):   in-progress row → handler executes → write result/error + completed_at
-// Phase 3 (finalize):  finished row → persist block_tool_result → delete row
+// Tool calls are tracked entirely via blocks:
+//   - tool_call block exists → pending
+//   - tool_result block exists (same tool_call_id) → success
+//   - tool_error block exists (same tool_call_id) → failure
+//
+// The scheduler finds pending tool_call blocks and executes them.
 
-/// Phase 1: Accept new tool calls.
+/// Find and execute pending tool calls.
 ///
-/// For each new pending row, marks it as started so the executor can pick it up.
-/// The tool_call block was already created by the stream handler or ConversationActor.
-async fn accept_new_tool_calls(conv_id: i64, app: &tauri::AppHandle) {
-    let store = app.state::<Store>();
-
-    let rows = match store.find_new_tool_calls(conv_id).await {
-        Ok(r) if !r.is_empty() => r,
-        _ => return,
-    };
-
-    for row in &rows {
-        if let Err(e) = store.mark_tool_call_started(row.id).await {
-            warn!(error = %e, id = row.id, "failed to mark tool call started");
-        } else {
-            info!(conv_id, name = %row.name, id = row.id, "tool call accepted");
-        }
-    }
-}
-
-/// Phase 2: Execute in-progress tool calls.
-///
-/// For each started-but-not-completed row, dispatches to the appropriate
-/// handler. Synchronous results are written immediately. Async handlers
-/// write results through their own reactive loops.
+/// For each tool_call block without matching result/error, dispatches to the
+/// appropriate handler. Synchronous results are written immediately. Async
+/// handlers write results through their own reactive loops.
 async fn execute_tool_calls(conv_id: i64, app: &tauri::AppHandle, registry: &ToolRegistry) {
     let store = app.state::<Store>();
 
-    let rows = match store.find_in_progress_tool_calls(conv_id).await {
-        Ok(r) if !r.is_empty() => r,
+    let pending = match store.find_pending_tool_calls(conv_id).await {
+        Ok(p) if !p.is_empty() => p,
         _ => return,
     };
 
-    for row in rows {
-        let handler = match registry.get(&row.name) {
+    for tool_call in pending {
+        let handler = match registry.get(&tool_call.name) {
             Some(h) => h,
             None => {
-                warn!(name = %row.name, "no handler registered for tool");
-                let _ = store.fail_tool_call(row.id, format!("unknown tool: {}", row.name)).await;
+                warn!(name = %tool_call.name, "no handler registered for tool");
+                let _ = store.fail_tool_call_block(
+                    tool_call.conversation_id,
+                    tool_call.tool_call_id.clone(),
+                    format!("unknown tool: {}", tool_call.name),
+                ).await;
                 continue;
             }
         };
 
         let ctx = ToolContext {
-            conversation_id: conv_id,
-            tool_call_id: &row.tool_call_id,
-            pending_tool_call_id: row.id,
+            conversation_id: tool_call.conversation_id,
+            tool_call_id: &tool_call.tool_call_id,
             app,
         };
 
-        info!(name = %row.name, conv_id, "executing tool call");
-        let outcome = handler.execute(&row.input, ctx).await;
+        info!(name = %tool_call.name, conv_id, "executing tool call");
+        let outcome = handler.execute(&tool_call.input, ctx).await;
 
-        if let ToolOutcome::Done(result) = outcome {
-            let _ = store.complete_tool_call(row.id, result).await;
+        match outcome {
+            ToolOutcome::Done(result) => {
+                let _ = store.complete_tool_call_block(
+                    tool_call.conversation_id,
+                    tool_call.tool_call_id.clone(),
+                    result,
+                ).await;
+            }
+            ToolOutcome::Error(error) => {
+                let _ = store.fail_tool_call_block(
+                    tool_call.conversation_id,
+                    tool_call.tool_call_id.clone(),
+                    error,
+                ).await;
+            }
+            ToolOutcome::Pending => {}
         }
     }
-}
-
-/// Phase 3: Finalize completed tool calls.
-///
-/// For each finished row (result or error), persists a `block_tool_result`
-/// on the conversation and deletes the pending row.
-async fn finalize_tool_calls(conv_id: i64, app: &tauri::AppHandle) {
-    let store = app.state::<Store>();
-
-    let rows = match store.find_finished_tool_calls(conv_id).await {
-        Ok(r) if !r.is_empty() => r,
-        _ => return,
-    };
-
-    for row in rows {
-        if let Err(e) = store.finalize_tool_result(row).await {
-            warn!(conv_id, error = %e, "failed to finalize tool result");
-        }
-    }
-
-    info!(conv_id, "finalized tool calls");
 }
 
 // ─── Reactive loops ─────────────────────────────────────────────────────────
@@ -178,9 +157,7 @@ async fn finalize_tool_calls(conv_id: i64, app: &tauri::AppHandle) {
 pub fn spawn_pipeline(conv_id: i64, app: tauri::AppHandle) -> Vec<JoinHandle<()>> {
     let registry = app.state::<ToolRegistry>();
     let mut handles = vec![
-        tokio::spawn(run_acceptor(conv_id, app.clone())),
         tokio::spawn(run_executor(conv_id, app.clone())),
-        tokio::spawn(run_finalizer(conv_id, app.clone())),
     ];
     for handler in registry.handlers.values() {
         if let Some(h) = handler.spawn_reactor(conv_id, app.clone()) {
@@ -188,16 +165,6 @@ pub fn spawn_pipeline(conv_id: i64, app: tauri::AppHandle) -> Vec<JoinHandle<()>
         }
     }
     handles
-}
-
-async fn run_acceptor(conv_id: i64, app: tauri::AppHandle) {
-    let store = app.state::<Store>();
-    let db_changes = store.changes.clone();
-
-    reactive! {
-        db_changes.react();
-        accept_new_tool_calls(conv_id, &app).await;
-    }
 }
 
 async fn run_executor(conv_id: i64, app: tauri::AppHandle) {
@@ -208,15 +175,5 @@ async fn run_executor(conv_id: i64, app: tauri::AppHandle) {
     reactive! {
         db_changes.react();
         execute_tool_calls(conv_id, &app, &registry).await;
-    }
-}
-
-async fn run_finalizer(conv_id: i64, app: tauri::AppHandle) {
-    let store = app.state::<Store>();
-    let db_changes = store.changes.clone();
-
-    reactive! {
-        db_changes.react();
-        finalize_tool_calls(conv_id, &app).await;
     }
 }

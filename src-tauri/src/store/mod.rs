@@ -36,7 +36,7 @@ pub struct CodeExecution {
     pub stderr: Option<String>,
     pub created_at: String,
     pub completed_at: Option<String>,
-    pub pending_tool_call_id: Option<i64>,
+    pub tool_call_id: Option<String>,
 }
 
 /// Minimal shared registry row — just identity, no config.
