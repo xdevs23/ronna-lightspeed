@@ -1,6 +1,7 @@
 mod execute_code;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 
 use tauri::Manager;
 use tokio::task::JoinHandle;
@@ -93,6 +94,26 @@ impl ToolRegistry {
 //   - tool_error block exists (same tool_call_id) → failure
 //
 // The scheduler finds pending tool_call blocks and executes them.
+// In-flight tracking prevents race conditions where the same tool call
+// is executed multiple times.
+
+/// Global tracking of in-flight tool calls per conversation.
+static IN_FLIGHT: once_cell::sync::Lazy<Arc<Mutex<HashMap<i64, HashSet<String>>>>> =
+    once_cell::sync::Lazy::new(|| Arc::new(Mutex::new(HashMap::new())));
+
+/// Try to mark a tool call as in-flight. Returns false if already being processed.
+fn try_mark_in_flight(conv_id: i64, tool_call_id: &str) -> bool {
+    let mut guard = IN_FLIGHT.lock().unwrap();
+    guard.entry(conv_id).or_default().insert(tool_call_id.to_string())
+}
+
+/// Clear in-flight status after tool call completes.
+fn clear_in_flight(conv_id: i64, tool_call_id: &str) {
+    let mut guard = IN_FLIGHT.lock().unwrap();
+    if let Some(set) = guard.get_mut(&conv_id) {
+        set.remove(tool_call_id);
+    }
+}
 
 /// Find and execute pending tool calls.
 ///
@@ -107,7 +128,13 @@ async fn execute_tool_calls(conv_id: i64, app: &tauri::AppHandle, registry: &Too
         _ => return,
     };
 
-    for tool_call in pending {
+for tool_call in pending {
+        // Skip if already in-flight (atomic check-and-mark)
+        if !try_mark_in_flight(conv_id, &tool_call.tool_call_id) {
+            tracing::debug!(conversation_id = conv_id, tool_call_id = %tool_call.tool_call_id, "tool call already in-flight, skipping");
+            continue;
+        }
+
         let handler = match registry.get(&tool_call.name) {
             Some(h) => h,
             None => {
@@ -117,6 +144,7 @@ async fn execute_tool_calls(conv_id: i64, app: &tauri::AppHandle, registry: &Too
                     tool_call.tool_call_id.clone(),
                     format!("unknown tool: {}", tool_call.name),
                 ).await;
+                clear_in_flight(conv_id, &tool_call.tool_call_id);
                 continue;
             }
         };
@@ -137,6 +165,7 @@ async fn execute_tool_calls(conv_id: i64, app: &tauri::AppHandle, registry: &Too
                     tool_call.tool_call_id.clone(),
                     result,
                 ).await;
+                clear_in_flight(conv_id, &tool_call.tool_call_id);
             }
             ToolOutcome::Error(error) => {
                 let _ = store.fail_tool_call_block(
@@ -144,6 +173,7 @@ async fn execute_tool_calls(conv_id: i64, app: &tauri::AppHandle, registry: &Too
                     tool_call.tool_call_id.clone(),
                     error,
                 ).await;
+                clear_in_flight(conv_id, &tool_call.tool_call_id);
             }
             ToolOutcome::Pending => {}
         }

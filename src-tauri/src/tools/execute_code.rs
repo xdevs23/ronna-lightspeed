@@ -21,7 +21,7 @@ impl ToolHandler for ExecuteCodeHandler {
         ToolDefinition {
             name: "execute_code".into(),
             description: "Execute TypeScript code in a sandboxed Deno runtime. \
-                          Returns the result of the last expression."
+                          Use 'return' to return a value."
                 .into(),
             parameters: serde_json::json!({
                 "type": "object",
@@ -98,6 +98,7 @@ pub(super) async fn run_pending(
                     let _ = store.complete_code_execution(exec.id, 1, None, Some(e.to_string())).await;
                     if let Some(tool_call_id) = &exec.tool_call_id {
                         let _ = store.fail_tool_call_block(conv_id, tool_call_id.clone(), error_msg.clone()).await;
+                        super::clear_in_flight(conv_id, tool_call_id);
                     }
                 }
                 return;
@@ -138,6 +139,7 @@ pub(super) async fn run_pending(
                              Accessing environment variables, file system and the like is not allowed.".to_string(),
                         ).await;
                     }
+                    super::clear_in_flight(conv_id, tool_call_id);
                 }
             }
             Err(e) => {
@@ -148,6 +150,7 @@ pub(super) async fn run_pending(
                         tool_call_id.clone(),
                         e.to_string(),
                     ).await;
+                    super::clear_in_flight(conv_id, tool_call_id);
                 }
             }
         }

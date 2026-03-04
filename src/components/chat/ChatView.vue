@@ -18,6 +18,7 @@ import ChatComposer from './ChatComposer.vue'
 import SelectionPopover from './SelectionPopover.vue'
 import ThinkingBlock from './ThinkingBlock.vue'
 import ToolCallBlock from './ToolCallBlock.vue'
+import ToolResultBlock from './ToolResultBlock.vue'
 
 const chat = useChatStore()
 const settings = useSettingsStore()
@@ -170,9 +171,24 @@ function onForkNewThread(blockId: number, opts: { background?: boolean }) {
   chat.forkNewThread(blockId, opts)
 }
 
-async function retryToolCall(toolCallId: string, name: string, input: string) {
-  if (!chat.activeConversationId) return
-  await tauri.retryToolCall(chat.activeConversationId, toolCallId, name, input)
+function findToolCall(toolCallId: string) {
+  return chat.activeBlocks.find(b => 
+    (b.type === 'tool_call' || b.type === 'streaming_tool_call') && b.tool_call_id === toolCallId
+  )
+}
+
+function getToolName(toolCallId: string): string | undefined {
+  const toolCall = findToolCall(toolCallId)
+  if (toolCall && (toolCall.type === 'tool_call' || toolCall.type === 'streaming_tool_call')) {
+    return toolCall.name
+  }
+  return undefined
+}
+
+async function retryToolCallById(toolCallId: string) {
+  const toolCall = findToolCall(toolCallId)
+  if (!toolCall || !chat.activeConversationId) return
+  await tauri.retryToolCall(chat.activeConversationId, toolCallId, toolCall.name, toolCall.input)
 }
 </script>
 
@@ -204,8 +220,25 @@ async function retryToolCall(toolCallId: string, name: string, input: string) {
           :key="gi"
           class="group/msg"
         >
-          <!-- Tool result groups are invisible plumbing — skip rendering -->
-          <template v-if="group.role === 'tool'" />
+          <!-- Tool result group -->
+          <div v-if="group.role === 'tool'" class="flex flex-col items-start gap-1 max-w-[85%]">
+            <template v-for="block in group.blocks" :key="block.id">
+              <ToolResultBlock
+                v-if="block.type === 'tool_result'"
+                :content="block.content"
+                :tool-call-id="block.tool_call_id"
+                :tool-name="getToolName(block.tool_call_id)"
+              />
+              <ToolResultBlock
+                v-else-if="block.type === 'tool_error'"
+                :error="block.error"
+                content=""
+                :tool-call-id="block.tool_call_id"
+                :tool-name="getToolName(block.tool_call_id)"
+                @retry="retryToolCallById(block.tool_call_id)"
+              />
+            </template>
+          </div>
 
           <!-- User group -->
           <div v-else-if="group.role === 'user'" class="flex flex-col items-end gap-1" :data-block-id="groupAnchor(group.blocks)">
@@ -272,15 +305,14 @@ async function retryToolCall(toolCallId: string, name: string, input: string) {
                   v-else-if="block.type === 'tool_call'"
                   :name="block.name"
                   :input="block.input"
-                  :result="chat.toolResults.get(block.tool_call_id)"
-                  :error="chat.toolErrors.get(block.tool_call_id)"
+                  :running="!chat.toolResults.has(block.tool_call_id) && !chat.toolErrors.has(block.tool_call_id)"
                   :collapsed="chat.collapsedToolCalls.has(block.tool_call_id)"
-                  @retry="retryToolCall(block.tool_call_id, block.name, block.input)"
                 />
                 <ToolCallBlock
                   v-else-if="block.type === 'streaming_tool_call' && !group.blocks.some(b => b.type === 'tool_call' && b.tool_call_id === block.tool_call_id)"
                   :name="block.name"
                   :input="block.input"
+                  :running="true"
                   :collapsed="false"
                 />
                 <div
