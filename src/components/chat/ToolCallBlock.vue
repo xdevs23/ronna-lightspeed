@@ -7,6 +7,7 @@ const props = defineProps<{
   input: string
   running?: boolean
   collapsed: boolean
+  hasResult?: boolean
 }>()
 
 const userExpanded = ref(!props.collapsed)
@@ -44,8 +45,11 @@ const rawInput = computed(() => {
 
 <template>
   <div 
-    class="tool-call-block rounded-xl ring-1 overflow-hidden"
-    :class="running ? 'ring-ronna-200 bg-ronna-50/50' : 'ring-border-subtle'"
+    class="tool-call-block ring-1 overflow-hidden"
+    :class="[
+      running ? 'ring-ronna-200 bg-ronna-50/50' : 'ring-border-subtle',
+      hasResult ? 'rounded-t-xl rounded-b-none' : 'rounded-xl'
+    ]"
   >
     <button
       @click="toggleBlock"

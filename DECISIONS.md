@@ -237,7 +237,334 @@ model = "claude-sonnet-4-5-20250929"
 skills = ["frontend-design", "accessibility-audit"]
 ```
 
-## 11. Resolved Design Questions
+---
+
+## Chat Streaming Architecture
+
+The following sections define the streaming architecture for the chat subsystem.
+
+### Frontend as Dumb Terminal
+
+The frontend renders what the backend tells it. It does not infer, fabricate, or preempt state. If the backend hasn't said "you're in phase X," the frontend doesn't show phase X.
+
+No optimistic state. The backend is the single source of truth for every phase transition.
+
+### Structured Blocks End-to-End
+
+Chats are append-only. There is nothing to "send." The frontend tells the backend: "the user composed these blocks, append them to this conversation." The backend owns everything after that.
+
+The command takes **structured blocks**, not a flat string. The composer's block model is preserved end-to-end.
+
+```yaml
+blocks:
+  - type: quote
+    start_block_id: 48
+    start_pos: 12
+    end_pos: 88
+
+  - type: text
+    content: "I think you're right about this."
+```
+
+The backend receives the semantic structure. It decides how to flatten, rewrite, or reformat blocks for each provider. A quote block carries a block ID and a substring range — the backend resolves the actual quoted text. The frontend never converts blocks to markdown.
+
+### Global Event Bus — One Channel, All Events
+
+There is no per-chat channel. There is no per-command callback. There is one global event bus that carries events for all conversations, all projects, all agents. The frontend subscribes once at startup. Events are multiplexed by conversation ID (and later session ID, agent ID, etc.).
+
+This enables:
+- Multi-chat: streaming responses arrive for conversations the user isn't looking at
+- Multi-project: agent events flow regardless of which project is focused
+- Multi-agent: all agent activity is observable from anywhere in the UI
+
+The bus is a single `tauri::ipc::Channel` created at startup and held in backend state. Any backend component (stream task, agent runtime, session manager) can push events through it.
+
+### Events Carry IDs and Flags, Not Content
+
+The event bus is a signaling layer, not a content delivery pipe.
+
+- `{ type: "stream_status", conversation_id, label, subtitle }` — a flag
+- `{ type: "blocks_changed", conversation_id, block_id }` — the frontend fetches blocks by ID
+- `{ type: "stream_done", conversation_id, usage }` — completion signal
+- `{ type: "stream_error", conversation_id, error }` — failure signal
+
+Never: full block objects, base64 images, or serialized histories through the bus. If the frontend needs content, it fetches by ID.
+
+**Why `text_delta` is allowed:** Incremental streaming tokens are small (a few bytes each). They are neither blobs nor large text content. The rule targets full objects, serialized histories, base64 images — things that should never travel through a signaling bus.
+
+### Composer Auto-Save
+
+The composer draft is persisted to the backend periodically:
+
+- After **10 seconds** of typing/editing inactivity, OR
+- Every **30 seconds** unconditionally during active editing
+
+Auto-save is async — never blocks the UI. Subtle UX feedback confirms the save happened (a brief "Saved" indicator that fades).
+
+The draft is stored as structured blocks in relational tables (`drafts`, `draft_blocks`, `draft_block_text`, `draft_block_quote`). The backend always has a recent copy of what the user is composing. No work is ever lost.
+
+### Submit is a State Transition, Not a Data Transfer
+
+When the user clicks submit, the frontend:
+
+1. **Disables the chatbox** to prevent further edits
+2. **Persists the final state** — asks the backend to save the current chatbox content (covers any edits since the last auto-save)
+3. **Promotes the draft to user blocks** — asks the backend to transition the staged blocks into real blocks in the conversation history
+
+The content already exists in the backend from auto-save. Submit is a promotion — the draft becomes real blocks. This means submit can never lose content.
+
+### Conversation State Machine
+
+Every conversation is in one of two states:
+
+#### `active`
+
+Something is happening. The backend is autonomously driving the turn loop — assistant response, tool calls, follow-ups. The frontend does not need to trigger anything. The backend advances all active conversations on its own.
+
+The frontend has **no write operations** on active conversations. The backend handles everything. Once active, the frontend has absolutely no business in write operations.
+
+#### `inactive(reason)`
+
+The conversation is parked. The reason determines UX:
+
+| Reason | Meaning | UX |
+|---|---|---|
+| `stop` | Assistant finished (EOS) | Normal idle state, composer enabled |
+| `interrupted` | User or system interrupted the turn | Resume button |
+| `error` | Irrecoverable error | Error banner with details |
+| `latch` | App restarted while conversation was active | "Pick up where you left off" banner + resume button |
+
+#### Latch on Startup
+
+When the app starts, any conversation that was `active` at shutdown is set to `inactive(latch)`. This prevents agents from resuming unexpectedly with stale context. The user releases the latch either:
+
+- **Per-chat**: resume button in the conversation
+- **Globally**: "Resume all" button in the top-right corner of the app
+
+### Two Representation Layers Per Block
+
+Every block — user and assistant — has two representations:
+
+#### Blocks (source of truth)
+
+The native structured form. What the composer produces, what the UI renders directly.
+
+Stored **relationally** — tables, rows, cells. Zero JSON blobs anywhere. A user block might be `text`, `quote`. An assistant block might be `text`, `code`, `tool_call`, `tool_result`, `thinking`.
+
+Block storage is permanent and immutable once promoted from draft.
+
+#### Provider representation (derived, cached)
+
+What gets sent to the LLM API. Each provider converts blocks to its own wire format. This conversion is the provider's responsibility — the `ProviderModule` trait is where it happens.
+
+The backend provides a harness: block-to-markdown conversion as a utility, block traversal, quote resolution. But the provider decides how to represent the user's intent. A quote block isn't blindly flattened to `> text` — a provider with native citation support emits a citation structure.
+
+Provider representations are cached by the backend to avoid recomputation on every turn. The cache is keyed per block per provider — it can be invalidated and rebuilt from blocks at any time. It is a performance optimization, not a data store.
+
+### Auto-Titling
+
+The backend owns titling entirely. No frontend involvement.
+
+#### Volatile Title
+
+When a conversation has no title, the backend sets a **volatile title** from the first user block (truncated). This is a placeholder — it renders in the sidebar immediately but is marked as auto-generated.
+
+#### LLM-Derived Title
+
+For the first **4 turns** (user → assistant → user → assistant), the backend requests a proper title from the cheapest available model. Each `ProviderModule` exposes a `cheapest_model()` method that returns the fastest/cheapest model identifier (e.g., Haiku for Anthropic/Claude Code, GPT-4o-mini for OpenAI). If no cheap model is available, the volatile title persists.
+
+Title derivation runs asynchronously and never blocks the turn loop.
+
+### Stop Reason and Turn Continuation
+
+When the provider finishes a response, it reports a `StopReason`:
+
+| StopReason | Meaning | Turn loop action |
+|---|---|---|
+| `end_turn` | Model finished, awaits user input | Conversation → `inactive(stop)` |
+| `tool_use` | Model wants to execute tool calls | Execute tools → create tool result block → continue loop |
+| `max_tokens` | Context limit reached | Conversation → `inactive(error)` with context limit detail |
+
+The provider normalizes its wire format into this enum. The turn loop acts on the normalized `StopReason` — it never inspects provider-specific wire data.
+
+### Streaming Persistence
+
+Assistant content is written to DB as it arrives, batched for performance. The DB always has a recent copy of the partial response. If the app crashes, the partial assistant block is preserved — the user sees what was received up to the crash point.
+
+#### Streaming Events as Optimization
+
+`stream_status` events on the bus allow the frontend to update UI without re-fetching from DB on every chunk. This is a **performance optimization** — the bus carries small status updates, the frontend reflects them.
+
+When the stream completes (`stream_done`), the frontend does a final DB fetch of the blocks. This guarantees correctness.
+
+#### Buffering Strategy
+
+The frontend uses a double-buffer: a non-reactive accumulator ingests tokens at wire speed, a reactive buffer is flushed on a timer (~60ms) to coalesce updates and prevent render thrashing.
+
+### UX During Active Turns
+
+As long as the turn loop is running, there must be visible activity indicators. Silence is never acceptable — something must always be moving.
+
+| State | Visual |
+|---|---|
+| User block `sending` | Diffuse light beam traveling along the block border |
+| Assistant `waiting_for_response` | Pulsing dots + status text |
+| Assistant `waiting_for_response` + progress | Pulsing dots + status text + provider subtitle |
+| Assistant `receiving_response` | Streaming text rendering, indicator gone |
+| Assistant `complete` | Static rendered block |
+
+### Database Architecture
+
+The schema is fully relational: no JSON blobs anywhere. Every piece of data has its own column in its own table.
+
+#### Pragmas
+
+```sql
+journal_mode  = WAL        -- write-ahead logging: readers never block writers
+synchronous   = NORMAL     -- fsync only on checkpoint, not per-commit
+foreign_keys  = ON         -- referential integrity
+busy_timeout  = 5000       -- wait up to 5s on lock contention instead of failing
+cache_size    = -8000      -- 8 MB page cache
+```
+
+#### Write Cost Model
+
+With WAL + `synchronous = NORMAL`, transaction commits append to the WAL file and return immediately — no fsync, microsecond-level. The expensive disk I/O only happens during periodic checkpoints.
+
+This means:
+- **Status changes are free.** Single UPDATEs that just append to WAL. Write every state transition immediately.
+- **Streaming text is batched.** Token-level writes would create hundreds of transactions per second. Instead: accumulate in memory, flush to DB every ~500ms.
+
+#### Crash Safety
+
+The DB is always consistent. WAL is append-only, so partial writes cannot corrupt it. The only risk with `synchronous = NORMAL` is that on a **power failure** (not an app crash — actual power loss), the last few transactions since the most recent checkpoint may be lost. For a desktop app, losing the last ~1 second of streaming text during a power outage is acceptable.
+
+#### Core Tables
+
+- `blocks` — primary conversational unit (id, role, block_type, created_at)
+- `conversation_blocks` — junction table enabling forking (block can belong to multiple conversations)
+- `block_text`, `block_quote`, `block_code`, `block_tool_call`, `block_tool_result`, `block_thinking` — type-specific content tables
+- `conversations` — with parent_id for forking, title_volatile flag, state, inactive_reason
+- `code_executions` — status derived from exit_code: IS NULL = pending, = 0 = success, > 0 = failed
+
+---
+
+## Runtime Architecture
+
+### Actor Model
+
+Every runtime concern is an **entity** (actor) that owns its own state and behavior. No bags of free functions that pass IDs around — entities have methods and manage their lifecycle internally.
+
+- **ConversationActor** — a thin event handler. Receives mailbox events (DraftPromoted, BlocksAppended, InterruptRequested, Unlatch) and mutates data (DB writes, signal updates). Does NOT drive turns — that's the scheduler's job. Processes events sequentially from its mailbox, so no mutexes needed for internal state.
+- **Reactive scheduler** — a per-conversation `reactive!` loop spawned alongside the actor. Watches data (latch signal, turn-active signal, SQLite changes) and drives turns + code execution automatically. Owns the Deno runtime and abort handle.
+- **No global conversation registry.** No `HashMap<i64, Conversation>` behind a `Mutex`. The reactor maintains a lightweight routing table (`HashMap<i64, Sender>`) to dispatch events to the right mailbox. This is internal to the reactor, not a shared global.
+
+### IPC = Pure Intent
+
+Tauri IPC commands are **dumb pipes**. They translate frontend actions into bus events and return. No business logic, no store calls, no guards, no spawning.
+
+- `promote_draft` → `bus.send(DraftPromoted { conversation_id })`
+- `append_user_message` → `bus.send(BlocksAppended { conversation_id, blocks })`
+- `interrupt_conversation` → `bus.send(InterruptRequested { conversation_id })`
+- `unlatch_conversation` → `bus.send(UnlatchRequested { conversation_id })`
+
+The frontend sends **intent**, not **actions**. The conversation actor handles the DB mutations. The scheduler reacts to the data change and drives the turn. The IPC layer never touches actors or schedulers directly.
+
+### Reactive Event Pipeline (Lattice)
+
+The event pipeline has two layers: events for intent propagation, and data-driven reactivity for scheduling.
+
+- **EventBus** — dual fan-out to frontend (IPC) and backend (broadcast). Events are typed variants on `BusEvent`. Used for intent (DraftPromoted, InterruptRequested) and notifications (TurnFinished, StreamDone).
+- **Reactor** — subscribes to the bus, routes events to conversation mailboxes by `conversation_id`. Spawns conversation actors on first event. Does not contain business logic — it dispatches.
+- **ConversationActor event loop** — processes mailbox events sequentially. Handlers mutate data: promote draft in DB, insert user blocks, set latch signal, abort turn via shared handle. Handlers **never** start turns, spawn tasks, or call scheduling logic.
+- **Reactive scheduler** — watches data changes, not events. When the DB changes (via SQLite `update_hook`), the scheduler wakes, checks for work (undelivered blocks, pending code executions), and acts.
+- **Data flow**: `DraftPromoted → actor promotes draft in DB → SQLite hook fires → scheduler wakes → sees undelivered blocks → starts turn`. The actor and scheduler are decoupled — the actor writes data, the scheduler reads it.
+- **MCP** — pure stateless transport. Translates HTTP JSON-RPC into a DB row + bus event. Does not know what happens after.
+
+### Reactive Scheduler — Data-Driven Turn Lifecycle
+
+The turn system is **always running**. There is no imperative `start_turn()` — the scheduler watches data and acts when conditions align.
+
+#### The reactive approach
+
+Inspired by Solid.js fine-grained reactivity. The scheduler is a `reactive!` loop that tracks dependencies and re-runs when any dependency changes:
+
+```rust
+reactive! {
+    let latched = read_latched.get();       // Signal<bool> — auto-tracked
+    let active = read_turn_active.get();    // Signal<bool> — auto-tracked
+    db_changes.react();                     // DeferSignal — explicit dependency
+
+    if !latched && !active {
+        run_pending_code(conv_id, &app, &mut deno).await;
+        schedule_turn(conv_id, &app, &abort_handle, &write_active);
+    }
+}
+```
+
+Three data sources, unconditionally tracked every iteration:
+1. **`latched: Signal<bool>`** — when true, the scheduler short-circuits (yields). Set to false by the unlatch handler.
+2. **`turn_active: Signal<bool>`** — when true, a turn is already running. Set to true when a turn spawns, set to false by the completion watcher.
+3. **`db_changes: DeferSignal`** — fires when SQLite's `update_hook` detects writes to `blocks`, `conversation_blocks`, or `code_executions` tables.
+
+The scheduler doesn't care WHO wrote the data or WHY. It just sees the current state and decides what to do. Adding a new trigger is free — any code path that writes to the blocks table automatically wakes the scheduler.
+
+#### Reactivity primitives
+
+- **`Signal<T>`** via `create_signal(initial)` — returns `(ReadSignal<T>, WriteSignal<T>)`. The read side auto-tracks when called inside a `reactive!` body. The write side wakes all subscribers.
+- **`DeferSignal`** — for external change sources (SQLite hooks, timers, OS signals). Created with a setup closure that receives a trigger function. Call `.react()` inside `reactive!` to declare a dependency.
+- **`ChangeLog`** — combines DeferSignal with payload buffer. Buffers `ChangeEvent { action, table, rowid }` from SQLite's update_hook. `drain()` returns accumulated changes + subscribes.
+- **`reactive!` macro** — infinite loop: run body with scope tracking → await any tracked dependency to fire → re-run.
+
+#### SQLite `update_hook` bridge
+
+The `Store` has a `changes: ChangeLog` field wired to rusqlite's `update_hook`. The hook fires synchronously inside each SQL write operation. It buffers the change event and wakes subscribers via `Notify::notify_one()`.
+
+The hook filters by table name — only `blocks`, `conversation_blocks`, and `code_executions` trigger the signal. Title updates, config changes, etc. do not cause unnecessary scheduler wakeups.
+
+#### Completion watcher
+
+When the scheduler starts a turn, it spawns a completion watcher task that:
+1. Awaits the turn's `JoinHandle`
+2. Maps the result to `TurnOutcome` (Complete, ToolUse, MaxTokens, Interrupted, Error)
+3. If interrupted: finalizes the partial assistant block
+4. Emits `TurnFinished` on the bus (for TitleActor and frontend)
+5. Clears the shared `AbortHandle`
+6. Sets `turn_active = false` — wakes the scheduler for the next iteration
+
+#### Architecture invariants
+
+- **Event handlers NEVER start turns.** They mutate data. The scheduler reacts.
+- **The scheduler NEVER processes events.** It reads data. The actor processes events.
+- **No imperative `start_turn()`.** If you find yourself writing one, the data model is wrong.
+- **All three deps are tracked unconditionally** — even when short-circuiting on latched or active. This ensures the scheduler wakes on ANY relevant change.
+- **Code execution is inline in the scheduler body** — it runs before checking for undelivered blocks. The DB write from inserting the result block triggers the scheduler's next iteration.
+
+### Code Execution Runtime
+
+Deno-based code execution is **pure compute** — the Deno process has no direct filesystem access. All host interaction (fs, shell, store, http) goes through the SDK proxy, which routes back to Rust. Ronna mediates all access.
+
+- Code must use `return` to output a value. The harness wraps code in an `AsyncFunction` and returns the result.
+- Results are stored in `code_executions` table. Status is derived from data: `exit_code IS NULL` = pending, `= 0` = success, `> 0` = failed. No status column.
+- The Deno runtime is owned by the **reactive scheduler** (not the ConversationActor). It is lazily spawned on first code execution and killed when the scheduler task is aborted (actor shutdown).
+
+#### Tool Call Lifecycle
+
+Tool calls are tracked entirely via blocks:
+- `tool_call` block exists → pending
+- `tool_result` block exists (same tool_call_id) → success
+- `tool_error` block exists (same tool_call_id) → failure
+
+#### In-Flight Tracking
+
+A global `IN_FLIGHT` static tracks tool calls being executed per conversation (`HashMap<i64, HashSet<String>>`). This prevents race conditions where the same tool call is executed multiple times — the reactive loop fires before the result block is inserted, causing duplicate pickups.
+
+- `try_mark_in_flight(conv_id, tool_call_id)` — atomically check-and-mark, returns false if already in-flight
+- `clear_in_flight(conv_id, tool_call_id)` — clear status after completion
+
+---
+
+## Resolved Design Questions
 
 ### Personality/Tone System
 
@@ -270,107 +597,3 @@ The **team lead or a dedicated merger agent** is responsible for merging worktre
 ### Worktree Storage
 
 `$XDG_DATA_HOME/ronna/worktrees/<project-hash>/<session-name>/` (via the `Platform` trait, Linux-only for now).
-
-### Actor Model
-
-Every runtime concern is an **entity** (actor) that owns its own state and behavior. No bags of free functions that pass IDs around — entities have methods and manage their lifecycle internally.
-
-- **ConversationActor** — a thin event handler. Receives mailbox events (DraftPromoted, MessageAppended, InterruptRequested, Unlatch) and mutates data (DB writes, signal updates). Does NOT drive turns — that's the scheduler's job. Processes events sequentially from its mailbox, so no mutexes needed for internal state.
-- **Reactive scheduler** — a per-conversation `reactive!` loop spawned alongside the actor. Watches data (latch signal, turn-active signal, SQLite changes) and drives turns + code execution automatically. Owns the Deno runtime and abort handle. See "Reactive Scheduler" below.
-- **No global conversation registry.** No `HashMap<i64, Conversation>` behind a `Mutex`. No `with()` accessor. The reactor maintains a lightweight routing table (`HashMap<i64, Sender>`) to dispatch events to the right mailbox. This is internal to the reactor, not a shared global.
-
-### IPC = Pure Intent
-
-Tauri IPC commands are **dumb pipes**. They translate frontend actions into bus events and return. No business logic, no store calls, no guards, no spawning.
-
-- `promote_draft` → `bus.send(DraftPromoted { conversation_id })`
-- `append_user_message` → `bus.send(MessageAppended { conversation_id, blocks })`
-- `interrupt_conversation` → `bus.send(InterruptRequested { conversation_id })`
-- `unlatch_conversation` → `bus.send(UnlatchRequested { conversation_id })`
-
-The frontend sends **intent**, not **actions**. The conversation actor handles the DB mutations. The scheduler reacts to the data change and drives the turn. The IPC layer never touches actors or schedulers directly.
-
-### Reactive Event Pipeline (Lattice)
-
-The event pipeline has two layers: events for intent propagation, and data-driven reactivity for scheduling.
-
-- **EventBus** — dual fan-out to frontend (IPC) and backend (broadcast). Events are typed variants on `BusEvent`. Used for intent (DraftPromoted, InterruptRequested) and notifications (TurnFinished, StreamDone).
-- **Reactor** — subscribes to the bus, routes events to conversation mailboxes by `conversation_id`. Spawns conversation actors on first event. Does not contain business logic — it dispatches.
-- **ConversationActor event loop** — processes mailbox events sequentially. Handlers mutate data: promote draft in DB, insert user message, set latch signal, abort turn via shared handle. Handlers **never** start turns, spawn tasks, or call scheduling logic.
-- **Reactive scheduler** — watches data changes, not events. When the DB changes (via SQLite `update_hook`), the scheduler wakes, checks for work (undelivered messages, pending code executions), and acts. See "Reactive Scheduler" below.
-- **Data flow**: `DraftPromoted → actor promotes draft in DB → SQLite hook fires → scheduler wakes → sees undelivered messages → starts turn`. The actor and scheduler are decoupled — the actor writes data, the scheduler reads it.
-- **MCP** — pure stateless transport. Translates HTTP JSON-RPC into a DB row + bus event. Does not know what happens after.
-
-### Reactive Scheduler — Data-Driven Turn Lifecycle
-
-The turn system is **always running**. There is no imperative `start_turn()` — the scheduler watches data and acts when conditions align.
-
-#### The problem with imperative turn kickoff
-
-The old design had `start_turn()` called from event handlers: `handle_draft_promoted`, `handle_message_appended`, `handle_unlatch`, `execute_pending_code`. Each call site was a potential bug — miss one and turns silently stop. Adding new triggers required finding every call site. The unlatch handler had to check for crash-recovery messages and call `start_turn()` itself, mixing concerns.
-
-#### The reactive approach
-
-Inspired by Solid.js fine-grained reactivity. The scheduler is a `reactive!` loop that tracks dependencies and re-runs when any dependency changes:
-
-```rust
-reactive! {
-    let latched = read_latched.get();       // Signal<bool> — auto-tracked
-    let active = read_turn_active.get();    // Signal<bool> — auto-tracked
-    db_changes.react();                     // DeferSignal — explicit dependency
-
-    if !latched && !active {
-        run_pending_code(conv_id, &app, &mut deno).await;
-        schedule_turn(conv_id, &app, &abort_handle, &write_active);
-    }
-}
-```
-
-Three data sources, unconditionally tracked every iteration:
-1. **`latched: Signal<bool>`** — when true, the scheduler short-circuits (yields). Set to false by the unlatch handler.
-2. **`turn_active: Signal<bool>`** — when true, a turn is already running. Set to true when a turn spawns, set to false by the completion watcher.
-3. **`db_changes: DeferSignal`** — fires when SQLite's `update_hook` detects writes to `messages`, `chat_messages`, or `code_executions` tables.
-
-The scheduler doesn't care WHO wrote the data or WHY. It just sees the current state and decides what to do. Adding a new trigger is free — any code path that writes to the messages table automatically wakes the scheduler.
-
-#### Reactivity primitives (`src/reactivity.rs`)
-
-- **`Signal<T>`** via `create_signal(initial)` — returns `(ReadSignal<T>, WriteSignal<T>)`. The read side auto-tracks when called inside a `reactive!` body. The write side wakes all subscribers.
-- **`DeferSignal`** — for external change sources (SQLite hooks, timers, OS signals). Created with a setup closure that receives a trigger function. Call `.react()` inside `reactive!` to declare a dependency.
-- **`reactive!` macro** — infinite loop: run body with scope tracking → await any tracked dependency to fire → re-run. Uses `tokio::task_local` for scope propagation and `Weak<Notify>` subscriber lists for automatic cleanup.
-- **Module naming**: the module is `reactivity` (not `reactive`) because `reactive!` is a `#[macro_export]` macro at the crate root. Same-name module and macro cause resolution conflicts in Rust.
-
-#### SQLite `update_hook` bridge
-
-The `Store` has a `changes: DeferSignal` field wired to rusqlite's `update_hook`. The hook fires synchronously inside each SQL write operation. It calls the DeferSignal trigger, which wakes subscribers via `Notify::notify_one()` (stores a permit, so signals between the reactive body finishing and the await are not lost).
-
-The hook filters by table name — only `messages`, `chat_messages`, and `code_executions` trigger the signal. Title updates, config changes, etc. do not cause unnecessary scheduler wakeups.
-
-rusqlite requires the `hooks` feature for `update_hook`.
-
-#### Completion watcher
-
-When the scheduler starts a turn, it spawns a completion watcher task that:
-1. Awaits the turn's `JoinHandle`
-2. Maps the result to `TurnOutcome` (Complete, ToolUse, MaxTokens, Interrupted, Error)
-3. If interrupted: finalizes the partial assistant message (marks complete, emits StreamDone)
-4. Emits `TurnFinished` on the bus (for TitleActor and frontend)
-5. Clears the shared `AbortHandle`
-6. Sets `turn_active = false` — wakes the scheduler for the next iteration
-
-#### Architecture invariants
-
-- **Event handlers NEVER start turns.** They mutate data. The scheduler reacts.
-- **The scheduler NEVER processes events.** It reads data. The actor processes events.
-- **No imperative `start_turn()`.** If you find yourself writing one, the data model is wrong.
-- **All three deps are tracked unconditionally** — even when short-circuiting on latched or active. This ensures the scheduler wakes on ANY relevant change.
-- **Code execution is inline in the scheduler body** — it runs before checking for undelivered messages. The DB write from inserting the result message triggers the scheduler's next iteration, which sees the undelivered message and starts a turn.
-
-### Code Execution Runtime
-
-Deno-based code execution is **pure compute** — the Deno process has no direct filesystem access. All host interaction (fs, shell, store, http) goes through the SDK proxy, which routes back to Rust. Ronna mediates all access.
-
-- Code must return a JSON-serializable value. The harness wraps returns through `JSON.stringify()`.
-- Results are stored in `code_executions` table. Status is derived from data: `exit_code IS NULL` = pending, `= 0` = success, `> 0` = failed. No status column.
-- A message is created pointing to the CE row. The message carries `delivered_at` for crash-recovery redelivery tracking.
-- The Deno runtime is owned by the **reactive scheduler** (not the ConversationActor). It is lazily spawned on first code execution and killed when the scheduler task is aborted (actor shutdown).

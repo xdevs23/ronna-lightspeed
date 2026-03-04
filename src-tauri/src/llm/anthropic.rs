@@ -283,17 +283,26 @@ impl LlmProvider for AnthropicProvider {
                         }
 
                         info!("anthropic stream connected");
-                        let sse = response.bytes_stream().eventsource().filter_map(
-                            |result| async move {
-                                match result {
-                                    Ok(event) => parse_sse_event(&event.data),
+                        
+                        // Buffer for tool events - they're emitted after MessageEnd
+                        let tool_buffer: Vec<StreamEvent> = Vec::new();
+                        
+                        let sse = response.bytes_stream().eventsource()
+                            .scan(tool_buffer, |buffer, result| {
+                                let events: Vec<Result<StreamEvent, LlmError>> = match result {
+                                    Ok(event) => {
+                                        parse_sse_event(&event.data, buffer)
+                                    }
                                     Err(e) => {
                                         warn!("SSE stream error: {e}");
-                                        Some(Err(LlmError::Stream(e.to_string())))
+                                        vec![Err(LlmError::Stream(e.to_string()))]
                                     }
-                                }
-                            },
-                        );
+                                };
+                                futures::future::ready(Some(events))
+                            })
+                            .flat_map(|events| {
+                                stream::iter(events)
+                            });
 
                         Some((Ok(StreamEvent::Connected), Phase::Streaming(Box::pin(sse))))
                     }
@@ -308,40 +317,49 @@ impl LlmProvider for AnthropicProvider {
     }
 }
 
-fn parse_sse_event(data: &str) -> Option<Result<StreamEvent, LlmError>> {
+fn parse_sse_event(data: &str, tool_buffer: &mut Vec<StreamEvent>) -> Vec<Result<StreamEvent, LlmError>> {
     let value: Value = match serde_json::from_str(data) {
         Ok(v) => v,
-        Err(e) => return Some(Err(LlmError::Json(e))),
+        Err(e) => return vec![Err(LlmError::Json(e))],
     };
 
-    let event_type = value["type"].as_str()?;
+    let event_type = match value["type"].as_str() {
+        Some(t) => t,
+        None => return vec![],
+    };
 
     match event_type {
         "content_block_delta" => {
-            let delta_type = value["delta"]["type"].as_str()?;
+            let delta_type = match value["delta"]["type"].as_str() {
+                Some(t) => t,
+                None => return vec![],
+            };
             match delta_type {
                 "text_delta" => {
-                    let text = value["delta"]["text"].as_str()?.to_string();
-                    Some(Ok(StreamEvent::TextDelta { text }))
+                    let text = value["delta"]["text"].as_str().unwrap_or("").to_string();
+                    vec![Ok(StreamEvent::TextDelta { text })]
                 }
                 "input_json_delta" => {
-                    let json = value["delta"]["partial_json"].as_str()?.to_string();
-                    Some(Ok(StreamEvent::ToolUseInputDelta { json }))
+                    let json = value["delta"]["partial_json"].as_str().unwrap_or("").to_string();
+                    tool_buffer.push(StreamEvent::ToolUseInputDelta { json });
+                    vec![]
                 }
-                _ => None,
+                _ => vec![],
             }
         }
         "content_block_start" => {
-            let block_type = value["content_block"]["type"].as_str()?;
+            let block_type = value["content_block"]["type"].as_str().unwrap_or("");
             if block_type == "tool_use" {
-                let id = value["content_block"]["id"].as_str()?.to_string();
-                let name = value["content_block"]["name"].as_str()?.to_string();
-                Some(Ok(StreamEvent::ToolUseStart { id, name }))
-            } else {
-                None
+                let id = value["content_block"]["id"].as_str().unwrap_or("").to_string();
+                let name = value["content_block"]["name"].as_str().unwrap_or("").to_string();
+                tool_buffer.push(StreamEvent::ToolUseStart { id, name });
             }
+            vec![]
         }
-        "content_block_stop" => Some(Ok(StreamEvent::ToolUseEnd)),
+        "content_block_stop" => {
+            tool_buffer.push(StreamEvent::ToolUseEnd);
+            vec![]
+        }
         "message_delta" => {
             let stop_reason = match value["delta"]["stop_reason"].as_str() {
                 Some("tool_use") => StopReason::ToolUse,
@@ -352,9 +370,15 @@ fn parse_sse_event(data: &str) -> Option<Result<StreamEvent, LlmError>> {
                 input_tokens: 0,
                 output_tokens: value["usage"]["output_tokens"].as_u64().unwrap_or(0) as u32,
             };
-            Some(Ok(StreamEvent::MessageEnd { usage, stop_reason }))
+
+            // Emit MessageEnd first, then buffered tool events
+            let mut events = vec![Ok(StreamEvent::MessageEnd { usage, stop_reason })];
+            for event in tool_buffer.drain(..) {
+                events.push(Ok(event));
+            }
+            events
         }
-        _ => None,
+        _ => vec![],
     }
 }
 

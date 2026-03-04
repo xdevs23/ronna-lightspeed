@@ -7,6 +7,7 @@ const props = defineProps<{
   error?: string
   toolCallId?: string
   toolName?: string
+  following?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -43,8 +44,11 @@ const displayName = computed(() => {
 
 <template>
   <div 
-    class="tool-result-block rounded-xl ring-1 overflow-hidden"
-    :class="error ? 'ring-danger-subtle bg-danger-subtle/30' : 'ring-border-subtle'"
+    class="tool-result-block ring-1 overflow-hidden"
+    :class="[
+      error ? 'ring-danger-subtle bg-danger-subtle/30' : 'ring-border-subtle',
+      following ? 'rounded-t-none rounded-b-xl' : 'rounded-xl'
+    ]"
   >
     <button
       @click="toggle"

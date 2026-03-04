@@ -30,6 +30,7 @@ const { following, isAtBottom, onScroll, scrollToBottom, resume, activate, toggl
 const { selection, clear: clearSelection } = useTextSelection(scrollEl)
 const editingBlockId = ref<number | null>(null)
 const forkMenuBlockId = ref<number | null>(null)
+const renderedToolResults = ref(new Set<string>())
 
 const activeModel = computed((): ModelEntry | null =>
   chat.activeConversation?.model ?? settings.chatModelEntry,
@@ -185,6 +186,24 @@ function getToolName(toolCallId: string): string | undefined {
   return undefined
 }
 
+function getToolResult(toolCallId: string): Block | undefined {
+  return chat.activeBlocks.find(b => 
+    b.type === 'tool_result' && b.tool_call_id === toolCallId
+  )
+}
+
+function getToolError(toolCallId: string): Block | undefined {
+  return chat.activeBlocks.find(b => 
+    b.type === 'tool_error' && b.tool_call_id === toolCallId
+  )
+}
+
+function hasToolCall(toolCallId: string): boolean {
+  return chat.activeBlocks.some(b => 
+    (b.type === 'tool_call' || b.type === 'streaming_tool_call') && b.tool_call_id === toolCallId
+  )
+}
+
 async function retryToolCallById(toolCallId: string) {
   const toolCall = findToolCall(toolCallId)
   if (!toolCall || !chat.activeConversationId) return
@@ -220,17 +239,17 @@ async function retryToolCallById(toolCallId: string) {
           :key="gi"
           class="group/msg"
         >
-          <!-- Tool result group -->
-          <div v-if="group.role === 'tool'" class="flex flex-col items-start gap-1 max-w-[85%]">
+          <!-- Tool result group (only for orphaned results without tool_call blocks) -->
+          <div v-if="group.role === 'tool' && group.blocks.some(b => !hasToolCall(b.tool_call_id))" class="flex flex-col items-start gap-1 max-w-[85%]">
             <template v-for="block in group.blocks" :key="block.id">
               <ToolResultBlock
-                v-if="block.type === 'tool_result'"
+                v-if="block.type === 'tool_result' && !hasToolCall(block.tool_call_id)"
                 :content="block.content"
                 :tool-call-id="block.tool_call_id"
                 :tool-name="getToolName(block.tool_call_id)"
               />
               <ToolResultBlock
-                v-else-if="block.type === 'tool_error'"
+                v-else-if="block.type === 'tool_error' && !hasToolCall(block.tool_call_id)"
                 :error="block.error"
                 content=""
                 :tool-call-id="block.tool_call_id"
@@ -301,13 +320,35 @@ async function retryToolCallById(toolCallId: string) {
                   :content="block.content"
                   :done="false"
                 />
-                <ToolCallBlock
+                <div 
                   v-else-if="block.type === 'tool_call'"
-                  :name="block.name"
-                  :input="block.input"
-                  :running="!chat.toolResults.has(block.tool_call_id) && !chat.toolErrors.has(block.tool_call_id)"
-                  :collapsed="chat.collapsedToolCalls.has(block.tool_call_id)"
-                />
+                  class="flex flex-col"
+                >
+                  <ToolCallBlock
+                    :name="block.name"
+                    :input="block.input"
+                    :running="!chat.toolResults.has(block.tool_call_id) && !chat.toolErrors.has(block.tool_call_id)"
+                    :collapsed="chat.collapsedToolCalls.has(block.tool_call_id)"
+                    :has-result="chat.toolResults.has(block.tool_call_id) || chat.toolErrors.has(block.tool_call_id)"
+                  />
+                  <ToolResultBlock
+                    v-if="chat.toolResults.has(block.tool_call_id)"
+                    :content="getToolResult(block.tool_call_id)!.content"
+                    :tool-call-id="block.tool_call_id"
+                    :tool-name="block.name"
+                    :following="true"
+                    @retry="retryToolCallById(block.tool_call_id)"
+                  />
+                  <ToolResultBlock
+                    v-else-if="chat.toolErrors.has(block.tool_call_id)"
+                    :error="getToolError(block.tool_call_id)!.error"
+                    content=""
+                    :tool-call-id="block.tool_call_id"
+                    :tool-name="block.name"
+                    :following="true"
+                    @retry="retryToolCallById(block.tool_call_id)"
+                  />
+                </div>
                 <ToolCallBlock
                   v-else-if="block.type === 'streaming_tool_call' && !group.blocks.some(b => b.type === 'tool_call' && b.tool_call_id === block.tool_call_id)"
                   :name="block.name"

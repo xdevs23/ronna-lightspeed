@@ -288,21 +288,30 @@ impl LlmProvider for OpenAiProvider {
                         }
 
                         info!("openai stream connected");
-                        let sse = response.bytes_stream().eventsource().flat_map(
-                            |result| {
-                                match result {
-                                    Ok(event) if event.data == SSE_DONE => stream::empty().boxed(),
+                        
+                        // Buffer for tool events - they're emitted after MessageEnd
+                        let tool_buffer: Vec<StreamEvent> = Vec::new();
+                        
+                        let sse = response.bytes_stream().eventsource()
+                            .scan(tool_buffer, |buffer, result| {
+                                let events: Vec<Result<StreamEvent, LlmError>> = match result {
+                                    Ok(event) if event.data == SSE_DONE => {
+                                        // Drain any remaining tool events at stream end
+                                        buffer.drain(..).map(Ok).collect()
+                                    }
                                     Ok(event) => {
-                                        let events = parse_sse_chunk(&event.data).unwrap_or_default();
-                                        stream::iter(events.into_iter().map(Ok::<_, LlmError>)).boxed()
+                                        parse_sse_chunk(&event.data, buffer)
                                     }
                                     Err(e) => {
                                         warn!("SSE stream error: {e}");
-                                        stream::once(async move { Err(LlmError::Stream(e.to_string())) }).boxed()
+                                        vec![Err(LlmError::Stream(e.to_string()))]
                                     }
-                                }
-                            },
-                        );
+                                };
+                                futures::future::ready(Some(events))
+                            })
+                            .flat_map(|events| {
+                                stream::iter(events)
+                            });
 
                         Some((Ok(StreamEvent::Connected), Phase::Streaming(Box::pin(sse))))
                     }
@@ -317,66 +326,76 @@ impl LlmProvider for OpenAiProvider {
     }
 }
 
-fn parse_sse_chunk(data: &str) -> Option<Vec<StreamEvent>> {
+fn parse_sse_chunk(data: &str, tool_buffer: &mut Vec<StreamEvent>) -> Vec<Result<StreamEvent, LlmError>> {
     let value: Value = match serde_json::from_str(data) {
         Ok(v) => v,
-        Err(_) => return None,
+        Err(_) => return vec![],
     };
 
-    let choice = value["choices"].get(0)?;
+    let choice = match value["choices"].get(0) {
+        Some(c) => c,
+        None => return vec![],
+    };
     let delta = &choice["delta"];
 
+    // Text content passes through immediately
     if let Some(content) = delta["content"].as_str()
         && !content.is_empty()
     {
-        return Some(vec![StreamEvent::TextDelta {
+        return vec![Ok(StreamEvent::TextDelta {
             text: content.to_string(),
-        }]);
+        })];
     }
 
+    // Tool calls are buffered until MessageEnd
     if let Some(tool_calls) = delta["tool_calls"].as_array() {
         for tc in tool_calls {
             debug!(tool_call = ?tc, "openai tool_call chunk");
             if let Some(name) = tc["function"]["name"].as_str() {
                 let id = tc["id"].as_str().unwrap_or("").to_string();
-                return Some(vec![StreamEvent::ToolUseStart {
+                tool_buffer.push(StreamEvent::ToolUseStart {
                     id,
                     name: name.to_string(),
-                }]);
+                });
             }
             if let Some(args) = tc["function"]["arguments"].as_str()
                 && !args.is_empty()
             {
-                return Some(vec![StreamEvent::ToolUseInputDelta {
+                tool_buffer.push(StreamEvent::ToolUseInputDelta {
                     json: args.to_string(),
-                }]);
+                });
             }
         }
+        return vec![];
     }
 
+    // Finish reason: emit MessageEnd first, then buffered tool events
     if let Some(reason) = choice["finish_reason"].as_str() {
         let stop_reason = match reason {
             "tool_calls" => StopReason::ToolUse,
             "length" => StopReason::MaxTokens,
             _ => StopReason::EndTurn,
         };
-        // Emit ToolUseEnd before MessageEnd when finish_reason is tool_calls
-        if stop_reason == StopReason::ToolUse {
-            return Some(vec![
-                StreamEvent::ToolUseEnd,
-                StreamEvent::MessageEnd {
-                    usage: Usage::default(),
-                    stop_reason,
-                },
-            ]);
-        }
-        return Some(vec![StreamEvent::MessageEnd {
+
+        let mut events = vec![Ok(StreamEvent::MessageEnd {
             usage: Usage::default(),
             stop_reason,
-        }]);
+        })];
+
+        // Emit buffered tool events after MessageEnd
+        for event in tool_buffer.drain(..) {
+            events.push(Ok(event));
+        }
+
+        // Emit ToolUseEnd if this was a tool_use stop
+        if reason == "tool_calls" {
+            events.push(Ok(StreamEvent::ToolUseEnd));
+        }
+
+        return events;
     }
 
-    None
+    vec![]
 }
 
 // --- Wire types for OpenAI API serialization ---
