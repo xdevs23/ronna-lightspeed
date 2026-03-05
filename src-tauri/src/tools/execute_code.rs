@@ -4,7 +4,7 @@ use tracing::info;
 
 use crate::llm::types::ToolDefinition;
 use crate::reactive;
-use crate::runtime::{self, DenoRuntime, proxy::AppProxyHandler};
+use crate::runtime::{self, DenoRuntime, proxy::{AppProxyHandler, LspSdkHandler}};
 use crate::store::Store;
 
 use super::{ToolContext, ToolHandler, ToolOutcome};
@@ -65,19 +65,21 @@ impl ToolHandler for ExecuteCodeHandler {
 async fn run_executor(conv_id: i64, app: tauri::AppHandle) {
     let store = app.state::<Store>();
     let db_changes = store.changes.clone();
+    let harness = runtime::harness_path(&app);
     let mut deno: Option<DenoRuntime> = None;
+    let lsp = LspSdkHandler::new(harness);
 
     reactive! {
         db_changes.react();
-        run_pending(conv_id, &app, &mut deno).await;
+        run_pending(conv_id, &app, &mut deno, &lsp).await;
     }
 }
 
-/// Run all pending code executions and persist results as tool blocks.
 pub(super) async fn run_pending(
     conv_id: i64,
     app: &tauri::AppHandle,
     deno: &mut Option<DenoRuntime>,
+    lsp: &LspSdkHandler,
 ) {
     let store = app.state::<Store>();
     let harness = runtime::harness_path(app);
@@ -112,7 +114,7 @@ pub(super) async fn run_pending(
 
     for exec in &pending {
         info!(conversation_id = conv_id, exec_id = exec.id, "executing code");
-        let proxy = AppProxyHandler::new(&store, conv_id, harness.clone());
+        let proxy = AppProxyHandler::new(&store, conv_id, lsp.clone());
         let exec_id_str = exec.id.to_string();
         let result = rt.execute(&exec_id_str, &exec.code, &proxy).await;
 

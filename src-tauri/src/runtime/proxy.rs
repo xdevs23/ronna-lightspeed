@@ -9,25 +9,108 @@ use crate::store::Store;
 
 use super::lsp::LspManager;
 
-/// Trait for handling proxy requests from Deno.
 #[async_trait::async_trait]
 pub trait ProxyHandler: Send + Sync {
     async fn handle(&self, method: &str, params: Value) -> Result<Value, String>;
 }
 
-/// Routes proxy requests to the appropriate Rust subsystem.
+#[derive(Clone)]
+pub struct LspSdkHandler {
+    manager: Arc<Mutex<LspManager>>,
+}
+
+impl LspSdkHandler {
+    pub fn new(workspace: PathBuf) -> Self {
+        Self {
+            manager: Arc::new(Mutex::new(LspManager::new(workspace))),
+        }
+    }
+
+    pub async fn handle(&self, method: &str, params: Value) -> Result<Value, String> {
+        let mut lsp = self.manager.lock().await;
+        
+        match method {
+            "lsp.completions" => {
+                let file = params["file"].as_str().ok_or("lsp.completions: missing 'file' param")?;
+                let line = params["line"].as_u64().ok_or("lsp.completions: missing 'line' param")? as u32;
+                let character = params["character"].as_u64().ok_or("lsp.completions: missing 'character' param")? as u32;
+                
+                lsp.completions(PathBuf::from(file).as_path(), line, character)
+                    .await
+                    .map(|items| serde_json::to_value(items).unwrap_or(Value::Null))
+                    .map_err(|e| format!("lsp.completions: {e}"))
+            }
+
+            "lsp.definition" => {
+                let file = params["file"].as_str().ok_or("lsp.definition: missing 'file' param")?;
+                let line = params["line"].as_u64().ok_or("lsp.definition: missing 'line' param")? as u32;
+                let character = params["character"].as_u64().ok_or("lsp.definition: missing 'character' param")? as u32;
+                
+                lsp.definition(PathBuf::from(file).as_path(), line, character)
+                    .await
+                    .map(|loc| serde_json::to_value(loc).unwrap_or(Value::Null))
+                    .map_err(|e| format!("lsp.definition: {e}"))
+            }
+
+            "lsp.hover" => {
+                let file = params["file"].as_str().ok_or("lsp.hover: missing 'file' param")?;
+                let line = params["line"].as_u64().ok_or("lsp.hover: missing 'line' param")? as u32;
+                let character = params["character"].as_u64().ok_or("lsp.hover: missing 'character' param")? as u32;
+                
+                lsp.hover(PathBuf::from(file).as_path(), line, character)
+                    .await
+                    .map(|content| serde_json::to_value(content).unwrap_or(Value::Null))
+                    .map_err(|e| format!("lsp.hover: {e}"))
+            }
+
+            "lsp.references" => {
+                let file = params["file"].as_str().ok_or("lsp.references: missing 'file' param")?;
+                let line = params["line"].as_u64().ok_or("lsp.references: missing 'line' param")? as u32;
+                let character = params["character"].as_u64().ok_or("lsp.references: missing 'character' param")? as u32;
+                
+                lsp.references(PathBuf::from(file).as_path(), line, character)
+                    .await
+                    .map(|locs| serde_json::to_value(locs).unwrap_or(Value::Null))
+                    .map_err(|e| format!("lsp.references: {e}"))
+            }
+
+            "lsp.signature" => {
+                let file = params["file"].as_str().ok_or("lsp.signature: missing 'file' param")?;
+                let line = params["line"].as_u64().ok_or("lsp.signature: missing 'line' param")? as u32;
+                let character = params["character"].as_u64().ok_or("lsp.signature: missing 'character' param")? as u32;
+                
+                lsp.signature(PathBuf::from(file).as_path(), line, character)
+                    .await
+                    .map(|sig| serde_json::to_value(sig).unwrap_or(Value::Null))
+                    .map_err(|e| format!("lsp.signature: {e}"))
+            }
+
+            "lsp.documentSymbols" => {
+                let file = params["file"].as_str().ok_or("lsp.documentSymbols: missing 'file' param")?;
+                
+                lsp.document_symbols(PathBuf::from(file).as_path())
+                    .await
+                    .map(|symbols| serde_json::to_value(symbols).unwrap_or(Value::Null))
+                    .map_err(|e| format!("lsp.documentSymbols: {e}"))
+            }
+
+            _ => Err(format!("unknown lsp method: {method}")),
+        }
+    }
+}
+
 pub struct AppProxyHandler<'a> {
     store: &'a Store,
     conversation_id: i64,
-    lsp: Arc<Mutex<LspManager>>,
+    lsp: LspSdkHandler,
 }
 
 impl<'a> AppProxyHandler<'a> {
-    pub fn new(store: &'a Store, conversation_id: i64, workspace: PathBuf) -> Self {
+    pub fn new(store: &'a Store, conversation_id: i64, lsp: LspSdkHandler) -> Self {
         Self {
             store,
             conversation_id,
-            lsp: Arc::new(Mutex::new(LspManager::new(workspace))),
+            lsp,
         }
     }
 }
@@ -85,74 +168,8 @@ impl ProxyHandler for AppProxyHandler<'_> {
                 })
                 .map_err(|e| e.to_string()),
 
-            "lsp.completions" => {
-                let file = params["file"].as_str().ok_or("lsp.completions: missing 'file' param")?;
-                let line = params["line"].as_u64().ok_or("lsp.completions: missing 'line' param")? as u32;
-                let character = params["character"].as_u64().ok_or("lsp.completions: missing 'character' param")? as u32;
-                
-                let mut lsp = self.lsp.lock().await;
-                lsp.completions(PathBuf::from(file).as_path(), line, character)
-                    .await
-                    .map(|items| serde_json::to_value(items).unwrap_or(Value::Null))
-                    .map_err(|e| format!("lsp.completions: {e}"))
-            }
-
-            "lsp.definition" => {
-                let file = params["file"].as_str().ok_or("lsp.definition: missing 'file' param")?;
-                let line = params["line"].as_u64().ok_or("lsp.definition: missing 'line' param")? as u32;
-                let character = params["character"].as_u64().ok_or("lsp.definition: missing 'character' param")? as u32;
-                
-                let mut lsp = self.lsp.lock().await;
-                lsp.definition(PathBuf::from(file).as_path(), line, character)
-                    .await
-                    .map(|loc| serde_json::to_value(loc).unwrap_or(Value::Null))
-                    .map_err(|e| format!("lsp.definition: {e}"))
-            }
-
-            "lsp.hover" => {
-                let file = params["file"].as_str().ok_or("lsp.hover: missing 'file' param")?;
-                let line = params["line"].as_u64().ok_or("lsp.hover: missing 'line' param")? as u32;
-                let character = params["character"].as_u64().ok_or("lsp.hover: missing 'character' param")? as u32;
-                
-                let mut lsp = self.lsp.lock().await;
-                lsp.hover(PathBuf::from(file).as_path(), line, character)
-                    .await
-                    .map(|content| serde_json::to_value(content).unwrap_or(Value::Null))
-                    .map_err(|e| format!("lsp.hover: {e}"))
-            }
-
-            "lsp.references" => {
-                let file = params["file"].as_str().ok_or("lsp.references: missing 'file' param")?;
-                let line = params["line"].as_u64().ok_or("lsp.references: missing 'line' param")? as u32;
-                let character = params["character"].as_u64().ok_or("lsp.references: missing 'character' param")? as u32;
-                
-                let mut lsp = self.lsp.lock().await;
-                lsp.references(PathBuf::from(file).as_path(), line, character)
-                    .await
-                    .map(|locs| serde_json::to_value(locs).unwrap_or(Value::Null))
-                    .map_err(|e| format!("lsp.references: {e}"))
-            }
-
-            "lsp.signature" => {
-                let file = params["file"].as_str().ok_or("lsp.signature: missing 'file' param")?;
-                let line = params["line"].as_u64().ok_or("lsp.signature: missing 'line' param")? as u32;
-                let character = params["character"].as_u64().ok_or("lsp.signature: missing 'character' param")? as u32;
-                
-                let mut lsp = self.lsp.lock().await;
-                lsp.signature(PathBuf::from(file).as_path(), line, character)
-                    .await
-                    .map(|sig| serde_json::to_value(sig).unwrap_or(Value::Null))
-                    .map_err(|e| format!("lsp.signature: {e}"))
-            }
-
-            "lsp.documentSymbols" => {
-                let file = params["file"].as_str().ok_or("lsp.documentSymbols: missing 'file' param")?;
-                
-                let mut lsp = self.lsp.lock().await;
-                lsp.document_symbols(PathBuf::from(file).as_path())
-                    .await
-                    .map(|symbols| serde_json::to_value(symbols).unwrap_or(Value::Null))
-                    .map_err(|e| format!("lsp.documentSymbols: {e}"))
+            method if method.starts_with("lsp.") => {
+                self.lsp.handle(method, params).await
             }
 
             method if method.starts_with("agent.") => {
