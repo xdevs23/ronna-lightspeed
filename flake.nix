@@ -83,7 +83,7 @@
           '';
           outputHashMode = "recursive";
           outputHashAlgo = "sha256";
-          outputHash = "sha256-TCSRfY2UwTeWb0Bq6CaiUwodXGmQQAe1bn96mkqJUFs=";
+          outputHash = "sha256-hBOpTQFQkkVjPxGl+WUPsP+7R9qT9Sduq/cTMFQkgPU=";
         };
 
         # Fixed-output derivation: vendor Deno standard library for the runtime harness
