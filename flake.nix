@@ -169,6 +169,7 @@
               ./src-tauri/Cargo.lock
               ./src-tauri/build.rs
               ./src-tauri/tauri.conf.json
+              ./src-tauri/capabilities
               ./src-tauri/src
               ./src-tauri/tests
               ./src-tauri/icons
