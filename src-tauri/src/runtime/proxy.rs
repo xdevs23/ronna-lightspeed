@@ -30,68 +30,12 @@ impl LspSdkHandler {
         let mut lsp = self.manager.lock().await;
         
         match method {
-            "lsp.completions" => {
-                let file = params["file"].as_str().ok_or("lsp.completions: missing 'file' param")?;
-                let line = params["line"].as_u64().ok_or("lsp.completions: missing 'line' param")? as u32;
-                let character = params["character"].as_u64().ok_or("lsp.completions: missing 'character' param")? as u32;
-                
-                lsp.completions(PathBuf::from(file).as_path(), line, character)
+            "lsp.inspect" => {
+                let name = params["name"].as_str().ok_or("lsp.inspect: missing 'name' param")?;
+                lsp.inspect(name)
                     .await
-                    .map(|items| serde_json::to_value(items).unwrap_or(Value::Null))
-                    .map_err(|e| format!("lsp.completions: {e}"))
-            }
-
-            "lsp.definition" => {
-                let file = params["file"].as_str().ok_or("lsp.definition: missing 'file' param")?;
-                let line = params["line"].as_u64().ok_or("lsp.definition: missing 'line' param")? as u32;
-                let character = params["character"].as_u64().ok_or("lsp.definition: missing 'character' param")? as u32;
-                
-                lsp.definition(PathBuf::from(file).as_path(), line, character)
-                    .await
-                    .map(|loc| serde_json::to_value(loc).unwrap_or(Value::Null))
-                    .map_err(|e| format!("lsp.definition: {e}"))
-            }
-
-            "lsp.hover" => {
-                let file = params["file"].as_str().ok_or("lsp.hover: missing 'file' param")?;
-                let line = params["line"].as_u64().ok_or("lsp.hover: missing 'line' param")? as u32;
-                let character = params["character"].as_u64().ok_or("lsp.hover: missing 'character' param")? as u32;
-                
-                lsp.hover(PathBuf::from(file).as_path(), line, character)
-                    .await
-                    .map(|content| serde_json::to_value(content).unwrap_or(Value::Null))
-                    .map_err(|e| format!("lsp.hover: {e}"))
-            }
-
-            "lsp.references" => {
-                let file = params["file"].as_str().ok_or("lsp.references: missing 'file' param")?;
-                let line = params["line"].as_u64().ok_or("lsp.references: missing 'line' param")? as u32;
-                let character = params["character"].as_u64().ok_or("lsp.references: missing 'character' param")? as u32;
-                
-                lsp.references(PathBuf::from(file).as_path(), line, character)
-                    .await
-                    .map(|locs| serde_json::to_value(locs).unwrap_or(Value::Null))
-                    .map_err(|e| format!("lsp.references: {e}"))
-            }
-
-            "lsp.signature" => {
-                let file = params["file"].as_str().ok_or("lsp.signature: missing 'file' param")?;
-                let line = params["line"].as_u64().ok_or("lsp.signature: missing 'line' param")? as u32;
-                let character = params["character"].as_u64().ok_or("lsp.signature: missing 'character' param")? as u32;
-                
-                lsp.signature(PathBuf::from(file).as_path(), line, character)
-                    .await
-                    .map(|sig| serde_json::to_value(sig).unwrap_or(Value::Null))
-                    .map_err(|e| format!("lsp.signature: {e}"))
-            }
-
-            "lsp.documentSymbols" => {
-                let file = params["file"].as_str().ok_or("lsp.documentSymbols: missing 'file' param")?;
-                
-                lsp.document_symbols(PathBuf::from(file).as_path())
-                    .await
-                    .map(|symbols| serde_json::to_value(symbols).unwrap_or(Value::Null))
-                    .map_err(|e| format!("lsp.documentSymbols: {e}"))
+                    .map(|result| serde_json::to_value(result).unwrap_or(Value::Null))
+                    .map_err(|e| format!("lsp.inspect: {e}"))
             }
 
             _ => Err(format!("unknown lsp method: {method}")),

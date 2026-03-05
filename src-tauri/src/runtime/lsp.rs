@@ -52,6 +52,24 @@ pub struct DocumentSymbol {
     pub line: u32,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SymbolInfo {
+    pub name: String,
+    pub kind: String,
+    pub file: String,
+    pub line: u32,
+    pub character: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InspectResult {
+    pub name: String,
+    pub kind: String,
+    pub file: String,
+    pub line: u32,
+    pub docs: String,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum LspError {
     #[error("spawn failed: {0}")]
@@ -439,6 +457,58 @@ impl LspManager {
         Self::parse_document_symbols(&result)
     }
 
+    pub async fn workspace_symbol(&mut self, query: &str) -> Result<Vec<SymbolInfo>, LspError> {
+        let adapter = self.get_adapter_for_workspace().await?;
+        
+        let params = json!({
+            "query": query
+        });
+
+        let result = adapter.request("workspace/symbol", params).await?;
+        
+        Self::parse_symbol_info(&result)
+    }
+
+    pub async fn inspect(&mut self, name: &str) -> Result<Option<InspectResult>, LspError> {
+        let symbols = self.workspace_symbol(name).await?;
+        
+        let symbol = symbols
+            .into_iter()
+            .find(|s| s.name == name || s.name.ends_with(&format!(".{name}")))
+            .ok_or(LspError::NoLsp)?;
+        
+        let file = PathBuf::from(&symbol.file);
+        let uri = self.file_to_uri(&file);
+        let adapter = self.get_adapter_for_workspace().await?;
+        
+        let params = json!({
+            "textDocument": { "uri": uri },
+            "position": { "line": symbol.line, "character": symbol.character }
+        });
+
+        let result = adapter.request("textDocument/hover", params).await?;
+        
+        let content = result
+            .get("contents")
+            .and_then(|c| {
+                c.get("value").and_then(|v| v.as_str()).map(String::from)
+                    .or_else(|| c.as_str().map(String::from))
+            });
+
+        Ok(content.map(|docs| InspectResult {
+            name: symbol.name,
+            kind: symbol.kind,
+            file: symbol.file,
+            line: symbol.line,
+            docs,
+        }))
+    }
+
+    async fn get_adapter_for_workspace(&mut self) -> Result<&mut LspAdapter, LspError> {
+        let dummy = self.workspace.join("_lsp_trigger.ts");
+        self.get_adapter_for_file(&dummy).await
+    }
+
     async fn get_adapter_for_file(&mut self, file: &Path) -> Result<&mut LspAdapter, LspError> {
         let spec = self.find_lsp_for_file(file).ok_or(LspError::NoLsp)?;
 
@@ -547,6 +617,43 @@ impl LspManager {
                 name: name.to_string(),
                 kind: kind_to_string(kind),
                 line,
+            })
+        }).collect())
+    }
+
+    fn parse_symbol_info(value: &Value) -> Result<Vec<SymbolInfo>, LspError> {
+        if value.is_null() {
+            return Ok(Vec::new());
+        }
+        
+        let arr = value.as_array().ok_or_else(|| LspError::Protocol("expected array".into()))?;
+        
+        Ok(arr.iter().filter_map(|item| {
+            let name = item.get("name").and_then(|n| n.as_str())?;
+            let kind = item.get("kind").and_then(|k| k.as_u64())?;
+            
+            let (file, line, character) = if let Some(loc) = item.get("location") {
+                let uri = loc.get("uri").and_then(|u| u.as_str())?;
+                let range = loc.get("range")?;
+                let start = range.get("start")?;
+                let line = start.get("line").and_then(|l| l.as_u64())? as u32;
+                let character = start.get("character").and_then(|c| c.as_u64())? as u32;
+                (uri_to_path(uri), line, character)
+            } else {
+                let uri = item.get("uri").and_then(|u| u.as_str())?;
+                let range = item.get("range")?;
+                let start = range.get("start")?;
+                let line = start.get("line").and_then(|l| l.as_u64())? as u32;
+                let character = start.get("character").and_then(|c| c.as_u64())? as u32;
+                (uri_to_path(uri), line, character)
+            };
+            
+            Some(SymbolInfo {
+                name: name.to_string(),
+                kind: kind_to_string(kind),
+                file,
+                line,
+                character,
             })
         }).collect())
     }
