@@ -80,6 +80,7 @@ pub(super) async fn run_pending(
     deno: &mut Option<DenoRuntime>,
 ) {
     let store = app.state::<Store>();
+    let harness = runtime::harness_path(app);
 
     let pending = match store.find_pending_executions(conv_id).await {
         Ok(p) if !p.is_empty() => p,
@@ -87,7 +88,6 @@ pub(super) async fn run_pending(
     };
 
     if deno.is_none() {
-        let harness = runtime::harness_path(app);
         match DenoRuntime::spawn(&harness) {
             Ok(rt) => {
                 info!(conversation_id = conv_id, "spawned deno runtime");
@@ -112,7 +112,7 @@ pub(super) async fn run_pending(
 
     for exec in &pending {
         info!(conversation_id = conv_id, exec_id = exec.id, "executing code");
-        let proxy = AppProxyHandler::new(&store, conv_id);
+        let proxy = AppProxyHandler::new(&store, conv_id, harness.clone());
         let exec_id_str = exec.id.to_string();
         let result = rt.execute(&exec_id_str, &exec.code, &proxy).await;
 
