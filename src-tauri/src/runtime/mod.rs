@@ -326,7 +326,7 @@ mod tests {
             .await
             .unwrap();
         assert!(!result.ok);
-        assert!(result.error.unwrap().contains("boom"));
+        assert!(result.error.unwrap().message.contains("boom"));
     }
 
     #[tokio::test]
