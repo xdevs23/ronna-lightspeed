@@ -173,9 +173,12 @@ function onForkNewThread(blockId: number, opts: { background?: boolean }) {
 }
 
 function findToolCall(toolCallId: string) {
-  return chat.activeBlocks.find(b => 
+  const b = chat.activeBlocks.find(b => 
     (b.type === 'tool_call' || b.type === 'streaming_tool_call') && b.tool_call_id === toolCallId
   )
+  if (!b) return undefined
+  if (b.type === 'tool_call' || b.type === 'streaming_tool_call') return b
+  return undefined
 }
 
 function getToolName(toolCallId: string): string | undefined {
@@ -186,16 +189,18 @@ function getToolName(toolCallId: string): string | undefined {
   return undefined
 }
 
-function getToolResult(toolCallId: string): Block | undefined {
-  return chat.activeBlocks.find(b => 
+function getToolResult(toolCallId: string) {
+  const b = chat.activeBlocks.find(b => 
     b.type === 'tool_result' && b.tool_call_id === toolCallId
   )
+  return (b?.type === 'tool_result') ? b : undefined
 }
 
-function getToolError(toolCallId: string): Block | undefined {
-  return chat.activeBlocks.find(b => 
+function getToolError(toolCallId: string) {
+  const b = chat.activeBlocks.find(b => 
     b.type === 'tool_error' && b.tool_call_id === toolCallId
   )
+  return (b?.type === 'tool_error') ? b : undefined
 }
 
 function hasToolCall(toolCallId: string): boolean {
@@ -240,7 +245,7 @@ async function retryToolCallById(toolCallId: string) {
           class="group/msg"
         >
           <!-- Tool result group (only for orphaned results without tool_call blocks) -->
-          <div v-if="group.role === 'tool' && group.blocks.some(b => !hasToolCall(b.tool_call_id))" class="flex flex-col items-start gap-1 max-w-[85%]">
+          <div v-if="group.role === 'tool' && group.blocks.some(b => (b.type === 'tool_result' || b.type === 'tool_error') && !hasToolCall(b.tool_call_id))" class="flex flex-col items-start gap-1 max-w-[85%]">
             <template v-for="block in group.blocks" :key="block.id">
               <ToolResultBlock
                 v-if="block.type === 'tool_result' && !hasToolCall(block.tool_call_id)"
