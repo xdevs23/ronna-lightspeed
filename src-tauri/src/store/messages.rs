@@ -88,7 +88,7 @@ impl Store {
         self.run(move |conn| {
             let block_id = insert_block(conn, conversation_id, role.as_str(), "thinking")?;
             conn.execute(
-                "INSERT INTO block_text (block_id, content) VALUES (?1, '')",
+                "INSERT INTO block_thinking (block_id, content) VALUES (?1, '')",
                 [block_id],
             )?;
             Ok(block_id)
@@ -103,7 +103,7 @@ impl Store {
         self.run(move |conn| {
             let block_id = insert_block(conn, conversation_id, role.as_str(), "streaming_thinking")?;
             conn.execute(
-                "INSERT INTO block_text (block_id, content) VALUES (?1, '')",
+                "INSERT INTO block_thinking (block_id, content) VALUES (?1, '')",
                 [block_id],
             )?;
             Ok(block_id)
@@ -299,7 +299,10 @@ impl Store {
         updated_at: String,
     ) -> Result<bool, StoreError> {
         self.run(move |conn| {
-            let table = "block_text";
+            let table = match block_type.as_str() {
+                "thinking" | "streaming_thinking" => "block_thinking",
+                _ => "block_text",
+            };
             let rows = conn.execute(
                 &format!(
                     "UPDATE {table} SET content = content || ?1
@@ -383,7 +386,10 @@ impl Store {
         before_ts: Option<String>,
     ) -> Result<(), StoreError> {
         self.run(move |conn| {
-            let table = "block_text";
+            let table = match block_type.as_str() {
+                "thinking" | "streaming_thinking" => "block_thinking",
+                _ => "block_text",
+            };
 
             let ts_filter = if before_ts.is_some() {
                 "AND b.created_at <= ?5"
