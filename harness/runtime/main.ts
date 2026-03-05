@@ -82,7 +82,7 @@ async function runExecutor(): Promise<void> {
         type: "result",
         id,
         ok: false,
-        error: e instanceof Error ? e.message : String(e),
+        error: e instanceof Error ? { message: e.message, name: e.name } : { message: String(e), name: "Error" },
       });
     }
   }

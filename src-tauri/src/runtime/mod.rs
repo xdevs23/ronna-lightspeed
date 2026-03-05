@@ -16,7 +16,7 @@ use protocol::{FromRuntime, ToRuntime};
 pub struct ExecResult {
     pub ok: bool,
     pub value: serde_json::Value,
-    pub error: Option<String>,
+    pub error: Option<protocol::StructuredError>,
 }
 
 /// A running Deno process with stdin/stdout communication.

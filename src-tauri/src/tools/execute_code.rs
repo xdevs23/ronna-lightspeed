@@ -121,7 +121,7 @@ pub(super) async fn run_pending(
                     exec.id,
                     exit_code,
                     result_json,
-                    r.error.clone(),
+                    r.error.as_ref().map(|e| e.message.clone()),
                 ).await;
                 
                 if let Some(tool_call_id) = &exec.tool_call_id {
@@ -132,11 +132,26 @@ pub(super) async fn run_pending(
                             r.value.to_string(),
                         ).await;
                     } else {
+                        tracing::warn!(
+                            conversation_id = conv_id,
+                            tool_call_id = %tool_call_id,
+                            error = ?r.error,
+                            value = ?r.value,
+                            "code execution failed"
+                        );
+                        let error_msg = if let Some(ref err) = r.error {
+                            if err.name == "PermissionDenied" {
+                                "Permission denied. Accessing environment variables, file system and the like is not allowed.".to_string()
+                            } else {
+                                format!("{}: {}", err.name, err.message)
+                            }
+                        } else {
+                            "Execution failed with unknown error".to_string()
+                        };
                         let _ = store.fail_tool_call_block(
                             conv_id,
                             tool_call_id.clone(),
-                            "Execution failed. Try to be less invasive. \
-                             Accessing environment variables, file system and the like is not allowed.".to_string(),
+                            error_msg,
                         ).await;
                     }
                     super::clear_in_flight(conv_id, tool_call_id);

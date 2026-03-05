@@ -29,7 +29,7 @@ pub enum FromRuntime {
         #[serde(default)]
         value: serde_json::Value,
         #[serde(default)]
-        error: Option<String>,
+        error: Option<StructuredError>,
     },
     ProxyRequest {
         id: String,
@@ -41,4 +41,10 @@ pub enum FromRuntime {
         level: String,
         args: Vec<serde_json::Value>,
     },
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct StructuredError {
+    pub message: String,
+    pub name: String,
 }
