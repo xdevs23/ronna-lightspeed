@@ -185,6 +185,13 @@
             cp -r ${denoCache} ../harness/runtime/vendor
           '';
 
+          postInstall = ''
+            harness=$out/share/ronna-lightspeed/harness/runtime
+            mkdir -p "$harness"
+            cp -r ${harnessSource}/. "$harness/"
+            cp -r ${denoCache} "$harness/vendor"
+          '';
+
           nativeBuildInputs = tauriNativeDeps;
           nativeCheckInputs = [ pkgs.deno ];
           buildInputs = tauriBuildInputs;

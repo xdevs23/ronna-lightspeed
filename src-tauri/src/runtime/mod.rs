@@ -229,7 +229,21 @@ impl DenoRuntime {
 pub fn harness_path(app: &tauri::AppHandle) -> PathBuf {
     use tauri::Manager;
 
-    // Try Tauri resource resolver first (production build)
+    // 1. FHS install: $out/share/ronna-lightspeed/harness/runtime
+    //    (used by the nix buildRustPackage derivation)
+    if let Ok(exe) = std::env::current_exe() {
+        let fhs = exe
+            .parent() // bin/
+            .and_then(|p| p.parent()) // $out/
+            .map(|p| p.join("share/ronna-lightspeed/harness/runtime"));
+        if let Some(p) = fhs {
+            if p.exists() {
+                return p;
+            }
+        }
+    }
+
+    // 2. Tauri resource dir (tauri bundle — AppImage, deb, …)
     if let Ok(resource) = app
         .path()
         .resolve("harness/runtime", tauri::path::BaseDirectory::Resource)
@@ -239,7 +253,7 @@ pub fn harness_path(app: &tauri::AppHandle) -> PathBuf {
         }
     }
 
-    // Fallback: dev mode — relative to the project root
+    // 3. Dev mode — relative to CARGO_MANIFEST_DIR
     harness_path_dev()
 }
 
