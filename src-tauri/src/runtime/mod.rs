@@ -6,7 +6,6 @@ use std::path::{Path, PathBuf};
 
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
-use tokio::sync::mpsc;
 use tracing::{info, warn};
 
 use protocol::{FromRuntime, ToRuntime};
@@ -19,11 +18,9 @@ pub struct ExecResult {
     pub error: Option<protocol::StructuredError>,
 }
 
-/// A running Deno process with stdin/stdout communication.
+/// A handle to the Deno harness directory. Spawns a fresh process per execution.
 pub struct DenoRuntime {
-    stdin: tokio::process::ChildStdin,
-    line_rx: mpsc::UnboundedReceiver<String>,
-    _child: tokio::process::Child,
+    harness_path: PathBuf,
 }
 
 /// Pinned nixpkgs revision for reproducible `nix shell` invocations.
@@ -56,14 +53,8 @@ fn resolve_deno_command(deno_args: &[String]) -> Result<Command, RuntimeError> {
 }
 
 impl DenoRuntime {
-    /// Spawn a new Deno process running the harness REPL.
-    ///
-    /// The process is pure compute — no filesystem access. All host
-    /// interaction goes through the SDK proxy over stdin/stdout.
-    ///
-    /// Resolution order for `deno`:
-    /// 1. Direct `deno` binary in PATH
-    /// 2. `nix shell nixpkgs#deno --command deno` (pinned nixpkgs rev)
+    /// Create a runtime handle for the given harness directory.
+    /// Each call to `execute` spawns a fresh Deno process.
     pub fn spawn(harness_path: &Path) -> Result<Self, RuntimeError> {
         let main_ts = harness_path.join("main.ts");
         if !main_ts.exists() {
@@ -72,8 +63,21 @@ impl DenoRuntime {
                 main_ts.display()
             )));
         }
+        Ok(Self { harness_path: harness_path.to_path_buf() })
+    }
 
-        let deno_json = harness_path.join("deno.json");
+    /// Execute a code block in a fresh Deno process and return the result.
+    ///
+    /// Sends the execute message, then drives the proxy loop until the
+    /// result arrives, at which point the process exits naturally.
+    pub async fn execute(
+        &mut self,
+        id: &str,
+        code: &str,
+        proxy_handler: &dyn proxy::ProxyHandler,
+    ) -> Result<ExecResult, RuntimeError> {
+        let main_ts = self.harness_path.join("main.ts");
+        let deno_json = self.harness_path.join("deno.json");
 
         let deno_args = vec![
             "run".into(),
@@ -91,7 +95,7 @@ impl DenoRuntime {
             .spawn()
             .map_err(|e| RuntimeError::Spawn(format!("failed to spawn deno: {e}")))?;
 
-        let stdin = child
+        let mut stdin = child
             .stdin
             .take()
             .ok_or_else(|| RuntimeError::Spawn("no stdin from deno process".into()))?;
@@ -100,7 +104,6 @@ impl DenoRuntime {
             .take()
             .ok_or_else(|| RuntimeError::Spawn("no stdout from deno process".into()))?;
 
-        // Pipe stderr to tracing
         if let Some(stderr) = child.stderr.take() {
             tokio::spawn(async move {
                 let mut lines = BufReader::new(stderr).lines();
@@ -112,52 +115,24 @@ impl DenoRuntime {
             });
         }
 
-        // Reader task: stdout lines → channel
-        let (tx, rx) = mpsc::unbounded_channel();
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(stdout).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                if tx.send(line).is_err() {
-                    break;
-                }
-            }
-            info!("deno stdout reader ended");
-        });
+        // Send the single execute message
+        let msg = ToRuntime::Execute { id: id.to_string(), code: code.to_string() };
+        let mut line = serde_json::to_string(&msg)
+            .map_err(|e| RuntimeError::Protocol(e.to_string()))?;
+        line.push('\n');
+        stdin.write_all(line.as_bytes()).await
+            .map_err(|e| RuntimeError::Io(e.to_string()))?;
+        stdin.flush().await
+            .map_err(|e| RuntimeError::Io(e.to_string()))?;
 
-        info!(harness = %main_ts.display(), "spawned deno runtime");
-
-        Ok(Self {
-            stdin,
-            line_rx: rx,
-            _child: child,
-        })
-    }
-
-    /// Execute a code block and return the result.
-    ///
-    /// Handles interleaved proxy requests: if Deno sends a `proxy_request`
-    /// before the final `result`, we resolve it via the proxy handler and
-    /// respond before continuing to wait for the result.
-    pub async fn execute(
-        &mut self,
-        id: &str,
-        code: &str,
-        proxy_handler: &dyn proxy::ProxyHandler,
-    ) -> Result<ExecResult, RuntimeError> {
-        let msg = ToRuntime::Execute {
-            id: id.to_string(),
-            code: code.to_string(),
-        };
-        self.send(&msg).await?;
-
-        // Read lines until we get the result for our execution id.
-        // Proxy requests are handled inline.
+        // Drive the proxy loop until we get the result
+        let mut stdout_lines = BufReader::new(stdout).lines();
         loop {
-            let line = self
-                .line_rx
-                .recv()
+            let line = stdout_lines
+                .next_line()
                 .await
-                .ok_or_else(|| RuntimeError::ProcessDied)?;
+                .map_err(|e| RuntimeError::Io(e.to_string()))?
+                .ok_or(RuntimeError::ProcessDied)?;
 
             if line.trim().is_empty() {
                 continue;
@@ -169,22 +144,15 @@ impl DenoRuntime {
             })?;
 
             match from {
-                FromRuntime::Result {
-                    id: ref result_id,
-                    ok,
-                    value,
-                    error,
-                } if result_id == id => {
+                FromRuntime::Result { id: ref result_id, ok, value, error }
+                    if result_id == id =>
+                {
                     return Ok(ExecResult { ok, value, error });
                 }
                 FromRuntime::Result { id: ref result_id, .. } => {
                     warn!(expected = id, got = result_id, "deno: result id mismatch, ignoring");
                 }
-                FromRuntime::ProxyRequest {
-                    id: proxy_id,
-                    method,
-                    params,
-                } => {
+                FromRuntime::ProxyRequest { id: proxy_id, method, params } => {
                     let response = proxy_handler.handle(&method, params).await;
                     let reply = match response {
                         Ok(value) => ToRuntime::ProxyResponse {
@@ -198,7 +166,13 @@ impl DenoRuntime {
                             error: Some(e),
                         },
                     };
-                    self.send(&reply).await?;
+                    let mut reply_line = serde_json::to_string(&reply)
+                        .map_err(|e| RuntimeError::Protocol(e.to_string()))?;
+                    reply_line.push('\n');
+                    stdin.write_all(reply_line.as_bytes()).await
+                        .map_err(|e| RuntimeError::Io(e.to_string()))?;
+                    stdin.flush().await
+                        .map_err(|e| RuntimeError::Io(e.to_string()))?;
                 }
                 FromRuntime::Console { level, args } => {
                     let text: Vec<String> = args.iter().map(|a| format!("{a}")).collect();
@@ -206,21 +180,6 @@ impl DenoRuntime {
                 }
             }
         }
-    }
-
-    async fn send(&mut self, msg: &ToRuntime) -> Result<(), RuntimeError> {
-        let mut line =
-            serde_json::to_string(msg).map_err(|e| RuntimeError::Protocol(e.to_string()))?;
-        line.push('\n');
-        self.stdin
-            .write_all(line.as_bytes())
-            .await
-            .map_err(|e| RuntimeError::Io(e.to_string()))?;
-        self.stdin
-            .flush()
-            .await
-            .map_err(|e| RuntimeError::Io(e.to_string()))?;
-        Ok(())
     }
 }
 
@@ -308,33 +267,33 @@ mod tests {
         }
     }
 
-    fn spawn_runtime() -> DenoRuntime {
+    fn make_runtime() -> DenoRuntime {
         let harness = harness_path_dev();
-        DenoRuntime::spawn(&harness).expect("failed to spawn deno")
+        DenoRuntime::spawn(&harness).expect("failed to create deno runtime")
     }
 
     #[tokio::test]
     async fn execute_simple_expression() {
-        let mut rt = spawn_runtime();
-        let result = rt.execute("t1", "return 1 + 1", &TestProxy).await.unwrap();
+        let mut rt = make_runtime();
+        let result = rt.execute("t1", "Ronna.submit({ value: 1 + 1 })", &TestProxy).await.unwrap();
         assert!(result.ok);
-        assert_eq!(result.value, json!(2));
+        assert_eq!(result.value, json!({ "value": 2 }));
     }
 
     #[tokio::test]
     async fn execute_string_return() {
-        let mut rt = spawn_runtime();
+        let mut rt = make_runtime();
         let result = rt
-            .execute("t2", "return 'hello ' + 'world'", &TestProxy)
+            .execute("t2", "export default { value: 'hello ' + 'world' }", &TestProxy)
             .await
             .unwrap();
         assert!(result.ok);
-        assert_eq!(result.value, json!("hello world"));
+        assert_eq!(result.value, json!({ "value": "hello world" }));
     }
 
     #[tokio::test]
     async fn execute_error_propagation() {
-        let mut rt = spawn_runtime();
+        let mut rt = make_runtime();
         let result = rt
             .execute("t3", "throw new Error('boom')", &TestProxy)
             .await
@@ -345,44 +304,28 @@ mod tests {
 
     #[tokio::test]
     async fn execute_multiple_blocks() {
-        let mut rt = spawn_runtime();
+        let mut rt = make_runtime();
 
-        let r1 = rt.execute("a", "return 10", &TestProxy).await.unwrap();
-        assert_eq!(r1.value, json!(10));
+        let r1 = rt.execute("a", "export default { value: 10 }", &TestProxy).await.unwrap();
+        assert_eq!(r1.value, json!({ "value": 10 }));
 
-        let r2 = rt.execute("b", "return 20", &TestProxy).await.unwrap();
-        assert_eq!(r2.value, json!(20));
-    }
-
-    #[tokio::test]
-    async fn state_persists_across_executions() {
-        let mut rt = spawn_runtime();
-
-        rt.execute("s1", "globalThis.counter = 42", &TestProxy)
-            .await
-            .unwrap();
-
-        let result = rt
-            .execute("s2", "return globalThis.counter", &TestProxy)
-            .await
-            .unwrap();
-        assert!(result.ok);
-        assert_eq!(result.value, json!(42));
+        let r2 = rt.execute("b", "export default { value: 20 }", &TestProxy).await.unwrap();
+        assert_eq!(r2.value, json!({ "value": 20 }));
     }
 
     #[tokio::test]
     async fn proxy_store_roundtrip() {
-        let mut rt = spawn_runtime();
+        let mut rt = make_runtime();
         let result = rt
             .execute(
                 "p1",
-                "const val = await store.get('mykey'); return val;",
+                "const val = await Ronna.store.get('mykey'); Ronna.submit({ value: val });",
                 &TestProxy,
             )
             .await
             .unwrap();
         assert!(result.ok);
-        assert_eq!(result.value, json!("test_value"));
+        assert_eq!(result.value, json!({ "value": "test_value" }));
     }
 
 }

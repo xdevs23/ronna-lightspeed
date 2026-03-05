@@ -1,11 +1,19 @@
 import { join, resolve, globToRegExp } from "@std/path";
 
-/** Read a file's text contents. */
+/**
+ * Read a file's text contents.
+ * @param path - Absolute or relative path to the file.
+ * @returns The full text content of the file.
+ */
 export async function read(path: string): Promise<string> {
   return await Deno.readTextFile(resolve(path));
 }
 
-/** Write text to a file, creating parent directories as needed. */
+/**
+ * Write text to a file, creating parent directories as needed.
+ * @param path - Absolute or relative path to the destination file.
+ * @param content - Text content to write.
+ */
 export async function write(path: string, content: string): Promise<void> {
   const resolved = resolve(path);
   const parent = resolved.substring(0, resolved.lastIndexOf("/"));

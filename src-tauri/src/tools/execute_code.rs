@@ -21,7 +21,10 @@ impl ToolHandler for ExecuteCodeHandler {
         ToolDefinition {
             name: "execute_code".into(),
             description: "Execute TypeScript code in a sandboxed Deno runtime. \
-                          Use 'return' to return a value."
+                          Results are collected via `export default { ... }` or `Ronna.submit({ ... }, priority?)`. \
+                          Multiple submits are merged recursively in order of priority (ascending), then call order. \
+                          Call `Ronna.enumerateSdk()` to discover available SDK modules, then use `Ronna.lsp` to inspect their APIs. \
+                          All standard @std/* packages are available for import."
                 .into(),
             parameters: serde_json::json!({
                 "type": "object",
