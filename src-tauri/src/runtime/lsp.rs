@@ -2,20 +2,30 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use async_lsp::lsp_types::{
+    self, request::Request, ClientCapabilities, InitializeParams, InitializedParams, SymbolKind,
+    TextDocumentClientCapabilities, Url, WorkspaceClientCapabilities, WorkspaceFolder,
+};
+use async_lsp::LanguageServer;
 use once_cell::sync::Lazy;
-use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, Command};
-use tokio::sync::{oneshot, Mutex};
-use tracing::{debug, info, warn};
+use serde_json::Value;
+use tokio::process::Command;
+use tokio::sync::Mutex;
+use tracing::info;
 
 pub static LSP_REGISTRY: Lazy<Vec<LspSpec>> = Lazy::new(|| {
     vec![LspSpec {
         cmd: vec!["deno".into(), "lsp".into()],
-        filetypes: vec!["ts".into(), "tsx".into(), "js".into(), "jsx".into(), "mts".into(), "mjs".into()],
+        filetypes: vec![
+            "ts".into(),
+            "tsx".into(),
+            "js".into(),
+            "jsx".into(),
+            "mts".into(),
+            "mjs".into(),
+        ],
         root_markers: vec!["deno.json".into(), "deno.jsonc".into(), "deno.lock".into()],
-        settings: json!({
+        settings: serde_json::json!({
             "deno": {
                 "enable": true,
                 "suggest": {
@@ -38,38 +48,6 @@ pub struct LspSpec {
     pub settings: Value,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Location {
-    pub file: String,
-    pub line: u32,
-    pub character: u32,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DocumentSymbol {
-    pub name: String,
-    pub kind: String,
-    pub line: u32,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SymbolInfo {
-    pub name: String,
-    pub kind: String,
-    pub file: String,
-    pub line: u32,
-    pub character: u32,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct InspectResult {
-    pub name: String,
-    pub kind: String,
-    pub file: String,
-    pub line: u32,
-    pub docs: String,
-}
-
 #[derive(Debug, thiserror::Error)]
 pub enum LspError {
     #[error("spawn failed: {0}")]
@@ -88,78 +66,77 @@ pub enum LspError {
     NoLsp,
 }
 
-struct LspState {
-    child: Child,
-    stdin: ChildStdin,
-    pending: HashMap<u64, oneshot::Sender<Result<Value, LspError>>>,
-    next_id: u64,
+// --- Adapter: owns a single LSP server process ---
+
+struct LspProcess {
+    server: async_lsp::ServerSocket,
+    _child: tokio::process::Child,
+    _mainloop: tokio::task::JoinHandle<()>,
 }
 
 pub struct LspAdapter {
     spec: LspSpec,
-    state: Option<Arc<Mutex<LspState>>>,
+    process: Option<Arc<Mutex<LspProcess>>>,
     server_id: Option<String>,
     workspace: PathBuf,
 }
 
 impl LspAdapter {
-    pub fn new(spec: LspSpec, workspace: PathBuf) -> Self {
+    fn new(spec: LspSpec, workspace: PathBuf) -> Self {
         Self {
             spec,
-            state: None,
+            process: None,
             server_id: None,
             workspace,
         }
     }
 
-    pub async fn request(&mut self, method: &str, params: Value) -> Result<Value, LspError> {
-        let state = self.ensure_running().await?;
-        
-        let (tx, rx) = oneshot::channel();
-        
-        {
-            let mut guard = state.lock().await;
-            let id = guard.next_id;
-            guard.next_id += 1;
-            guard.pending.insert(id, tx);
-
-            let msg = json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "method": method,
-                "params": params
-            });
-
-            let mut line = serde_json::to_string(&msg).map_err(|e| LspError::Protocol(e.to_string()))?;
-            line.push('\n');
-
-            guard.stdin.write_all(line.as_bytes()).await
-                .map_err(|e| LspError::Io(e.to_string()))?;
-            guard.stdin.flush().await
-                .map_err(|e| LspError::Io(e.to_string()))?;
-        }
-
-        rx.await.map_err(|_| LspError::Crashed)?
+    pub async fn request<R>(&mut self, params: R::Params) -> Result<R::Result, LspError>
+    where
+        R: Request,
+    {
+        let process = self.ensure_running().await?;
+        let guard = process.lock().await;
+        guard
+            .server
+            .request::<R>(params)
+            .await
+            .map_err(|e| LspError::Server(e.to_string()))
     }
 
-    async fn ensure_running(&mut self) -> Result<Arc<Mutex<LspState>>, LspError> {
-        if let Some(ref state) = self.state {
-            let guard = state.lock().await;
-            if guard.child.id().is_some() {
-                return Ok(state.clone());
-            }
+    pub async fn notify<N>(&mut self, params: N::Params) -> Result<(), LspError>
+    where
+        N: async_lsp::lsp_types::notification::Notification,
+    {
+        let process = self.ensure_running().await?;
+        let guard = process.lock().await;
+        guard
+            .server
+            .notify::<N>(params)
+            .map_err(|e| LspError::Server(e.to_string()))
+    }
+
+    pub fn server_id(&self) -> Option<&str> {
+        self.server_id.as_deref()
+    }
+
+    async fn ensure_running(&mut self) -> Result<Arc<Mutex<LspProcess>>, LspError> {
+        if let Some(ref process) = self.process {
+            return Ok(process.clone());
         }
-
-        self.state = None;
-        self.server_id = None;
-
         self.spawn_and_initialize().await
     }
 
-    async fn spawn_and_initialize(&mut self) -> Result<Arc<Mutex<LspState>>, LspError> {
-        let program = self.spec.cmd.first().ok_or_else(|| LspError::Spawn("empty command".into()))?;
+    async fn spawn_and_initialize(&mut self) -> Result<Arc<Mutex<LspProcess>>, LspError> {
+        let program = self
+            .spec
+            .cmd
+            .first()
+            .ok_or_else(|| LspError::Spawn("empty command".into()))?;
         let args: Vec<_> = self.spec.cmd.iter().skip(1).map(String::as_str).collect();
-        
+
+        info!(cmd = ?self.spec.cmd, workspace = %self.workspace.display(), "spawning LSP server");
+
         let mut child = Command::new(program)
             .args(&args)
             .stdin(std::process::Stdio::piped())
@@ -170,142 +147,134 @@ impl LspAdapter {
             .spawn()
             .map_err(|e| LspError::Spawn(format!("failed to spawn {:?}: {e}", self.spec.cmd)))?;
 
-        let stdin = child.stdin.take().ok_or_else(|| LspError::Spawn("no stdin".into()))?;
-        let stdout = child.stdout.take().ok_or_else(|| LspError::Spawn("no stdout".into()))?;
-        
+        info!(pid = child.id(), "LSP process spawned");
+
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| LspError::Spawn("no stdin".into()))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| LspError::Spawn("no stdout".into()))?;
+
         if let Some(stderr) = child.stderr.take() {
+            use tokio::io::{AsyncBufReadExt, BufReader};
             tokio::spawn(async move {
                 let mut lines = BufReader::new(stderr).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
                     if !line.trim().is_empty() {
-                        debug!(line, "lsp stderr");
+                        tracing::warn!(line, "lsp stderr");
                     }
                 }
             });
         }
 
-        let state = Arc::new(Mutex::new(LspState {
-            child,
-            stdin,
-            pending: HashMap::new(),
-            next_id: 1,
+        let settings = self.spec.settings.clone();
+        let (mainloop, server) = async_lsp::MainLoop::new_client(|_| {
+            let mut router = async_lsp::router::Router::new(());
+            router.request::<lsp_types::request::WorkspaceConfiguration, _>(
+                move |_, params| {
+                    let settings = settings.clone();
+                    async move {
+                        Ok(params
+                            .items
+                            .iter()
+                            .map(|item| {
+                                item.section
+                                    .as_deref()
+                                    .and_then(|s| settings.get(s).cloned())
+                                    .unwrap_or(Value::Null)
+                            })
+                            .collect())
+                    }
+                },
+            );
+            router.request::<lsp_types::request::RegisterCapability, _>(|_, _| async { Ok(()) });
+            router.unhandled_notification(|_, _| std::ops::ControlFlow::Continue(()));
+            router
+        });
+
+        let mainloop_handle = tokio::spawn(async move {
+            use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
+            match mainloop
+                .run_buffered(stdout.compat(), stdin.compat_write())
+                .await
+            {
+                Ok(()) => info!("LSP mainloop exited cleanly"),
+                Err(e) => tracing::error!(error = %e, "LSP mainloop exited with error"),
+            }
+        });
+
+        let process = Arc::new(Mutex::new(LspProcess {
+            server,
+            _child: child,
+            _mainloop: mainloop_handle,
         }));
 
-        let state_clone = state.clone();
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(stdout).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                if line.trim().is_empty() {
-                    continue;
-                }
-                
-                match serde_json::from_str::<Value>(&line) {
-                    Ok(msg) => {
-                        if let Some(id) = msg.get("id").and_then(|i| i.as_u64()) {
-                            let result = if let Some(error) = msg.get("error") {
-                                Err(LspError::Server(error.to_string()))
-                            } else {
-                                Ok(msg.get("result").cloned().unwrap_or(Value::Null))
-                            };
-                            
-                            let mut guard = state_clone.lock().await;
-                            if let Some(tx) = guard.pending.remove(&id) {
-                                let _ = tx.send(result);
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        warn!(line, error = %e, "lsp: unparseable message");
-                    }
-                }
-            }
-        });
+        let root_uri = Url::from_file_path(&self.workspace)
+            .map_err(|_| LspError::Protocol("invalid workspace path".into()))?;
 
-        let root_uri = format!("file://{}", self.workspace.display());
-        let init_params = json!({
-            "processId": null,
-            "rootUri": root_uri,
-            "capabilities": {
-                "textDocument": {
-                    "completion": {
-                        "completionItem": {
-                            "snippetSupport": true
-                        }
+        info!("sending LSP initialize request");
+        let init_result = {
+            let mut guard = process.lock().await;
+            #[allow(deprecated)] // root_uri set alongside workspace_folders for older LSP servers
+            guard
+                .server
+                .initialize(InitializeParams {
+                    root_uri: Some(root_uri.clone()),
+                    workspace_folders: Some(vec![WorkspaceFolder {
+                        uri: root_uri,
+                        name: "workspace".into(),
+                    }]),
+                    capabilities: ClientCapabilities {
+                        text_document: Some(TextDocumentClientCapabilities {
+                            hover: Some(lsp_types::HoverClientCapabilities {
+                                dynamic_registration: Some(true),
+                                content_format: Some(vec![
+                                    lsp_types::MarkupKind::Markdown,
+                                    lsp_types::MarkupKind::PlainText,
+                                ]),
+                            }),
+                            ..Default::default()
+                        }),
+                        workspace: Some(WorkspaceClientCapabilities {
+                            configuration: Some(true),
+                            did_change_configuration: Some(
+                                lsp_types::DynamicRegistrationClientCapabilities {
+                                    dynamic_registration: Some(true),
+                                },
+                            ),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
                     },
-                    "hover": {
-                        "contentFormat": ["plaintext", "markdown"]
-                    },
-                    "definition": {
-                        "linkSupport": true
-                    },
-                    "references": {},
-                    "documentSymbol": {},
-                    "signatureHelp": {}
-                }
-            },
-            "initializationOptions": self.spec.settings
-        });
+                    initialization_options: Some(self.spec.settings.clone()),
+                    ..InitializeParams::default()
+                })
+                .await
+                .map_err(|e| LspError::Server(e.to_string()))?
+        };
 
-        {
-            let mut guard = state.lock().await;
-            let id = guard.next_id;
-            guard.next_id += 1;
-
-            let (tx, rx) = oneshot::channel();
-            guard.pending.insert(id, tx);
-
-            let msg = json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "method": "initialize",
-                "params": init_params
-            });
-
-            let mut line = serde_json::to_string(&msg).map_err(|e| LspError::Protocol(e.to_string()))?;
-            line.push('\n');
-
-            guard.stdin.write_all(line.as_bytes()).await
-                .map_err(|e| LspError::Io(e.to_string()))?;
-            guard.stdin.flush().await
-                .map_err(|e| LspError::Io(e.to_string()))?;
-
-            drop(guard);
-
-            let init_result = rx.await.map_err(|_| LspError::Crashed)??;
-            
-            if let Some(server_info) = init_result.get("serverInfo") {
-                if let Some(name) = server_info.get("name").and_then(|n| n.as_str()) {
-                    self.server_id = Some(name.to_string());
-                    info!(name, "LSP server initialized");
-                }
-            }
+        if let Some(server_info) = init_result.server_info {
+            info!(name = %server_info.name, "LSP server initialized");
+            self.server_id = Some(server_info.name);
         }
 
         {
-            let mut guard = state.lock().await;
-            let msg = json!({
-                "jsonrpc": "2.0",
-                "method": "initialized",
-                "params": {}
-            });
-
-            let mut line = serde_json::to_string(&msg).map_err(|e| LspError::Protocol(e.to_string()))?;
-            line.push('\n');
-
-            guard.stdin.write_all(line.as_bytes()).await
-                .map_err(|e| LspError::Io(e.to_string()))?;
-            guard.stdin.flush().await
-                .map_err(|e| LspError::Io(e.to_string()))?;
+            let mut guard = process.lock().await;
+            guard
+                .server
+                .initialized(InitializedParams {})
+                .map_err(|e| LspError::Server(e.to_string()))?;
         }
 
-        self.state = Some(state.clone());
-        Ok(state)
-    }
-
-    pub fn server_id(&self) -> Option<&str> {
-        self.server_id.as_deref()
+        self.process = Some(process.clone());
+        Ok(process)
     }
 }
+
+// --- Manager: routes to the right adapter by file type ---
 
 pub struct LspManager {
     workspace: PathBuf,
@@ -320,373 +289,96 @@ impl LspManager {
         }
     }
 
-    pub async fn completions(
-        &mut self,
-        file: &Path,
-        line: u32,
-        character: u32,
-    ) -> Result<Vec<String>, LspError> {
-        let uri = self.file_to_uri(file);
-        let adapter = self.get_adapter_for_file(file).await?;
-        
-        let params = json!({
-            "textDocument": { "uri": uri },
-            "position": { "line": line, "character": character }
-        });
-
-        let result = adapter.request("textDocument/completion", params).await?;
-        
-        let items = result
-            .get("items")
-            .and_then(|i| i.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|item| item.get("label").and_then(|l| l.as_str()).map(String::from))
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        Ok(items)
+    pub fn adapter_for_file(&mut self, file: &Path) -> Result<&mut LspAdapter, LspError> {
+        let spec = self.find_spec_for_file(file).ok_or(LspError::NoLsp)?;
+        self.ensure_adapter(spec)
     }
 
-    pub async fn definition(
-        &mut self,
-        file: &Path,
-        line: u32,
-        character: u32,
-    ) -> Result<Option<Location>, LspError> {
-        let uri = self.file_to_uri(file);
-        let adapter = self.get_adapter_for_file(file).await?;
-        
-        let params = json!({
-            "textDocument": { "uri": uri },
-            "position": { "line": line, "character": character }
-        });
-
-        let result = adapter.request("textDocument/definition", params).await?;
-        
-        Self::parse_location_result(&result)
+    pub fn adapter_for_filetype(&mut self, ext: &str) -> Result<&mut LspAdapter, LspError> {
+        let spec = self.find_spec_for_ext(ext).ok_or(LspError::NoLsp)?;
+        self.ensure_adapter(spec)
     }
 
-    pub async fn hover(
-        &mut self,
-        file: &Path,
-        line: u32,
-        character: u32,
-    ) -> Result<Option<String>, LspError> {
-        let uri = self.file_to_uri(file);
-        let adapter = self.get_adapter_for_file(file).await?;
-        
-        let params = json!({
-            "textDocument": { "uri": uri },
-            "position": { "line": line, "character": character }
-        });
-
-        let result = adapter.request("textDocument/hover", params).await?;
-        
-        let content = result
-            .get("contents")
-            .and_then(|c| {
-                c.get("value").and_then(|v| v.as_str()).map(String::from)
-                    .or_else(|| c.as_str().map(String::from))
-            });
-
-        Ok(content)
-    }
-
-    pub async fn references(
-        &mut self,
-        file: &Path,
-        line: u32,
-        character: u32,
-    ) -> Result<Vec<Location>, LspError> {
-        let uri = self.file_to_uri(file);
-        let adapter = self.get_adapter_for_file(file).await?;
-        
-        let params = json!({
-            "textDocument": { "uri": uri },
-            "position": { "line": line, "character": character },
-            "context": { "includeDeclaration": true }
-        });
-
-        let result = adapter.request("textDocument/references", params).await?;
-        
-        Self::parse_location_array(&result)
-    }
-
-    pub async fn signature(
-        &mut self,
-        file: &Path,
-        line: u32,
-        character: u32,
-    ) -> Result<Option<String>, LspError> {
-        let uri = self.file_to_uri(file);
-        let adapter = self.get_adapter_for_file(file).await?;
-        
-        let params = json!({
-            "textDocument": { "uri": uri },
-            "position": { "line": line, "character": character }
-        });
-
-        let result = adapter.request("textDocument/signatureHelp", params).await?;
-        
-        let signature = result
-            .get("signatures")
-            .and_then(|s| s.as_array())
-            .and_then(|arr| arr.first())
-            .and_then(|sig| sig.get("label"))
-            .and_then(|l| l.as_str())
-            .map(String::from);
-
-        Ok(signature)
-    }
-
-    pub async fn document_symbols(
-        &mut self,
-        file: &Path,
-    ) -> Result<Vec<DocumentSymbol>, LspError> {
-        let uri = self.file_to_uri(file);
-        let adapter = self.get_adapter_for_file(file).await?;
-        
-        let params = json!({
-            "textDocument": { "uri": uri }
-        });
-
-        let result = adapter.request("textDocument/documentSymbol", params).await?;
-        
-        Self::parse_document_symbols(&result)
-    }
-
-    pub async fn workspace_symbol(&mut self, query: &str) -> Result<Vec<SymbolInfo>, LspError> {
-        let adapter = self.get_adapter_for_workspace().await?;
-        
-        let params = json!({
-            "query": query
-        });
-
-        let result = adapter.request("workspace/symbol", params).await?;
-        
-        Self::parse_symbol_info(&result)
-    }
-
-    pub async fn inspect(&mut self, name: &str) -> Result<Option<InspectResult>, LspError> {
-        let symbols = self.workspace_symbol(name).await?;
-        
-        let symbol = symbols
-            .into_iter()
-            .find(|s| s.name == name || s.name.ends_with(&format!(".{name}")))
-            .ok_or(LspError::NoLsp)?;
-        
-        let file = PathBuf::from(&symbol.file);
-        let uri = self.file_to_uri(&file);
-        let adapter = self.get_adapter_for_workspace().await?;
-        
-        let params = json!({
-            "textDocument": { "uri": uri },
-            "position": { "line": symbol.line, "character": symbol.character }
-        });
-
-        let result = adapter.request("textDocument/hover", params).await?;
-        
-        let content = result
-            .get("contents")
-            .and_then(|c| {
-                c.get("value").and_then(|v| v.as_str()).map(String::from)
-                    .or_else(|| c.as_str().map(String::from))
-            });
-
-        Ok(content.map(|docs| InspectResult {
-            name: symbol.name,
-            kind: symbol.kind,
-            file: symbol.file,
-            line: symbol.line,
-            docs,
-        }))
-    }
-
-    async fn get_adapter_for_workspace(&mut self) -> Result<&mut LspAdapter, LspError> {
-        let dummy = self.workspace.join("_lsp_trigger.ts");
-        self.get_adapter_for_file(&dummy).await
-    }
-
-    async fn get_adapter_for_file(&mut self, file: &Path) -> Result<&mut LspAdapter, LspError> {
-        let spec = self.find_lsp_for_file(file).ok_or(LspError::NoLsp)?;
-
+    fn ensure_adapter(&mut self, spec: LspSpec) -> Result<&mut LspAdapter, LspError> {
         let key = spec.cmd.join(" ");
-        
         if !self.adapters.contains_key(&key) {
-            let adapter = LspAdapter::new(spec.clone(), self.workspace.clone());
-            self.adapters.insert(key.clone(), adapter);
+            self.adapters
+                .insert(key.clone(), LspAdapter::new(spec, self.workspace.clone()));
         }
-
         Ok(self.adapters.get_mut(&key).unwrap())
     }
 
-    fn find_lsp_for_file(&self, file: &Path) -> Option<&LspSpec> {
-        let ext = file.extension()?.to_str()?.to_string();
-        
+    fn find_spec_for_file(&self, file: &Path) -> Option<LspSpec> {
+        let ext = file.extension()?.to_str()?;
         LSP_REGISTRY
             .iter()
-            .filter(|spec| spec.filetypes.iter().any(|ft| ft == &ext))
-            .find(|spec| self.has_root_marker(file, &spec.root_markers))
+            .filter(|spec| spec.filetypes.iter().any(|ft| ft == ext))
+            .find(|spec| self.has_root_marker_from(file, &spec.root_markers))
+            .cloned()
     }
 
-    fn has_root_marker(&self, file: &Path, markers: &[String]) -> bool {
-        let mut current = file;
-        
+    fn find_spec_for_ext(&self, ext: &str) -> Option<LspSpec> {
+        LSP_REGISTRY
+            .iter()
+            .filter(|spec| spec.filetypes.iter().any(|ft| ft == ext))
+            .find(|spec| self.has_root_marker_at_workspace(&spec.root_markers))
+            .cloned()
+    }
+
+    fn has_root_marker_at_workspace(&self, markers: &[String]) -> bool {
+        markers.iter().any(|m| self.workspace.join(m).exists())
+    }
+
+    fn has_root_marker_from(&self, file: &Path, markers: &[String]) -> bool {
+        let mut current = file as &Path;
         loop {
             let parent = match current.parent() {
                 Some(p) => p,
                 None => return false,
             };
-            
-            for marker in markers {
-                if parent.join(marker).exists() {
-                    return true;
-                }
+            if markers.iter().any(|m| parent.join(m).exists()) {
+                return true;
             }
-            
             if parent == self.workspace {
                 return false;
             }
-            
             current = parent;
         }
     }
-
-    fn file_to_uri(&self, file: &Path) -> String {
-        format!("file://{}", file.display())
-    }
-
-    fn parse_location_result(value: &Value) -> Result<Option<Location>, LspError> {
-        if value.is_null() {
-            return Ok(None);
-        }
-        
-        if let Some(arr) = value.as_array() {
-            if arr.is_empty() {
-                return Ok(None);
-            }
-            return Ok(Self::parse_location(&arr[0]));
-        }
-        
-        Ok(Self::parse_location(value))
-    }
-
-    fn parse_location_array(value: &Value) -> Result<Vec<Location>, LspError> {
-        if value.is_null() {
-            return Ok(Vec::new());
-        }
-        
-        let arr = value.as_array().ok_or_else(|| LspError::Protocol("expected array".into()))?;
-        
-        Ok(arr.iter().filter_map(|v| Self::parse_location(v)).collect())
-    }
-
-    fn parse_location(value: &Value) -> Option<Location> {
-        let uri = value.get("uri")?.as_str()?;
-        let range = value.get("range")?;
-        let start = range.get("start")?;
-        let line = start.get("line")?.as_u64()? as u32;
-        let character = start.get("character")?.as_u64()? as u32;
-        
-        Some(Location {
-            file: uri_to_path(uri),
-            line,
-            character,
-        })
-    }
-
-    fn parse_document_symbols(value: &Value) -> Result<Vec<DocumentSymbol>, LspError> {
-        if value.is_null() {
-            return Ok(Vec::new());
-        }
-        
-        let arr = value.as_array().ok_or_else(|| LspError::Protocol("expected array".into()))?;
-        
-        Ok(arr.iter().filter_map(|item| {
-            let name = item.get("name").and_then(|n| n.as_str())?;
-            let kind = item.get("kind").and_then(|k| k.as_u64())?;
-            let line = item
-                .get("range")
-                .and_then(|r| r.get("start"))
-                .and_then(|s| s.get("line"))
-                .and_then(|l| l.as_u64())? as u32;
-            
-            Some(DocumentSymbol {
-                name: name.to_string(),
-                kind: kind_to_string(kind),
-                line,
-            })
-        }).collect())
-    }
-
-    fn parse_symbol_info(value: &Value) -> Result<Vec<SymbolInfo>, LspError> {
-        if value.is_null() {
-            return Ok(Vec::new());
-        }
-        
-        let arr = value.as_array().ok_or_else(|| LspError::Protocol("expected array".into()))?;
-        
-        Ok(arr.iter().filter_map(|item| {
-            let name = item.get("name").and_then(|n| n.as_str())?;
-            let kind = item.get("kind").and_then(|k| k.as_u64())?;
-            
-            let (file, line, character) = if let Some(loc) = item.get("location") {
-                let uri = loc.get("uri").and_then(|u| u.as_str())?;
-                let range = loc.get("range")?;
-                let start = range.get("start")?;
-                let line = start.get("line").and_then(|l| l.as_u64())? as u32;
-                let character = start.get("character").and_then(|c| c.as_u64())? as u32;
-                (uri_to_path(uri), line, character)
-            } else {
-                let uri = item.get("uri").and_then(|u| u.as_str())?;
-                let range = item.get("range")?;
-                let start = range.get("start")?;
-                let line = start.get("line").and_then(|l| l.as_u64())? as u32;
-                let character = start.get("character").and_then(|c| c.as_u64())? as u32;
-                (uri_to_path(uri), line, character)
-            };
-            
-            Some(SymbolInfo {
-                name: name.to_string(),
-                kind: kind_to_string(kind),
-                file,
-                line,
-                character,
-            })
-        }).collect())
-    }
 }
 
-fn uri_to_path(uri: &str) -> String {
-    uri.strip_prefix("file://").unwrap_or(uri).to_string()
+// --- Helpers ---
+
+pub fn uri_to_path(uri: &Url) -> String {
+    uri.to_file_path()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| uri.to_string())
 }
 
-fn kind_to_string(kind: u64) -> String {
+pub fn symbol_kind_name(kind: SymbolKind) -> &'static str {
     match kind {
-        1 => "file",
-        2 => "module",
-        3 => "namespace",
-        4 => "package",
-        5 => "class",
-        6 => "method",
-        7 => "property",
-        8 => "field",
-        9 => "constructor",
-        10 => "enum",
-        11 => "interface",
-        12 => "function",
-        13 => "variable",
-        14 => "constant",
-        15 => "string",
-        16 => "number",
-        17 => "boolean",
-        18 => "array",
-        22 => "struct",
-        23 => "event",
-        24 => "operator",
-        25 => "type_parameter",
+        SymbolKind::FILE => "file",
+        SymbolKind::MODULE => "module",
+        SymbolKind::NAMESPACE => "namespace",
+        SymbolKind::PACKAGE => "package",
+        SymbolKind::CLASS => "class",
+        SymbolKind::METHOD => "method",
+        SymbolKind::PROPERTY => "property",
+        SymbolKind::FIELD => "field",
+        SymbolKind::CONSTRUCTOR => "constructor",
+        SymbolKind::ENUM => "enum",
+        SymbolKind::INTERFACE => "interface",
+        SymbolKind::FUNCTION => "function",
+        SymbolKind::VARIABLE => "variable",
+        SymbolKind::CONSTANT => "constant",
+        SymbolKind::STRING => "string",
+        SymbolKind::NUMBER => "number",
+        SymbolKind::BOOLEAN => "boolean",
+        SymbolKind::ARRAY => "array",
+        SymbolKind::STRUCT => "struct",
+        SymbolKind::EVENT => "event",
+        SymbolKind::OPERATOR => "operator",
+        SymbolKind::TYPE_PARAMETER => "type_parameter",
         _ => "unknown",
-    }.into()
+    }
 }

@@ -114,6 +114,9 @@ pub(super) async fn run_pending(
 
     for exec in &pending {
         info!(conversation_id = conv_id, exec_id = exec.id, "executing code");
+        if let Err(e) = lsp.open_agent_code(&exec.code).await {
+            tracing::warn!(error = %e, "failed to open agent code in LSP");
+        }
         let proxy = AppProxyHandler::new(&store, conv_id, lsp.clone());
         let exec_id_str = exec.id.to_string();
         let result = rt.execute(&exec_id_str, &exec.code, &proxy).await;

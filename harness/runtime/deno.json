@@ -1,6 +1,9 @@
 {
   "vendor": true,
   "lock": true,
+  "compilerOptions": {
+    "types": ["./ronna.d.ts"]
+  },
   "imports": {
     "@std/assert": "jsr:@std/assert@^1.0",
     "@std/async": "jsr:@std/async@^1.0",
