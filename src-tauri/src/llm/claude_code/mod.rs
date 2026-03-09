@@ -17,6 +17,7 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::LinesStream;
 use tracing::{info, warn};
 
+use crate::chat::{Block, Role as ChatRole};
 use crate::store::StoreError;
 
 use super::provider_module::{ProviderModule, StreamContext, StreamOutput};
@@ -233,7 +234,158 @@ impl ClaudeCodeModule {
         Self { pool: ProcessPool::new(), mcp, store }
     }
 
+    /// Write conversation history as a CC-compatible JSONL file for `--resume`.
+    ///
+    /// Returns `(path, watermark)` where watermark is the highest block ID
+    /// included in the file. Blocks from the current user turn (after the
+    /// last assistant block) are excluded — those go via stdin.
+    fn write_session_jsonl(
+        blocks: &[Block],
+        conv_id: i64,
+    ) -> Result<(PathBuf, i64), LlmError> {
+        let sessions_dir = runtime_dir().join("sessions");
+        std::fs::create_dir_all(&sessions_dir)
+            .map_err(|e| LlmError::Config(format!("failed to create sessions dir: {e}")))?;
+
+        let path = sessions_dir.join(format!("{conv_id}.jsonl"));
+
+        // Find the split point: everything up to and including the last
+        // assistant block is history; the trailing user/tool blocks are the
+        // new turn that will be sent via stdin.
+        let last_assistant_idx = blocks
+            .iter()
+            .rposition(|b| b.role == ChatRole::Assistant);
+
+        let history_end = match last_assistant_idx {
+            Some(idx) => idx + 1,
+            None => 0, // no assistant blocks — first message, JSONL is empty
+        };
+
+        let history = &blocks[..history_end];
+        let watermark = history.last().map(|b| b.id).unwrap_or(0);
+
+        use std::io::Write;
+        let file = std::fs::File::create(&path)
+            .map_err(|e| LlmError::Config(format!("failed to create session JSONL: {e}")))?;
+        let mut writer = std::io::BufWriter::new(file);
+
+        // Group contiguous same-role blocks into single JSONL entries.
+        let mut i = 0;
+        while i < history.len() {
+            let role = history[i].role;
+
+            match role {
+                ChatRole::User | ChatRole::Tool => {
+                    // Collect contiguous user/tool blocks into one user message.
+                    let mut parts: Vec<String> = Vec::new();
+                    while i < history.len()
+                        && (history[i].role == ChatRole::User
+                            || history[i].role == ChatRole::Tool)
+                    {
+                        let block = &history[i];
+                        let content = block
+                            .fields
+                            .get("content")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+
+                        match block.block_type.as_str() {
+                            "text" | "quote" | "code" => {
+                                if !content.is_empty() {
+                                    parts.push(content.to_string());
+                                }
+                            }
+                            "tool_result" => {
+                                if !content.is_empty() {
+                                    parts.push(format!("[Tool result]\n{content}"));
+                                }
+                            }
+                            _ => {}
+                        }
+                        i += 1;
+                    }
+                    if !parts.is_empty() {
+                        let entry = serde_json::json!({
+                            "type": "user",
+                            "message": {
+                                "role": "user",
+                                "content": parts.join("\n\n"),
+                            }
+                        });
+                        serde_json::to_writer(&mut writer, &entry)
+                            .map_err(|e| LlmError::Config(format!("jsonl write error: {e}")))?;
+                        writeln!(writer)
+                            .map_err(|e| LlmError::Config(format!("jsonl write error: {e}")))?;
+                    }
+                }
+                ChatRole::Assistant => {
+                    // Collect contiguous assistant blocks into one assistant
+                    // message with array-format content.
+                    let mut content_blocks: Vec<Value> = Vec::new();
+                    while i < history.len() && history[i].role == ChatRole::Assistant {
+                        let block = &history[i];
+                        let text = block
+                            .fields
+                            .get("content")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+
+                        match block.block_type.as_str() {
+                            "text" => {
+                                if !text.is_empty() {
+                                    content_blocks.push(serde_json::json!({
+                                        "type": "text",
+                                        "text": text,
+                                    }));
+                                }
+                            }
+                            // "streaming" is transient — skipped to avoid
+                            // duplicating the finalized "text" block.
+                            "streaming" | "streaming_tool_call"
+                            | "streaming_thinking" | "thinking" | "status" => {}
+                            _ => {}
+                        }
+                        i += 1;
+                    }
+                    if !content_blocks.is_empty() {
+                        let entry = serde_json::json!({
+                            "type": "assistant",
+                            "message": {
+                                "role": "assistant",
+                                "content": content_blocks,
+                            }
+                        });
+                        serde_json::to_writer(&mut writer, &entry)
+                            .map_err(|e| LlmError::Config(format!("jsonl write error: {e}")))?;
+                        writeln!(writer)
+                            .map_err(|e| LlmError::Config(format!("jsonl write error: {e}")))?;
+                    }
+                }
+                ChatRole::System => {
+                    // System blocks are passed via --system-prompt, skip.
+                    i += 1;
+                }
+            }
+        }
+
+        writer.flush()
+            .map_err(|e| LlmError::Config(format!("jsonl flush error: {e}")))?;
+
+        info!(
+            conversation_id = conv_id,
+            path = %path.display(),
+            history_blocks = history.len(),
+            watermark,
+            "wrote session JSONL"
+        );
+
+        Ok((path, watermark))
+    }
+
     /// Spawn a new Claude Code subprocess with bidirectional stream-json I/O.
+    ///
+    /// Conversation history is serialized to a JSONL file and loaded via
+    /// `--resume <file.jsonl>`. Only the current user turn is sent via stdin.
     async fn spawn_process(
         &self,
         conversation_id: i64,
@@ -272,13 +424,9 @@ impl ClaudeCodeModule {
             }
         });
 
-        let existing_session = self.store
-            .get_session(conversation_id)
-            .await
-            .unwrap_or(None);
-        let session_id = existing_session.clone()
-            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-        let is_resume = existing_session.is_some();
+        // Write conversation history to JSONL for --resume
+        let (jsonl_path, watermark) =
+            Self::write_session_jsonl(&ctx.blocks, conversation_id)?;
 
         let mcp_tool_names = self.mcp.prefixed_tool_names();
 
@@ -298,22 +446,15 @@ impl ClaudeCodeModule {
             "--effort".into(), effort.into(),
             "--settings".into(), cli_settings.to_string(),
             "--mcp-config".into(), mcp_config.to_string(),
+            "--resume".into(), jsonl_path.to_string_lossy().into_owned(),
         ];
-
-        if is_resume {
-            args.push("--resume".into());
-            args.push(session_id.clone());
-        } else {
-            args.push("--session-id".into());
-            args.push(session_id.clone());
-        }
 
         args.push("--model".into());
         args.push(ctx.model.clone());
 
         // First system block becomes the system prompt.
         let first_system = ctx.blocks.iter()
-            .find(|b| b.role == crate::chat::Role::System)
+            .find(|b| b.role == ChatRole::System)
             .and_then(|b| b.fields.get("content").and_then(|v| v.as_str()).map(String::from));
 
         {
@@ -330,14 +471,13 @@ impl ClaudeCodeModule {
             }
         }
 
-        let session_mode = if is_resume { "resume" } else { "new" };
         info!(
             binary = %binary.display(),
             model = %ctx.model,
-            session = session_mode,
-            session_id = %session_id,
             conversation_id,
-            "spawning persistent claude subprocess"
+            jsonl = %jsonl_path.display(),
+            watermark,
+            "spawning claude subprocess with JSONL history"
         );
 
         let mut child = Command::new(&binary)
@@ -384,31 +524,20 @@ impl ClaudeCodeModule {
 
         let stdin_arc = Arc::new(tokio::sync::Mutex::new(stdin));
 
-        let persisted_watermark = if is_resume {
-            self.store.load_sent_block_id(conversation_id).await.unwrap_or(0)
-        } else {
-            0
-        };
-
         self.pool.register(conversation_id, ProcessEntry {
             stdin: stdin_arc.clone(),
             line_rx: None, // taken — returned by TurnStream on drop
             last_activity: tokio::time::Instant::now(),
             model: ctx.model.clone(),
             alive,
-            sent_block_id: persisted_watermark,
+            sent_block_id: watermark,
             _child: child,
         });
-
-        if !is_resume {
-            self.store.save_session(conversation_id, session_id.clone()).await
-                .map_err(|e| LlmError::Config(format!("failed to persist session: {e}")))?;
-        }
 
         Ok(AcquiredProcess {
             stdin: stdin_arc,
             line_rx: rx,
-            sent_block_id: persisted_watermark,
+            sent_block_id: watermark,
         })
     }
 
@@ -416,9 +545,7 @@ impl ClaudeCodeModule {
     /// Build stdin messages from unsent blocks. Returns one JSON line per
     /// message to write to CC's stdin. Tool result blocks become their own
     /// user message; regular user text blocks are grouped together.
-    fn build_stdin_messages(blocks: &[crate::chat::Block], sent_block_id: i64) -> Vec<String> {
-        use crate::chat::Role as ChatRole;
-
+    fn build_stdin_messages(blocks: &[Block], sent_block_id: i64) -> Vec<String> {
         let new_blocks: Vec<_> = blocks.iter()
             .filter(|b| b.id > sent_block_id && b.role != ChatRole::System && b.role != ChatRole::Assistant)
             .collect();
@@ -566,12 +693,9 @@ impl ProviderModule for ClaudeCodeModule {
                 return Err(LlmError::Stream("no new blocks to send".into()));
             }
 
-            // Update watermark to highest block id — in memory and persisted
+            // Update watermark to highest block id (in-memory only)
             let max_block_id = ctx.blocks.iter().map(|b| b.id).max().unwrap_or(0);
             self.pool.update_sent_block_id(conv_id, max_block_id);
-            if let Err(e) = self.store.update_sent_block_id(conv_id, max_block_id).await {
-                tracing::warn!(conversation_id = conv_id, error = %e, "failed to persist sent_block_id watermark");
-            }
 
             info!(
                 conversation_id = conv_id,

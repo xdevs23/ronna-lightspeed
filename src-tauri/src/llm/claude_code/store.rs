@@ -22,6 +22,7 @@ const MIGRATIONS: &[&str] = &[
         created_at      TEXT NOT NULL DEFAULT (datetime('now'))
     );",
     "ALTER TABLE provider_claude_code_sessions ADD COLUMN sent_block_id INTEGER NOT NULL DEFAULT 0;",
+    "DROP TABLE IF EXISTS provider_claude_code_sessions;",
 ];
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -95,55 +96,6 @@ impl ClaudeCodeStore {
             conn.execute(
                 "DELETE FROM provider_claude_code WHERE provider_id = ?1",
                 [&provider_id],
-            )?;
-            Ok(())
-        }).await
-    }
-
-    pub async fn get_session(&self, conversation_id: i64) -> Result<Option<String>, StoreError> {
-        domain_run(&self.tx, DOMAIN, move |conn| {
-            conn.prepare(
-                "SELECT session_id FROM provider_claude_code_sessions WHERE conversation_id = ?1",
-            )?
-            .query_row([conversation_id], |row| row.get(0))
-            .optional()
-            .map_err(Into::into)
-        }).await
-    }
-
-    pub async fn save_session(
-        &self,
-        conversation_id: i64,
-        session_id: String,
-    ) -> Result<(), StoreError> {
-        domain_run(&self.tx, DOMAIN, move |conn| {
-            conn.execute(
-                "INSERT INTO provider_claude_code_sessions (conversation_id, session_id)
-                 VALUES (?1, ?2)
-                 ON CONFLICT(conversation_id) DO UPDATE SET session_id = excluded.session_id",
-                params![conversation_id, session_id],
-            )?;
-            Ok(())
-        }).await
-    }
-
-    pub async fn load_sent_block_id(&self, conversation_id: i64) -> Result<i64, StoreError> {
-        domain_run(&self.tx, DOMAIN, move |conn| {
-            conn.prepare(
-                "SELECT sent_block_id FROM provider_claude_code_sessions WHERE conversation_id = ?1",
-            )?
-            .query_row([conversation_id], |row| row.get(0))
-            .optional()
-            .map(|opt| opt.unwrap_or(0))
-            .map_err(Into::into)
-        }).await
-    }
-
-    pub async fn update_sent_block_id(&self, conversation_id: i64, block_id: i64) -> Result<(), StoreError> {
-        domain_run(&self.tx, DOMAIN, move |conn| {
-            conn.execute(
-                "UPDATE provider_claude_code_sessions SET sent_block_id = ?1 WHERE conversation_id = ?2",
-                params![block_id, conversation_id],
             )?;
             Ok(())
         }).await
