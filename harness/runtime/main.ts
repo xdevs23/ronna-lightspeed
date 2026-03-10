@@ -19,16 +19,16 @@ for (const level of ["log", "warn", "error", "info", "debug"] as const) {
 
 // Expose SDK as Ronna.* on globalThis so user code can access it without imports
 const ronna = createRonna();
-const sdkModules: Record<string, object> = { store, lsp, agent, web };
+const modules: Record<string, object> = { store, lsp, agent, web };
 
-function enumerateSdk(): string[] {
-  return Object.keys(sdkModules);
+function enumerate(): string[] {
+  return Object.keys(modules);
 }
 
 const RonnaGlobal: Record<string, unknown> = {
   submit: ronna.submit.bind(ronna),
   store, lsp, agent, web,
-  enumerateSdk,
+  enumerate,
 };
 Object.defineProperty(RonnaGlobal, "_reset", { value: ronna._reset.bind(ronna), enumerable: false });
 Object.defineProperty(RonnaGlobal, "_collect", { value: ronna._collect.bind(ronna), enumerable: false });

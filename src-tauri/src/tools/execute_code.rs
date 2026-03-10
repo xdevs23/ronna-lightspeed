@@ -23,10 +23,11 @@ impl ToolHandler for ExecuteCodeHandler {
         ToolDefinition {
             name: "execute_code".into(),
             description: "Execute TypeScript code in a sandboxed Deno runtime. \
+                          The Ronna API is available as `Ronna.*` on globalThis (e.g. `Ronna.store`, `Ronna.web`, `Ronna.lsp`). \
+                          Do NOT import API modules — they are globals, not packages. Only `@std/*` packages may be imported. \
                           Results are collected via `export default { ... }` or `Ronna.submit({ ... }, priority?)`. \
                           Multiple submits are merged recursively in order of priority (ascending), then call order. \
-                          Call `Ronna.enumerateSdk()` to discover available SDK modules, then use `Ronna.lsp` to inspect their APIs. \
-                          All standard @std/* packages are available for import."
+                          Call `Ronna.enumerate()` to list available modules, then `Ronna.lsp.inspect(Ronna.someModule.someMethod)` to inspect their types."
                 .into(),
             parameters: serde_json::json!({
                 "type": "object",
@@ -161,10 +162,10 @@ pub(super) async fn run_pending(
                             if err.name == "PermissionDenied" {
                                 "Permission denied. Accessing environment variables, file system and the like is not allowed.".to_string()
                             } else {
-                                format!("{}: {}", err.name, err.message)
+                                "Code execution failed".to_string()
                             }
                         } else {
-                            "Execution failed with unknown error".to_string()
+                            "Code execution failed".to_string()
                         };
                         let _ = store.fail_tool_call_block(
                             conv_id,
@@ -181,7 +182,7 @@ pub(super) async fn run_pending(
                     let _ = store.fail_tool_call_block(
                         conv_id,
                         tool_call_id.clone(),
-                        e.to_string(),
+                        "Code execution failed".to_string(),
                     ).await;
                     super::clear_in_flight(conv_id, tool_call_id);
                 }

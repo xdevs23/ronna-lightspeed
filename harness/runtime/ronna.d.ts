@@ -18,7 +18,7 @@ declare global {
     readonly agent: typeof _agent;
     readonly web: typeof _web;
     submit(value: JsonValue, priority?: number): void;
-    enumerateSdk(): string[];
+    enumerate(): string[];
   };
 }
 
