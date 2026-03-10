@@ -4,15 +4,17 @@ import { useRouter } from 'vue-router'
 import { X } from 'lucide-vue-next'
 import WindowControls from '@/components/layout/WindowControls.vue'
 import ProvidersConfig from './ProvidersConfig.vue'
+import SearchConfig from './SearchConfig.vue'
 import RolesEditor from './RolesEditor.vue'
 import SkillsManager from './SkillsManager.vue'
 import ActionButton from '@/components/shared/ActionButton.vue'
 
 const router = useRouter()
 
-const activeTab = ref<'providers' | 'roles' | 'skills'>('providers')
+const activeTab = ref<'providers' | 'search' | 'roles' | 'skills'>('providers')
 const tabs = [
   { id: 'providers' as const, label: 'Providers' },
+  { id: 'search' as const, label: 'Search' },
   { id: 'roles' as const, label: 'Roles' },
   { id: 'skills' as const, label: 'Skills' },
 ]
@@ -58,6 +60,7 @@ const tabs = [
     <!-- Content -->
     <div class="w-full max-w-2xl flex-1 overflow-y-auto px-6 pb-10">
       <ProvidersConfig v-if="activeTab === 'providers'" />
+      <SearchConfig v-else-if="activeTab === 'search'" />
       <RolesEditor v-else-if="activeTab === 'roles'" />
       <SkillsManager v-else />
     </div>

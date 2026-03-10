@@ -200,6 +200,8 @@ const MIGRATIONS: &[&str] = &[
     CREATE INDEX IF NOT EXISTS idx_code_executions_conversation
         ON code_executions(conversation_id);
     ",
+    // v2: search provider selection per conversation
+    "ALTER TABLE conversations ADD COLUMN search_provider_key TEXT;",
 ];
 
 pub fn run(conn: &Connection) -> rusqlite::Result<()> {

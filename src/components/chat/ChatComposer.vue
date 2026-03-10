@@ -8,11 +8,13 @@ import { useAutoSave } from '@/composables/useAutoSave'
 import { SendHorizontal, Square, ChevronsDown, Equal, GripVertical, X } from 'lucide-vue-next'
 import ActionButton from '@/components/shared/ActionButton.vue'
 import ModelPicker from './ModelPicker.vue'
+import SearchPicker from './SearchPicker.vue'
 import ComposerTextBlock from './ComposerTextBlock.vue'
 import ComposerQuoteBlock from './ComposerQuoteBlock.vue'
 
 const props = defineProps<{
   activeModel: ModelEntry | null
+  activeSearchProvider: string | null
   canSend: boolean
   isStreaming: boolean
   following: boolean
@@ -23,6 +25,7 @@ const emit = defineEmits<{
   submit: []
   stop: []
   'model-select': [entry: ModelEntry]
+  'search-select': [key: string | null]
   'toggle-follow': []
 }>()
 
@@ -192,12 +195,18 @@ defineExpose({ insertQuote, setBlocks, saveNow, reset })
 
 <template>
   <div class="shrink-0 px-6 pb-5 pt-2">
-    <!-- Model picker + follow toggle -->
+    <!-- Model picker + search picker + actions -->
     <div class="mb-2 flex items-center justify-between">
-      <ModelPicker
-        :selected="activeModel"
-        @select="emit('model-select', $event)"
-      />
+      <div class="flex items-center gap-1 min-w-0">
+        <ModelPicker
+          :selected="activeModel"
+          @select="emit('model-select', $event)"
+        />
+        <SearchPicker
+          :selected="activeSearchProvider"
+          @select="emit('search-select', $event)"
+        />
+      </div>
       <div class="flex items-center gap-1">
         <ActionButton
           v-if="isStreaming"

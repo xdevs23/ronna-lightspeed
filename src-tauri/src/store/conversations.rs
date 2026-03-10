@@ -74,6 +74,20 @@ impl Store {
         }).await
     }
 
+    pub async fn set_conversation_search_provider(
+        &self,
+        id: i64,
+        key: Option<String>,
+    ) -> Result<(), StoreError> {
+        self.run(move |conn| {
+            conn.execute(
+                "UPDATE conversations SET search_provider_key = ?1 WHERE id = ?2",
+                params![key, id],
+            )?;
+            Ok(())
+        }).await
+    }
+
     pub async fn delete_conversation(&self, id: i64) -> Result<(), StoreError> {
         self.run(move |conn| {
             conn.execute("DELETE FROM conversations WHERE id = ?1", [id])?;
@@ -177,7 +191,8 @@ impl Store {
 const CONVERSATION_SELECT_BASE: &str =
     "SELECT c.id, c.parent_id, c.title, c.title_volatile, c.created_at,
             m.id, m.external_id, m.display_name, m.vendor, m.provider_id,
-            COALESCE(p.name, m.provider_id)
+            COALESCE(p.name, m.provider_id),
+            c.search_provider_key
      FROM conversations c
      JOIN models m ON m.id = c.model_id
      LEFT JOIN provider_instances p ON p.id = m.provider_id";
@@ -185,7 +200,8 @@ const CONVERSATION_SELECT_BASE: &str =
 const CONVERSATION_SELECT: &str =
     "SELECT c.id, c.parent_id, c.title, c.title_volatile, c.created_at,
             m.id, m.external_id, m.display_name, m.vendor, m.provider_id,
-            COALESCE(p.name, m.provider_id)
+            COALESCE(p.name, m.provider_id),
+            c.search_provider_key
      FROM conversations c
      JOIN models m ON m.id = c.model_id
      LEFT JOIN provider_instances p ON p.id = m.provider_id
@@ -206,5 +222,6 @@ fn row_to_conversation(row: &rusqlite::Row<'_>) -> rusqlite::Result<Conversation
             provider_id: row.get(9)?,
             provider_name: row.get(10)?,
         },
+        search_provider_key: row.get(11)?,
     })
 }

@@ -103,6 +103,25 @@ export interface ProviderInstance {
   subtitle?: string | null
 }
 
+// --- Search providers ---
+
+export type SearchProviderType = 'serper' | 'langsearch'
+
+export interface SearchProviderRow {
+  id: string
+  provider_type: SearchProviderType
+  name: string
+  api_key: string | null
+}
+
+export interface SearchProviderEntry {
+  key: string
+  display_name: string
+  provider_type: string
+  dedicated: boolean
+  requires_config: boolean
+}
+
 // HTTP provider config (Anthropic, OpenAI, OpenRouter)
 export interface HttpProviderConfig {
   api_key: string
@@ -167,6 +186,7 @@ export interface Conversation {
   title: string | null
   title_volatile: boolean
   model: ConversationModel
+  search_provider_key: string | null
   created_at: string
 }
 

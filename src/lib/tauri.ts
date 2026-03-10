@@ -103,6 +103,24 @@ export function providerPreflight(
   return invoke<void>('provider_preflight', { providerId, onProgress: channel })
 }
 
+// --- Search provider commands ---
+
+export const listSearchProviders = () =>
+  invoke<import('./types').SearchProviderEntry[]>('list_search_providers')
+
+export const listSearchProviderConfigs = () =>
+  invoke<import('./types').SearchProviderRow[]>('list_search_provider_configs')
+
+export const saveSearchProvider = (
+  id: string,
+  providerType: string,
+  name: string,
+  apiKey: string | null,
+) => invoke<void>('save_search_provider', { id, providerType, name, apiKey })
+
+export const deleteSearchProvider = (id: string) =>
+  invoke<void>('delete_search_provider', { id })
+
 // --- Model commands ---
 
 export const listAllModels = () =>
@@ -129,6 +147,9 @@ export const listConversations = () =>
 
 export const deleteConversation = (conversationId: number) =>
   invoke<void>('delete_conversation', { conversationId })
+
+export const setConversationSearchProvider = (conversationId: number, key: string | null) =>
+  invoke<void>('set_conversation_search_provider', { conversationId, key })
 
 export const listBlocks = (conversationId: number) =>
   invoke<Block[]>('list_blocks', { conversationId })

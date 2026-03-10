@@ -2,9 +2,11 @@ use tauri::Manager;
 use tokio::task::JoinHandle;
 use tracing::info;
 
+use crate::deferred::Deferred;
 use crate::llm::types::ToolDefinition;
 use crate::reactive;
 use crate::runtime::{self, DenoRuntime, proxy::{AppProxyHandler, LspSdkHandler}};
+use crate::search::SearchRegistry;
 use crate::store::Store;
 
 use super::{ToolContext, ToolHandler, ToolOutcome};
@@ -117,7 +119,15 @@ pub(super) async fn run_pending(
         if let Err(e) = lsp.open_agent_code(&exec.code).await {
             tracing::warn!(error = %e, "failed to open agent code in LSP");
         }
-        let proxy = AppProxyHandler::new(&store, conv_id, lsp.clone());
+        let search_deferred = app.state::<Deferred<SearchRegistry>>();
+        let search_registry = search_deferred.get().await;
+        let search_key = store
+            .find_conversation(conv_id)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|c| c.search_provider_key);
+        let proxy = AppProxyHandler::new(&store, conv_id, lsp.clone(), search_registry, search_key);
         let exec_id_str = exec.id.to_string();
         let result = rt.execute(&exec_id_str, &exec.code, &proxy).await;
 

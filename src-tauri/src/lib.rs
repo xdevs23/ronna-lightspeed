@@ -13,6 +13,7 @@ pub mod project;
 pub mod reactivity;
 pub mod runtime;
 pub mod sandbox;
+pub mod search;
 pub mod session;
 pub mod skills;
 pub mod store;
@@ -307,6 +308,129 @@ async fn frequent_models(
     store.frequent_models(limit, exclude_ids).await.map_err(|e| e.to_string())
 }
 
+// --- Search provider commands ---
+
+#[derive(serde::Serialize)]
+struct SearchProviderEntry {
+    key: String,
+    display_name: String,
+    provider_type: String,
+    /// True for dedicated providers (Serper, LangSearch).
+    /// False for virtual providers surfaced by model provider instances.
+    dedicated: bool,
+    requires_config: bool,
+}
+
+#[tauri::command]
+async fn list_search_providers(
+    search_registry: tauri::State<'_, Deferred<search::SearchRegistry>>,
+) -> Result<Vec<SearchProviderEntry>, String> {
+    let registry = search_registry.get().await;
+    Ok(registry
+        .list()
+        .into_iter()
+        .map(|p| SearchProviderEntry {
+            key: p.provider_key(),
+            display_name: p.display_name().to_string(),
+            provider_type: p.provider_key().split(':').next().unwrap_or("").to_string(),
+            dedicated: p.requires_config(),
+            requires_config: p.requires_config(),
+        })
+        .collect())
+}
+
+#[tauri::command]
+async fn list_search_provider_configs(
+    store: tauri::State<'_, Store>,
+) -> Result<Vec<search::store::SearchProviderRow>, String> {
+    let search_store = search::store::SearchStore::new(store.tx())
+        .await
+        .map_err(|e| e.to_string())?;
+    search_store.list().await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn save_search_provider(
+    id: String,
+    provider_type: String,
+    name: String,
+    api_key: Option<String>,
+    store: tauri::State<'_, Store>,
+    search_registry: tauri::State<'_, Deferred<search::SearchRegistry>>,
+) -> Result<(), String> {
+    let search_store = search::store::SearchStore::new(store.tx())
+        .await
+        .map_err(|e| e.to_string())?;
+
+    search_store
+        .save(search::store::SearchProviderRow {
+            id: id.clone(),
+            provider_type: provider_type.clone(),
+            name,
+            api_key: api_key.clone(),
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+
+    // Register the dedicated provider in the registry
+    if let Some(api_key) = api_key {
+        let registry = search_registry.get().await;
+        match provider_type.as_str() {
+            "serper" => {
+                registry.register_dedicated(search::serper::SerperProvider::new(&id, api_key));
+            }
+            "langsearch" => {
+                registry.register_dedicated(
+                    search::langsearch::LangSearchProvider::new(&id, api_key),
+                );
+            }
+            _ => {}
+        }
+    }
+
+    Ok(())
+}
+
+#[tauri::command]
+async fn delete_search_provider(
+    id: String,
+    store: tauri::State<'_, Store>,
+    search_registry: tauri::State<'_, Deferred<search::SearchRegistry>>,
+) -> Result<(), String> {
+    let search_store = search::store::SearchStore::new(store.tx())
+        .await
+        .map_err(|e| e.to_string())?;
+
+    // Find the row to build the provider key for removal
+    if let Ok(Some(row)) = search_store.get(id.clone()).await {
+        let key = format!("{}:{}", row.provider_type, row.id);
+        let registry = search_registry.get().await;
+        registry.remove_dedicated(&key);
+    }
+
+    search_store.delete(id).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn search_web(
+    provider_key: String,
+    query: String,
+    max_results: Option<usize>,
+    search_registry: tauri::State<'_, Deferred<search::SearchRegistry>>,
+) -> Result<Vec<search::SearchResult>, String> {
+    let registry = search_registry.get().await;
+    registry
+        .search(
+            &provider_key,
+            search::SearchQuery {
+                text: query,
+                max_results,
+            },
+        )
+        .await
+        .map_err(|e| e.to_string())
+}
+
 // --- Project commands ---
 
 #[tauri::command]
@@ -398,6 +522,18 @@ async fn destroy_session(
 }
 
 // --- Chat commands ---
+
+#[tauri::command]
+async fn set_conversation_search_provider(
+    conversation_id: i64,
+    key: Option<String>,
+    store: tauri::State<'_, Store>,
+) -> Result<(), String> {
+    store
+        .set_conversation_search_provider(conversation_id, key)
+        .await
+        .map_err(|e| e.to_string())
+}
 
 #[tauri::command]
 async fn create_conversation(
@@ -608,13 +744,16 @@ pub fn run() {
 
             let deferred_registry = Deferred::<ProviderRegistry>::new();
             let deferred_manager = Deferred::<SessionManager>::new();
+            let deferred_search = Deferred::<search::SearchRegistry>::new();
 
             let registry_handle = deferred_registry.handle();
             let manager_handle = deferred_manager.handle();
+            let search_handle = deferred_search.handle();
 
             app.manage(store);
             app.manage(deferred_registry);
             app.manage(deferred_manager);
+            app.manage(deferred_search);
             app.manage(bus);
             app.manage(tool_registry);
             app.manage(mcp_server.clone());
@@ -635,8 +774,57 @@ pub fn run() {
                 let manager = SessionManager::load(&store).await;
                 tracing::info!("deferred init: session manager loaded");
 
+                // Build search registry from saved configs + virtual providers
+                let search_reg = search::SearchRegistry::new();
+
+                // Dedicated providers from store
+                if let Ok(search_store) = search::store::SearchStore::new(store.tx()).await {
+                    if let Ok(rows) = search_store.list().await {
+                        for row in rows {
+                            if let Some(ref key) = row.api_key {
+                                match row.provider_type.as_str() {
+                                    "serper" => {
+                                        search_reg.register_dedicated(
+                                            search::serper::SerperProvider::new(&row.id, key.clone()),
+                                        );
+                                    }
+                                    "langsearch" => {
+                                        search_reg.register_dedicated(
+                                            search::langsearch::LangSearchProvider::new(&row.id, key.clone()),
+                                        );
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Virtual providers from model provider instances
+                let mut virtual_providers = Vec::new();
+                if let Ok(instances) = store.list_provider_instances().await {
+                    for inst in &instances {
+                        if let Some(module) = registry.get(&inst.provider_type) {
+                            if let Ok(Some(config)) = module.get_config(inst.id.clone()).await {
+                                if let Some(sp) = module.search_provider(&inst.id, &config) {
+                                    tracing::info!(
+                                        provider = %inst.name,
+                                        key = %sp.provider_key(),
+                                        "registered virtual search provider"
+                                    );
+                                    virtual_providers.push(sp);
+                                }
+                            }
+                        }
+                    }
+                }
+                search_reg.refresh_virtual(virtual_providers);
+
+                tracing::info!("deferred init: search registry built");
+
                 registry_handle.set(registry);
                 manager_handle.set(manager);
+                search_handle.set(search_reg);
                 tracing::info!("deferred init: state published");
 
                 let registry = handle.state::<Deferred<ProviderRegistry>>();
@@ -658,6 +846,11 @@ pub fn run() {
             provider_preflight,
             recent_models,
             frequent_models,
+            list_search_providers,
+            list_search_provider_configs,
+            save_search_provider,
+            delete_search_provider,
+            search_web,
             list_projects,
             add_project,
             untrack_project,
@@ -670,6 +863,7 @@ pub fn run() {
             create_conversation,
             list_conversations,
             delete_conversation,
+            set_conversation_search_provider,
             list_blocks,
             render_conversation,
             find_block,

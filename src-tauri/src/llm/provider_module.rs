@@ -5,6 +5,8 @@ use serde_json::Value;
 
 use crate::store::StoreError;
 
+use crate::search::SearchProvider;
+
 use super::types::{EventStream, LlmError, ModelInfo, ToolDefinition};
 
 /// Provider-specific context passed to stream operations.
@@ -127,5 +129,18 @@ pub trait ProviderModule: Send + Sync {
     fn interrupt(&self, conversation_id: i64) -> BoxFuture<'_, Result<(), LlmError>> {
         let _ = conversation_id;
         Box::pin(async { Ok(()) })
+    }
+
+    // --- Search (optional) ---
+
+    /// Return a search provider backed by this provider instance, if the
+    /// instance supports web search. Called with the instance's provider_id
+    /// and current config so the provider can construct the search adapter.
+    fn search_provider(
+        &self,
+        _provider_id: &str,
+        _config: &serde_json::Value,
+    ) -> Option<std::sync::Arc<dyn SearchProvider>> {
+        None
     }
 }

@@ -105,6 +105,19 @@ function onModelSelect(entry: ModelEntry) {
   }
 }
 
+const activeSearchProvider = computed(() =>
+  chat.activeConversation?.search_provider_key ?? null,
+)
+
+async function onSearchSelect(key: string | null) {
+  if (!chat.activeConversationId) {
+    if (!activeModel.value) return
+    await chat.create(activeModel.value)
+  }
+  await tauri.setConversationSearchProvider(chat.activeConversationId!, key)
+  chat.updateConversation(chat.activeConversationId!, { search_provider_key: key })
+}
+
 async function onSubmit() {
   activate()
   if (!chat.activeConversation) {
@@ -436,6 +449,7 @@ async function retryToolCallById(toolCallId: string) {
     <ChatComposer
       ref="composerRef"
       :active-model="activeModel"
+      :active-search-provider="activeSearchProvider"
       :can-send="canSend"
       :is-streaming="chat.isStreaming"
       :following="following"
@@ -443,6 +457,7 @@ async function retryToolCallById(toolCallId: string) {
       @submit="onSubmit"
       @stop="onStop"
       @model-select="onModelSelect"
+      @search-select="onSearchSelect"
       @toggle-follow="toggle"
     />
   </div>

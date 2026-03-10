@@ -1,26 +1,25 @@
 import { TextLineStream } from "@std/streams/text-line-stream";
-import { store, lsp, agent, resolveProxy } from "./sdk/mod.ts";
+import {
+  store, lsp, agent, web,
+  resolveResponse, sendResponse, sendErrorResponse,
+  writeLine, parseMessage, makeNotification,
+} from "./sdk/mod.ts";
 import { createRonna } from "./sdk/ronna.ts";
+import { EXECUTION_ERROR } from "./sdk/jsonrpc.ts";
+import type { InboundMessage } from "./sdk/jsonrpc.ts";
 
-const encoder = new TextEncoder();
-
-function writeLine(obj: unknown): void {
-  const line = JSON.stringify(obj) + "\n";
-  Deno.stdout.writeSync(encoder.encode(line));
-}
-
-// Override console methods to forward output to the host
+// Override console methods to forward output as JSON-RPC notifications
 const originalConsole = { ...console };
 for (const level of ["log", "warn", "error", "info", "debug"] as const) {
   console[level] = (...args: unknown[]) => {
     originalConsole[level](...args);
-    writeLine({ type: "console", level, args });
+    writeLine(makeNotification("console", { level, args }));
   };
 }
 
 // Expose SDK as Ronna.* on globalThis so user code can access it without imports
 const ronna = createRonna();
-const sdkModules: Record<string, object> = { store, lsp, agent };
+const sdkModules: Record<string, object> = { store, lsp, agent, web };
 
 function enumerateSdk(): string[] {
   return Object.keys(sdkModules);
@@ -28,7 +27,7 @@ function enumerateSdk(): string[] {
 
 const RonnaGlobal: Record<string, unknown> = {
   submit: ronna.submit.bind(ronna),
-  store, lsp, agent,
+  store, lsp, agent, web,
   enumerateSdk,
 };
 Object.defineProperty(RonnaGlobal, "_reset", { value: ronna._reset.bind(ronna), enumerable: false });
@@ -43,9 +42,9 @@ function toDataUrl(code: string): string {
 }
 
 // Single stdin event loop — runs independently for the lifetime of the process.
-// Emits execute messages via a promise, routes proxy responses to resolveProxy.
-let resolveExec: ((msg: { id: string; code: string }) => void) | null = null;
-const execPromise = new Promise<{ id: string; code: string }>((resolve) => {
+// Routes JSON-RPC messages: requests trigger execution, responses resolve proxy calls.
+let resolveExec: ((msg: { id: number; code: string }) => void) | null = null;
+const execPromise = new Promise<{ id: number; code: string }>((resolve) => {
   resolveExec = resolve;
 });
 
@@ -56,29 +55,51 @@ const execPromise = new Promise<{ id: string; code: string }>((resolve) => {
 
   for await (const line of lines) {
     if (!line.trim()) continue;
-    let msg: { type: string; id?: string; code?: string; result?: unknown; error?: string };
-    try { msg = JSON.parse(line); } catch { continue; }
 
-    if (msg.type === "execute" && msg.id && msg.code !== undefined) {
-      resolveExec!({ id: msg.id, code: msg.code });
-    } else if (msg.type === "proxy_response" && msg.id) {
-      resolveProxy(msg.id, { result: msg.result, error: msg.error });
+    const msg: InboundMessage | null = parseMessage(line);
+    if (!msg) continue;
+
+    switch (msg.kind) {
+      case "request": {
+        if (msg.method === "execute") {
+          const params = msg.params as Record<string, unknown>;
+          resolveExec!({ id: msg.id, code: params.code as string });
+        } else {
+          sendErrorResponse(msg.id, `unknown method: ${msg.method}`);
+        }
+        break;
+      }
+      case "response":
+      case "error_response": {
+        resolveResponse(msg);
+        break;
+      }
+      case "notification": {
+        // No inbound notifications from Rust currently
+        break;
+      }
     }
   }
 })();
 
-const { id, code } = await execPromise;
+const { id: execId, code } = await execPromise;
 ronna._reset();
 
 try {
   const mod = await import(toDataUrl(code));
   const result = ronna._collect(mod.default);
-  writeLine({ type: "result", id, ok: true, value: result });
+  sendResponse(execId, result);
 } catch (e) {
+  const error = e instanceof Error
+    ? { message: e.message, name: e.name }
+    : { message: String(e), name: "Error" };
   writeLine({
-    type: "result",
-    id,
-    ok: false,
-    error: e instanceof Error ? { message: e.message, name: e.name } : { message: String(e), name: "Error" },
+    jsonrpc: "2.0",
+    id: execId,
+    error: {
+      code: EXECUTION_ERROR,
+      message: error.message,
+      data: error,
+    },
   });
 }

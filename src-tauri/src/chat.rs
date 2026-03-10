@@ -31,6 +31,7 @@ pub struct Conversation {
     pub title: Option<String>,
     pub title_volatile: bool,
     pub model: ConversationModel,
+    pub search_provider_key: Option<String>,
     pub created_at: String,
 }
 

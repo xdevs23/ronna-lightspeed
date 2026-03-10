@@ -583,6 +583,20 @@ impl ProviderModule for OpenRouterModule {
         "openrouter"
     }
 
+    fn search_provider(
+        &self,
+        provider_id: &str,
+        config: &serde_json::Value,
+    ) -> Option<std::sync::Arc<dyn crate::search::SearchProvider>> {
+        let api_key = config["api_key"].as_str()?.to_string();
+        let model = config["search_model"].as_str().map(String::from);
+        Some(crate::search::openrouter::OpenRouterSearchProvider::new(
+            provider_id,
+            api_key,
+            model,
+        ))
+    }
+
     fn display_name(&self) -> &'static str {
         "OpenRouter"
     }

@@ -217,6 +217,12 @@ export const useChatStore = defineStore('chat', () => {
     )
   }
 
+  function updateConversation(convId: number, patch: Partial<Conversation>) {
+    conversations.value = conversations.value.map((c) =>
+      c.id === convId ? { ...c, ...patch } : c,
+    )
+  }
+
   // --- DB refresh ---
 
   async function refreshBlocks(convId: number) {
@@ -293,6 +299,7 @@ export const useChatStore = defineStore('chat', () => {
     forkSwitchModel,
     forkNewThread,
     unlinkFromParent,
+    updateConversation,
     handleBusEvent,
   }
 })

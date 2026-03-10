@@ -4,19 +4,32 @@ pub mod protocol;
 pub mod proxy;
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
+use serde_json::json;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tracing::{info, warn};
 
-use protocol::{FromRuntime, ToRuntime};
+use protocol::{
+    InboundMessage, JsonRpcErrorResponse, JsonRpcRequest, JsonRpcResponse,
+    StructuredError, INTERNAL_ERROR, METHOD_NOT_FOUND,
+};
+use proxy::{ProxyResponse, Subscription};
+
+/// Global request id counter — unique across all runtime instances.
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_request_id() -> u64 {
+    NEXT_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 /// Execution result from a Deno code block.
 #[derive(Debug)]
 pub struct ExecResult {
     pub ok: bool,
     pub value: serde_json::Value,
-    pub error: Option<protocol::StructuredError>,
+    pub error: Option<StructuredError>,
 }
 
 /// A handle to the Deno harness directory. Spawns a fresh process per execution.
@@ -53,6 +66,20 @@ fn resolve_deno_command(deno_args: &[String]) -> Result<Command, RuntimeError> {
     ))
 }
 
+/// Serialize a value to an NDJSON line and write it to the given writer.
+async fn write_message(
+    writer: &mut (impl AsyncWriteExt + Unpin),
+    msg: &impl serde::Serialize,
+) -> Result<(), RuntimeError> {
+    let mut line = serde_json::to_string(msg)
+        .map_err(|e| RuntimeError::Protocol(e.to_string()))?;
+    line.push('\n');
+    writer.write_all(line.as_bytes()).await
+        .map_err(|e| RuntimeError::Io(e.to_string()))?;
+    writer.flush().await
+        .map_err(|e| RuntimeError::Io(e.to_string()))
+}
+
 impl DenoRuntime {
     /// Create a runtime handle for the given harness directory.
     /// Each call to `execute` spawns a fresh Deno process.
@@ -69,11 +96,11 @@ impl DenoRuntime {
 
     /// Execute a code block in a fresh Deno process and return the result.
     ///
-    /// Sends the execute message, then drives the proxy loop until the
-    /// result arrives, at which point the process exits naturally.
+    /// Sends the execute request, then drives the message loop until the
+    /// response arrives, at which point the process exits naturally.
     pub async fn execute(
         &mut self,
-        id: &str,
+        _id: &str,
         code: &str,
         proxy_handler: &dyn proxy::ProxyHandler,
     ) -> Result<ExecResult, RuntimeError> {
@@ -116,17 +143,20 @@ impl DenoRuntime {
             });
         }
 
-        // Send the single execute message
-        let msg = ToRuntime::Execute { id: id.to_string(), code: code.to_string() };
-        let mut line = serde_json::to_string(&msg)
-            .map_err(|e| RuntimeError::Protocol(e.to_string()))?;
-        line.push('\n');
-        stdin.write_all(line.as_bytes()).await
-            .map_err(|e| RuntimeError::Io(e.to_string()))?;
-        stdin.flush().await
-            .map_err(|e| RuntimeError::Io(e.to_string()))?;
+        // Send JSON-RPC execute request
+        let exec_id = next_request_id();
+        let request = JsonRpcRequest::new(
+            exec_id,
+            "execute",
+            Some(json!({ "code": code })),
+        );
+        write_message(&mut stdin, &request).await?;
 
-        // Drive the proxy loop until we get the result
+        // Active subscriptions keyed by subscription id (= original request id)
+        let mut subscriptions: std::collections::HashMap<u64, Box<dyn Subscription>> =
+            std::collections::HashMap::new();
+
+        // Drive the message loop until we get the execute response
         let mut stdout_lines = BufReader::new(stdout).lines();
         loop {
             let line = stdout_lines
@@ -139,45 +169,127 @@ impl DenoRuntime {
                 continue;
             }
 
-            let from: FromRuntime = serde_json::from_str(&line).map_err(|e| {
+            let value: serde_json::Value = serde_json::from_str(&line).map_err(|e| {
                 warn!(line, error = %e, "deno: unparseable stdout line");
                 RuntimeError::Protocol(format!("invalid JSON from deno: {e}"))
             })?;
 
-            match from {
-                FromRuntime::Result { id: ref result_id, ok, value, error }
-                    if result_id == id =>
+            let msg = InboundMessage::parse(value).map_err(|e| {
+                warn!(line, error = %e, "deno: invalid JSON-RPC message");
+                RuntimeError::Protocol(e)
+            })?;
+
+            match msg {
+                // Execute response (success)
+                InboundMessage::Response { id, result } if id == exec_id => {
+                    return Ok(ExecResult {
+                        ok: true,
+                        value: result,
+                        error: None,
+                    });
+                }
+
+                // Execute response (error)
+                InboundMessage::ErrorResponse { id, error } if id == exec_id => {
+                    let structured = error.data
+                        .as_ref()
+                        .and_then(|d| serde_json::from_value::<StructuredError>(d.clone()).ok())
+                        .unwrap_or_else(|| StructuredError {
+                            message: error.message.clone(),
+                            name: "Error".into(),
+                        });
+                    return Ok(ExecResult {
+                        ok: false,
+                        value: serde_json::Value::Null,
+                        error: Some(structured),
+                    });
+                }
+
+                // Subscription pull request
+                InboundMessage::Request { id, method, params }
+                    if method == "stream.pull" =>
                 {
-                    return Ok(ExecResult { ok, value, error });
+                    let sub_id = params.get("subscription")
+                        .and_then(|v| v.as_u64())
+                        .ok_or_else(|| RuntimeError::Protocol("stream.pull: missing subscription id".into()))?;
+
+                    if let Some(sub) = subscriptions.get_mut(&sub_id) {
+                        match sub.next_batch().await {
+                            Ok((results, done)) => {
+                                let reply = JsonRpcResponse::new(id, json!({
+                                    "results": results,
+                                    "done": done,
+                                }));
+                                write_message(&mut stdin, &reply).await?;
+                                if done {
+                                    subscriptions.remove(&sub_id);
+                                }
+                            }
+                            Err(e) => {
+                                subscriptions.remove(&sub_id);
+                                let reply = JsonRpcErrorResponse::new(id, INTERNAL_ERROR, e, None);
+                                write_message(&mut stdin, &reply).await?;
+                            }
+                        }
+                    } else {
+                        let reply = JsonRpcErrorResponse::new(
+                            id, METHOD_NOT_FOUND,
+                            format!("no subscription with id {sub_id}"), None,
+                        );
+                        write_message(&mut stdin, &reply).await?;
+                    }
                 }
-                FromRuntime::Result { id: ref result_id, .. } => {
-                    warn!(expected = id, got = result_id, "deno: result id mismatch, ignoring");
+
+                // Subscription cancel notification
+                InboundMessage::Notification { method, params }
+                    if method == "stream.cancel" =>
+                {
+                    if let Some(sub_id) = params.get("subscription").and_then(|v| v.as_u64()) {
+                        subscriptions.remove(&sub_id);
+                        info!(sub_id, "subscription cancelled");
+                    }
                 }
-                FromRuntime::ProxyRequest { id: proxy_id, method, params } => {
+
+                // Proxy request from Deno
+                InboundMessage::Request { id, method, params } => {
                     let response = proxy_handler.handle(&method, params).await;
-                    let reply = match response {
-                        Ok(value) => ToRuntime::ProxyResponse {
-                            id: proxy_id,
-                            result: Some(value),
-                            error: None,
-                        },
-                        Err(e) => ToRuntime::ProxyResponse {
-                            id: proxy_id,
-                            result: None,
-                            error: Some(e),
-                        },
-                    };
-                    let mut reply_line = serde_json::to_string(&reply)
-                        .map_err(|e| RuntimeError::Protocol(e.to_string()))?;
-                    reply_line.push('\n');
-                    stdin.write_all(reply_line.as_bytes()).await
-                        .map_err(|e| RuntimeError::Io(e.to_string()))?;
-                    stdin.flush().await
-                        .map_err(|e| RuntimeError::Io(e.to_string()))?;
+                    match response {
+                        Ok(ProxyResponse::Value(value)) => {
+                            let reply = JsonRpcResponse::new(id, value);
+                            write_message(&mut stdin, &reply).await?;
+                        }
+                        Ok(ProxyResponse::Stream(sub)) => {
+                            subscriptions.insert(id, sub);
+                            let reply = JsonRpcResponse::new(id, json!({
+                                "subscription": id,
+                            }));
+                            write_message(&mut stdin, &reply).await?;
+                        }
+                        Err(e) => {
+                            let reply = JsonRpcErrorResponse::new(id, INTERNAL_ERROR, e, None);
+                            write_message(&mut stdin, &reply).await?;
+                        }
+                    }
                 }
-                FromRuntime::Console { level, args } => {
-                    let text: Vec<String> = args.iter().map(|a| format!("{a}")).collect();
-                    info!(level, message = text.join(" "), "deno console");
+
+                // Console notification
+                InboundMessage::Notification { method, params } if method == "console" => {
+                    let level = params.get("level").and_then(|v| v.as_str()).unwrap_or("log");
+                    let args = params.get("args").and_then(|v| v.as_array());
+                    let text: String = args
+                        .map(|a| a.iter().map(|v| format!("{v}")).collect::<Vec<_>>().join(" "))
+                        .unwrap_or_default();
+                    info!(level, message = text, "deno console");
+                }
+
+                // Response for a different id — ignore
+                InboundMessage::Response { id, .. } | InboundMessage::ErrorResponse { id, .. } => {
+                    warn!(expected = exec_id, got = id, "deno: response id mismatch, ignoring");
+                }
+
+                // Unknown notification
+                InboundMessage::Notification { method, .. } => {
+                    warn!(method, "deno: unknown notification, ignoring");
                 }
             }
         }
@@ -259,10 +371,10 @@ mod tests {
             &self,
             method: &str,
             _params: serde_json::Value,
-        ) -> Result<serde_json::Value, String> {
+        ) -> Result<proxy::ProxyResponse, String> {
             match method {
-                "store.get" => Ok(json!("test_value")),
-                "store.set" => Ok(serde_json::Value::Null),
+                "store.get" => Ok(proxy::ProxyResponse::Value(json!("test_value"))),
+                "store.set" => Ok(proxy::ProxyResponse::Value(serde_json::Value::Null)),
                 _ => Err(format!("unhandled: {method}")),
             }
         }

@@ -9,13 +9,31 @@ use serde_json::Value;
 use tokio::sync::Mutex;
 use tracing::{info, warn};
 
+use crate::search::{SearchQuery, SearchRegistry, SearchResult};
 use crate::store::Store;
 
 use super::lsp::{self, LspManager};
 
+/// Response from a proxy handler — either a direct value or a stream subscription.
+pub enum ProxyResponse {
+    /// Single-shot response.
+    Value(Value),
+    /// A subscription that yields batches of results on pull.
+    Stream(Box<dyn Subscription>),
+}
+
+/// A pull-based stream of results. The runtime holds this and serves
+/// pull requests by calling `next_batch()`.
+#[async_trait::async_trait]
+pub trait Subscription: Send {
+    /// Fetch the next batch of results. Returns `(results, done)`.
+    /// When `done` is true, the subscription is exhausted and will be dropped.
+    async fn next_batch(&mut self) -> Result<(Value, bool), String>;
+}
+
 #[async_trait::async_trait]
 pub trait ProxyHandler: Send + Sync {
-    async fn handle(&self, method: &str, params: Value) -> Result<Value, String>;
+    async fn handle(&self, method: &str, params: Value) -> Result<ProxyResponse, String>;
 }
 
 // --- LSP SDK: agent-facing introspection via position-based hover ---
@@ -285,30 +303,68 @@ fn extract_hover_content(hover: Option<lsp_types::Hover>) -> Option<String> {
     })
 }
 
+// --- Search subscription: pull-based iteration over search results ---
+
+struct SearchSubscription {
+    results: Vec<SearchResult>,
+    cursor: usize,
+    batch_size: usize,
+}
+
+impl SearchSubscription {
+    fn new(results: Vec<SearchResult>) -> Self {
+        Self { results, cursor: 0, batch_size: 5 }
+    }
+}
+
+#[async_trait::async_trait]
+impl Subscription for SearchSubscription {
+    async fn next_batch(&mut self) -> Result<(Value, bool), String> {
+        let end = (self.cursor + self.batch_size).min(self.results.len());
+        let batch: Vec<&SearchResult> = self.results[self.cursor..end].iter().collect();
+        self.cursor = end;
+        let done = self.cursor >= self.results.len();
+        let value = serde_json::to_value(&batch).map_err(|e| e.to_string())?;
+        Ok((value, done))
+    }
+}
+
 // --- App proxy: routes all SDK proxy calls from the Deno runtime ---
 
 pub struct AppProxyHandler<'a> {
     store: &'a Store,
     conversation_id: i64,
     lsp: LspSdkHandler,
+    search_registry: &'a SearchRegistry,
+    /// The user-selected search provider key (e.g. "serper:abc123").
+    /// Set from the UI, like the model picker.
+    search_provider_key: Option<String>,
 }
 
 impl<'a> AppProxyHandler<'a> {
-    pub fn new(store: &'a Store, conversation_id: i64, lsp: LspSdkHandler) -> Self {
+    pub fn new(
+        store: &'a Store,
+        conversation_id: i64,
+        lsp: LspSdkHandler,
+        search_registry: &'a SearchRegistry,
+        search_provider_key: Option<String>,
+    ) -> Self {
         Self {
             store,
             conversation_id,
             lsp,
+            search_registry,
+            search_provider_key,
         }
     }
 }
 
 #[async_trait::async_trait]
 impl ProxyHandler for AppProxyHandler<'_> {
-    async fn handle(&self, method: &str, params: Value) -> Result<Value, String> {
+    async fn handle(&self, method: &str, params: Value) -> Result<ProxyResponse, String> {
         info!(method, "proxy request");
 
-        match method {
+        let value = match method {
             "store.get" => {
                 let key = params["key"]
                     .as_str()
@@ -317,7 +373,7 @@ impl ProxyHandler for AppProxyHandler<'_> {
                     .agent_store_get(self.conversation_id, key.to_string())
                     .await
                     .map(|v| v.unwrap_or(Value::Null))
-                    .map_err(|e| e.to_string())
+                    .map_err(|e| e.to_string())?
             }
 
             "store.set" => {
@@ -329,7 +385,7 @@ impl ProxyHandler for AppProxyHandler<'_> {
                     .agent_store_set(self.conversation_id, key.to_string(), value)
                     .await
                     .map(|_| Value::Null)
-                    .map_err(|e| e.to_string())
+                    .map_err(|e| e.to_string())?
             }
 
             "store.delete" => {
@@ -340,7 +396,7 @@ impl ProxyHandler for AppProxyHandler<'_> {
                     .agent_store_delete(self.conversation_id, key.to_string())
                     .await
                     .map(|_| Value::Null)
-                    .map_err(|e| e.to_string())
+                    .map_err(|e| e.to_string())?
             }
 
             "store.list" => self
@@ -354,19 +410,48 @@ impl ProxyHandler for AppProxyHandler<'_> {
                             .collect::<serde_json::Map<String, Value>>(),
                     )
                 })
-                .map_err(|e| e.to_string()),
+                .map_err(|e| e.to_string())?,
 
-            method if method.starts_with("lsp.") => self.lsp.handle(method, params).await,
+            "web.search" => {
+                let query = params["query"]
+                    .as_str()
+                    .ok_or("web.search: missing 'query' param")?
+                    .to_string();
+
+                let provider_key = self.search_provider_key.as_deref()
+                    .ok_or("web.search: no search provider selected")?;
+
+                info!(provider = %provider_key, query = %query, "web.search: querying");
+
+                let results = self
+                    .search_registry
+                    .search(
+                        provider_key,
+                        SearchQuery { text: query, max_results: None },
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+
+                return Ok(ProxyResponse::Stream(
+                    Box::new(SearchSubscription::new(results)),
+                ));
+            }
+
+            method if method.starts_with("lsp.") => {
+                self.lsp.handle(method, params).await?
+            }
 
             method if method.starts_with("agent.") => {
                 warn!(method, "agent proxy not yet implemented");
-                Err(format!("{method} not yet implemented"))
+                return Err(format!("{method} not yet implemented"));
             }
 
             _ => {
                 warn!(method, "unknown proxy method");
-                Err(format!("unknown proxy method: {method}"))
+                return Err(format!("unknown proxy method: {method}"));
             }
-        }
+        };
+
+        Ok(ProxyResponse::Value(value))
     }
 }
