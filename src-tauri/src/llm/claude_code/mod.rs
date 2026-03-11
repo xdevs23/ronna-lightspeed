@@ -300,6 +300,11 @@ impl ClaudeCodeModule {
                                     parts.push(format!("[Tool result]\n{content}"));
                                 }
                             }
+                            "tool_error" => {
+                                if !content.is_empty() {
+                                    parts.push(format!("[Tool error]\n{content}"));
+                                }
+                            }
                             _ => {}
                         }
                         i += 1;
@@ -593,6 +598,17 @@ impl ClaudeCodeModule {
                     };
                     messages.push(serde_json::to_string(&msg).unwrap());
                 }
+                "tool_error" => {
+                    flush_user_text(&mut user_text_parts, &mut messages);
+                    let content = str_field("content");
+                    let msg = StdinMessage::User {
+                        message: StdinUserContent {
+                            role: "user",
+                            content: format!("[Tool error]\n{content}"),
+                        },
+                    };
+                    messages.push(serde_json::to_string(&msg).unwrap());
+                }
                 "quote" => {
                     user_text_parts.push(super::render::render_quote(str_field("text")));
                 }
@@ -690,6 +706,9 @@ impl ProviderModule for ClaudeCodeModule {
 
             let stdin_lines = Self::build_stdin_messages(&ctx.blocks, acquired.sent_block_id);
             if stdin_lines.is_empty() {
+                // Nothing to send — return the receiver to the pool so the
+                // process stays alive for the next turn.
+                self.pool.return_receiver(conv_id, acquired.line_rx);
                 return Err(LlmError::Stream("no new blocks to send".into()));
             }
 

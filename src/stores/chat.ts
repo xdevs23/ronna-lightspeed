@@ -177,9 +177,17 @@ export const useChatStore = defineStore('chat', () => {
     // Find the last block before this one to fork from
     const parentBlock = !newThread && idx > 0 ? blocks[idx - 1] : null
 
+    const sourceSearchKey = activeConversation.value?.search_provider_key ?? null
+
     const forked = parentBlock
       ? await tauri.forkConversation(convId, parentBlock.id, model)
       : await tauri.createConversation(model ?? { ...activeConversation.value!.model })
+
+    // forkConversation copies search_provider_key in the DB; createConversation does not
+    if (!parentBlock && sourceSearchKey) {
+      await tauri.setConversationSearchProvider(forked.id, sourceSearchKey)
+      forked.search_provider_key = sourceSearchKey
+    }
 
     conversations.value = [forked, ...conversations.value]
 

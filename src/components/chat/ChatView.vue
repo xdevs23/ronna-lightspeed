@@ -105,23 +105,30 @@ function onModelSelect(entry: ModelEntry) {
   }
 }
 
+const pendingSearchProvider = ref<string | null>(null)
+
 const activeSearchProvider = computed(() =>
-  chat.activeConversation?.search_provider_key ?? null,
+  chat.activeConversation?.search_provider_key ?? pendingSearchProvider.value,
 )
 
 async function onSearchSelect(key: string | null) {
   if (!chat.activeConversationId) {
-    if (!activeModel.value) return
-    await chat.create(activeModel.value)
+    pendingSearchProvider.value = key
+    return
   }
-  await tauri.setConversationSearchProvider(chat.activeConversationId!, key)
-  chat.updateConversation(chat.activeConversationId!, { search_provider_key: key })
+  await tauri.setConversationSearchProvider(chat.activeConversationId, key)
+  chat.updateConversation(chat.activeConversationId, { search_provider_key: key })
 }
 
 async function onSubmit() {
   activate()
   if (!chat.activeConversation) {
     await chat.create(activeModel.value!)
+    if (pendingSearchProvider.value) {
+      await tauri.setConversationSearchProvider(chat.activeConversationId!, pendingSearchProvider.value)
+      chat.updateConversation(chat.activeConversationId!, { search_provider_key: pendingSearchProvider.value })
+      pendingSearchProvider.value = null
+    }
   }
   await composerRef.value?.saveNow()
   await chat.submitDraft(chat.activeConversationId!)

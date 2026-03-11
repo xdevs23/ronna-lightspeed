@@ -124,9 +124,15 @@ impl Store {
 
             let tx = conn.transaction()?;
 
+            let search_key: Option<String> = tx.query_row(
+                "SELECT search_provider_key FROM conversations WHERE id = ?1",
+                [source_id],
+                |row| row.get(0),
+            )?;
+
             tx.execute(
-                "INSERT INTO conversations (parent_id, model_id) VALUES (?1, ?2)",
-                (source_id, fork_model_id),
+                "INSERT INTO conversations (parent_id, model_id, search_provider_key) VALUES (?1, ?2, ?3)",
+                rusqlite::params![source_id, fork_model_id, search_key],
             )?;
             let fork_id = tx.last_insert_rowid();
 
