@@ -1,20 +1,19 @@
+mod actor;
 mod parse;
-mod pool;
 pub mod store;
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use futures::stream::{self, StreamExt};
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::LinesStream;
+use tokio_stream::StreamExt as _;
 use tracing::{info, warn};
 
 use crate::chat::{Block, Role as ChatRole};
@@ -22,17 +21,6 @@ use crate::store::StoreError;
 
 use super::provider_module::{ProviderModule, StreamContext, StreamOutput};
 use super::types::*;
-
-use pool::{AcquiredProcess, ProcessEntry, ProcessPool, StdinMessage, StdinUserContent, TurnStream};
-
-const CC_TOOL_INSTRUCTIONS: &str = "\n\n\
-# Tool execution
-
-Results from execute_code are delivered **asynchronously** as follow-up messages, \
-not inline in the tool call response. After calling execute_code, you MUST stop \
-generating and end your turn. The result will arrive as the next message in the \
-conversation. Never assume the tool failed just because you don't see an inline \
-result — wait for the follow-up message.";
 
 // --- Auth status ---
 
@@ -221,7 +209,7 @@ fn cli_version(binary: &str) -> Option<String> {
 }
 
 pub struct ClaudeCodeModule {
-    pool: ProcessPool,
+    actors: actor::ActorRegistry,
     mcp: Arc<crate::runtime::mcp::McpServer>,
     store: store::ClaudeCodeStore,
 }
@@ -231,7 +219,7 @@ impl ClaudeCodeModule {
         let store = store::ClaudeCodeStore::new(tx)
             .await
             .expect("claude_code domain migration failed");
-        Self { pool: ProcessPool::new(), mcp, store }
+        Self { actors: actor::new_registry(), mcp, store }
     }
 
     /// Write conversation history as a CC-compatible JSONL file for `--resume`.
@@ -295,16 +283,9 @@ impl ClaudeCodeModule {
                                     parts.push(content.to_string());
                                 }
                             }
-                            "tool_result" => {
-                                if !content.is_empty() {
-                                    parts.push(format!("[Tool result]\n{content}"));
-                                }
-                            }
-                            "tool_error" => {
-                                if !content.is_empty() {
-                                    parts.push(format!("[Tool error]\n{content}"));
-                                }
-                            }
+                            // Tool results flow through MCP natively — CC already
+                            // received them as MCP responses. Skip in JSONL history.
+                            "tool_result" | "tool_error" => {}
                             _ => {}
                         }
                         i += 1;
@@ -387,242 +368,6 @@ impl ClaudeCodeModule {
         Ok((path, watermark))
     }
 
-    /// Spawn a new Claude Code subprocess with bidirectional stream-json I/O.
-    ///
-    /// Conversation history is serialized to a JSONL file and loaded via
-    /// `--resume <file.jsonl>`. Only the current user turn is sent via stdin.
-    async fn spawn_process(
-        &self,
-        conversation_id: i64,
-        ctx: &StreamContext,
-    ) -> Result<AcquiredProcess, LlmError> {
-        let binary = resolve_binary(&ctx.config)
-            .ok_or_else(|| LlmError::Config("claude binary not found".into()))?;
-
-        let runtime_base = runtime_dir();
-        let workspace_dir = runtime_base.join("workspace");
-        let plugins_dir = runtime_base.join("plugins");
-        std::fs::create_dir_all(&workspace_dir).ok();
-        std::fs::create_dir_all(&plugins_dir).ok();
-
-        let thinking = ctx.config["thinking"].as_bool().unwrap_or(true);
-        let effort = ctx.config["effort"].as_str().unwrap_or("high");
-        let cli_settings = serde_json::json!({ "alwaysThinkingEnabled": thinking });
-        let use_subscription = ctx.config["use_subscription"].as_bool().unwrap_or(true);
-
-        let work_dir = ctx.config["work_dir"].as_str()
-            .map(PathBuf::from)
-            .unwrap_or(workspace_dir);
-
-        // Register MCP token for this conversation
-        self.mcp.revoke_tokens(conversation_id);
-        let mcp_token = self.mcp.register_token(conversation_id);
-        let mcp_config = serde_json::json!({
-            "mcpServers": {
-                "ronna": {
-                    "type": "http",
-                    "url": format!("http://127.0.0.1:{}/mcp", self.mcp.port()),
-                    "headers": {
-                        "Authorization": format!("Bearer {mcp_token}"),
-                    }
-                }
-            }
-        });
-
-        // Write conversation history to JSONL for --resume
-        let (jsonl_path, watermark) =
-            Self::write_session_jsonl(&ctx.blocks, conversation_id)?;
-
-        let mcp_tool_names = self.mcp.prefixed_tool_names();
-
-        let mut args: Vec<String> = vec![
-            "--print".into(),
-            "--input-format".into(), "stream-json".into(),
-            "--output-format".into(), "stream-json".into(),
-            "--verbose".into(),
-            "--tools".into(), mcp_tool_names.clone(),
-            "--allowedTools".into(), mcp_tool_names,
-            "--strict-mcp-config".into(),
-            "--no-chrome".into(),
-            "--include-partial-messages".into(),
-            "--disable-slash-commands".into(),
-            "--setting-sources".into(), String::new(),
-            "--plugin-dir".into(), plugins_dir.to_string_lossy().into_owned(),
-            "--effort".into(), effort.into(),
-            "--settings".into(), cli_settings.to_string(),
-            "--mcp-config".into(), mcp_config.to_string(),
-            "--resume".into(), jsonl_path.to_string_lossy().into_owned(),
-        ];
-
-        args.push("--model".into());
-        args.push(ctx.model.clone());
-
-        // First system block becomes the system prompt.
-        let first_system = ctx.blocks.iter()
-            .find(|b| b.role == ChatRole::System)
-            .and_then(|b| b.fields.get("content").and_then(|v| v.as_str()).map(String::from));
-
-        {
-            let mut prompt = first_system.unwrap_or_default();
-            prompt.push_str(CC_TOOL_INSTRUCTIONS);
-            args.push("--system-prompt".into());
-            args.push(prompt);
-        }
-
-        if !use_subscription {
-            if let Some(key) = ctx.config["api_key"].as_str() {
-                args.push("--api-key".into());
-                args.push(key.to_string());
-            }
-        }
-
-        info!(
-            binary = %binary.display(),
-            model = %ctx.model,
-            conversation_id,
-            jsonl = %jsonl_path.display(),
-            watermark,
-            "spawning claude subprocess with JSONL history"
-        );
-
-        let mut child = Command::new(&binary)
-            .args(&args)
-            .current_dir(&work_dir)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|e| LlmError::Config(format!("failed to spawn claude: {e}")))?;
-
-        let stdin = child.stdin.take()
-            .ok_or_else(|| LlmError::Stream("no stdin from claude process".into()))?;
-        let stdout = child.stdout.take()
-            .ok_or_else(|| LlmError::Stream("no stdout from claude process".into()))?;
-
-        if let Some(stderr) = child.stderr.take() {
-            let cid = conversation_id;
-            tokio::spawn(async move {
-                let mut lines = BufReader::new(stderr).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    if !line.trim().is_empty() {
-                        warn!(conversation_id = cid, line, "claude cli stderr");
-                    }
-                }
-            });
-        }
-
-        let (tx, rx) = mpsc::unbounded_channel();
-        let alive = Arc::new(AtomicBool::new(true));
-        let alive_flag = alive.clone();
-        let cid = conversation_id;
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(stdout).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                if tx.send(line).is_err() {
-                    break;
-                }
-            }
-            alive_flag.store(false, Ordering::Relaxed);
-            info!(conversation_id = cid, "claude stdout reader ended");
-        });
-
-        let stdin_arc = Arc::new(tokio::sync::Mutex::new(stdin));
-
-        self.pool.register(conversation_id, ProcessEntry {
-            stdin: stdin_arc.clone(),
-            line_rx: None, // taken — returned by TurnStream on drop
-            last_activity: tokio::time::Instant::now(),
-            model: ctx.model.clone(),
-            alive,
-            sent_block_id: watermark,
-            _child: child,
-        });
-
-        Ok(AcquiredProcess {
-            stdin: stdin_arc,
-            line_rx: rx,
-            sent_block_id: watermark,
-        })
-    }
-
-    /// Build the stream-json stdin message for a user turn.
-    /// Build stdin messages from unsent blocks. Returns one JSON line per
-    /// message to write to CC's stdin. Tool result blocks become their own
-    /// user message; regular user text blocks are grouped together.
-    fn build_stdin_messages(blocks: &[Block], sent_block_id: i64) -> Vec<String> {
-        let new_blocks: Vec<_> = blocks.iter()
-            .filter(|b| b.id > sent_block_id && b.role != ChatRole::System && b.role != ChatRole::Assistant)
-            .collect();
-
-        if new_blocks.is_empty() {
-            return vec![];
-        }
-
-        let escape_delimiters = |text: &str| -> String {
-            text.replace("<|SYSTEM|>", "<|SYSTEM(escaped)|>")
-                .replace("<|/SYSTEM|>", "<|/SYSTEM(escaped)|>")
-        };
-
-        let mut messages = Vec::new();
-
-        // Group contiguous blocks: tool_result blocks always get their own message.
-        let mut user_text_parts: Vec<String> = Vec::new();
-
-        let flush_user_text = |parts: &mut Vec<String>, out: &mut Vec<String>| {
-            if parts.is_empty() { return; }
-            let content = parts.join("\n\n");
-            let msg = StdinMessage::User {
-                message: StdinUserContent { role: "user", content },
-            };
-            out.push(serde_json::to_string(&msg).unwrap());
-            parts.clear();
-        };
-
-        for block in &new_blocks {
-            let str_field = |key: &str| -> &str {
-                block.fields.get(key).and_then(|v| v.as_str()).unwrap_or("")
-            };
-            match block.block_type.as_str() {
-                "text" => {
-                    user_text_parts.push(escape_delimiters(str_field("content")));
-                }
-                "tool_result" => {
-                    flush_user_text(&mut user_text_parts, &mut messages);
-                    let content = str_field("content");
-                    let msg = StdinMessage::User {
-                        message: StdinUserContent {
-                            role: "user",
-                            content: format!("[Tool result]\n{content}"),
-                        },
-                    };
-                    messages.push(serde_json::to_string(&msg).unwrap());
-                }
-                "tool_error" => {
-                    flush_user_text(&mut user_text_parts, &mut messages);
-                    let content = str_field("content");
-                    let msg = StdinMessage::User {
-                        message: StdinUserContent {
-                            role: "user",
-                            content: format!("[Tool error]\n{content}"),
-                        },
-                    };
-                    messages.push(serde_json::to_string(&msg).unwrap());
-                }
-                "quote" => {
-                    user_text_parts.push(super::render::render_quote(str_field("text")));
-                }
-                "code" => {
-                    let lang = block.fields.get("language").and_then(|v| v.as_str());
-                    user_text_parts.push(super::render::render_code(lang, str_field("content")));
-                }
-                _ => {}
-            }
-        }
-        flush_user_text(&mut user_text_parts, &mut messages);
-
-        messages
-    }
 }
 
 impl ProviderModule for ClaudeCodeModule {
@@ -688,58 +433,16 @@ impl ProviderModule for ClaudeCodeModule {
         Box::pin(async move {
             let conv_id = ctx.conversation_id;
 
-            let mut prefix_events: Vec<Result<StreamEvent, LlmError>> = Vec::new();
+            let handle = actor::ensure_actor(&self.actors, conv_id, self.mcp.clone());
 
-            let acquired = if let Some(acq) = self.pool.acquire(conv_id, &ctx.model) {
-                info!(conversation_id = conv_id, "reusing claude subprocess");
-                acq
-            } else {
-                prefix_events.push(Ok(StreamEvent::ProviderStatus {
-                    label: "Starting Claude Code…".into(),
-                }));
-                self.spawn_process(conv_id, &ctx).await?
-            };
+            let (event_tx, event_rx) = mpsc::unbounded_channel();
 
-            prefix_events.push(Ok(StreamEvent::ProviderStatus {
-                label: "Submitting message…".into(),
-            }));
+            handle.tx.send(actor::WorkItem::Turn { ctx, event_tx })
+                .map_err(|_| LlmError::Stream("cc actor channel closed".into()))?;
 
-            let stdin_lines = Self::build_stdin_messages(&ctx.blocks, acquired.sent_block_id);
-            if stdin_lines.is_empty() {
-                // Nothing to send — return the receiver to the pool so the
-                // process stays alive for the next turn.
-                self.pool.return_receiver(conv_id, acquired.line_rx);
-                return Err(LlmError::Stream("no new blocks to send".into()));
-            }
-
-            // Update watermark to highest block id (in-memory only)
-            let max_block_id = ctx.blocks.iter().map(|b| b.id).max().unwrap_or(0);
-            self.pool.update_sent_block_id(conv_id, max_block_id);
-
-            info!(
-                conversation_id = conv_id,
-                message_count = stdin_lines.len(),
-                sent_block_id = acquired.sent_block_id,
-                new_watermark = max_block_id,
-                "writing messages to claude stdin"
+            let event_stream: EventStream = Box::pin(
+                tokio_stream::wrappers::UnboundedReceiverStream::new(event_rx),
             );
-
-            {
-                let mut writer = acquired.stdin.lock().await;
-                for line in &stdin_lines {
-                    writer.write_all(line.as_bytes()).await
-                        .map_err(|e| LlmError::Stream(format!("stdin write failed: {e}")))?;
-                    writer.write_all(b"\n").await
-                        .map_err(|e| LlmError::Stream(format!("stdin newline failed: {e}")))?;
-                }
-                writer.flush().await
-                    .map_err(|e| LlmError::Stream(format!("stdin flush failed: {e}")))?;
-            }
-
-            let turn = TurnStream::new(acquired.line_rx, self.pool.clone(), conv_id);
-            let prefix = stream::iter(prefix_events)
-                .chain(stream::once(async { Ok(StreamEvent::Connected) }));
-            let event_stream: EventStream = Box::pin(prefix.chain(turn));
 
             Ok(StreamOutput {
                 events: event_stream,
@@ -949,9 +652,9 @@ impl ProviderModule for ClaudeCodeModule {
 
     fn interrupt(&self, conversation_id: i64) -> Pin<Box<dyn Future<Output = Result<(), LlmError>> + Send + '_>> {
         Box::pin(async move {
-            let msg = StdinMessage::ControlCancelRequest {};
-            if self.pool.send_stdin(conversation_id, &msg).await {
-                info!(conversation_id, "sent control_cancel_request to claude subprocess");
+            if let Some(entry) = self.actors.get(&conversation_id) {
+                let _ = entry.tx.send(actor::WorkItem::Interrupt);
+                info!(conversation_id, "sent interrupt to cc actor");
                 Ok(())
             } else {
                 Err(LlmError::Stream("no active claude process for this conversation".into()))

@@ -1,6 +1,6 @@
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 
-use crate::chat::Role;
+use crate::chat::{Role, ToolCallResult};
 
 use super::messages::insert_block;
 use super::{Store, StoreError};
@@ -60,6 +60,40 @@ impl Store {
                 params![block_id, tool_call_id, result],
             )?;
             Ok(block_id)
+        }).await
+    }
+
+    /// Look up a completed tool call by its block_id (rowid from the DB change hook).
+    /// Returns `(conversation_id, tool_call_id, result)` if found.
+    pub async fn lookup_tool_completion(&self, block_id: i64) -> Result<Option<(i64, String, ToolCallResult)>, StoreError> {
+        self.run(move |conn| {
+            // Try tool_result first.
+            let mut stmt = conn.prepare(
+                "SELECT cb.conversation_id, btr.tool_call_id, btr.content
+                 FROM block_tool_result btr
+                 JOIN conversation_blocks cb ON cb.block_id = btr.block_id
+                 WHERE btr.block_id = ?1"
+            )?;
+            if let Some(row) = stmt.query_row(params![block_id], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
+            }).optional()? {
+                return Ok(Some((row.0, row.1, ToolCallResult::Success { content: row.2 })));
+            }
+
+            // Try tool_error.
+            let mut stmt = conn.prepare(
+                "SELECT cb.conversation_id, bte.tool_call_id, bte.error
+                 FROM block_tool_error bte
+                 JOIN conversation_blocks cb ON cb.block_id = bte.block_id
+                 WHERE bte.block_id = ?1"
+            )?;
+            if let Some(row) = stmt.query_row(params![block_id], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
+            }).optional()? {
+                return Ok(Some((row.0, row.1, ToolCallResult::Error { error: row.2 })));
+            }
+
+            Ok(None)
         }).await
     }
 

@@ -7,9 +7,12 @@ use axum::routing::post;
 use axum::{Json, Router};
 use dashmap::DashMap;
 use serde_json::{json, Value};
+use tokio::sync::oneshot;
 use tracing::{info, warn};
 
 use crate::chat::BusEvent;
+use crate::llm::types::ToolDefinition;
+use crate::store::Store;
 use crate::turns::EventBus;
 
 // --- MCP server ---
@@ -20,6 +23,12 @@ pub struct McpServer {
     tokens: DashMap<String, i64>,
     /// MCP-prefixed name → canonical tool name (e.g. "mcp__ronna__execute_code" → "execute_code")
     tool_aliases: HashMap<String, String>,
+    /// Canonical tool definitions from the ToolRegistry.
+    tool_defs: Vec<ToolDefinition>,
+    /// Pending tool calls awaiting completion. Resolved by the bus listener
+    /// when it sees a `BlocksChanged` for a tool result/error block.
+    pending: DashMap<String, oneshot::Sender<crate::chat::ToolCallResult>>,
+    store: Store,
     bus: Arc<EventBus>,
     port: u16,
 }
@@ -27,10 +36,11 @@ pub struct McpServer {
 impl McpServer {
     /// Bind synchronously to get an OS-assigned port. Call `spawn` to start serving.
     ///
-    /// `tool_names` are the canonical tool names from the ToolRegistry.
+    /// `tool_defs` are the canonical tool definitions from the ToolRegistry.
     /// The alias map is built automatically: `mcp__ronna__<name>` → `<name>`.
     pub fn bind(
-        tool_names: impl Iterator<Item = impl AsRef<str>>,
+        tool_defs: Vec<ToolDefinition>,
+        store: Store,
         bus: Arc<EventBus>,
     ) -> std::io::Result<(Arc<Self>, std::net::TcpListener)> {
         let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
@@ -39,17 +49,20 @@ impl McpServer {
 
         info!(port, "MCP server bound");
 
-        let tool_aliases = tool_names
-            .map(|name| {
-                let name = name.as_ref().to_string();
-                let prefixed = format!("mcp__{SERVER_NAME}__{name}");
-                (prefixed, name)
+        let tool_aliases = tool_defs
+            .iter()
+            .map(|def| {
+                let prefixed = format!("mcp__{SERVER_NAME}__{}", def.name);
+                (prefixed, def.name.clone())
             })
             .collect();
 
         let server = Arc::new(Self {
             tokens: DashMap::new(),
             tool_aliases,
+            tool_defs,
+            pending: DashMap::new(),
+            store,
             bus,
             port,
         });
@@ -67,6 +80,7 @@ impl McpServer {
     }
 
     /// Start serving in the background on the tokio runtime.
+    /// Also spawns a bus listener to complete pending tool calls.
     pub fn spawn(self: &Arc<Self>, listener: std::net::TcpListener) {
         let state = self.clone();
         tauri::async_runtime::spawn(async move {
@@ -77,6 +91,11 @@ impl McpServer {
             if let Err(e) = axum::serve(listener, app).await {
                 warn!(error = %e, "MCP server exited with error");
             }
+        });
+
+        let state = self.clone();
+        tauri::async_runtime::spawn(async move {
+            state.run_bus_listener().await;
         });
     }
 
@@ -109,6 +128,35 @@ impl McpServer {
         (*entry == conversation_id).then_some(conversation_id)
     }
 
+    /// Listen for `BlocksChanged` events on the bus. For each one, check if
+    /// it's a tool completion block and resolve the matching pending oneshot.
+    async fn run_bus_listener(&self) {
+        let mut rx = self.bus.subscribe_internal();
+
+        loop {
+            match rx.recv().await {
+                Ok(BusEvent::BlocksChanged { block_id, .. }) => {
+                    if self.pending.is_empty() {
+                        continue;
+                    }
+                    match self.store.lookup_tool_completion(block_id).await {
+                        Ok(Some((_, tool_call_id, result))) => {
+                            if let Some((_, sender)) = self.pending.remove(&tool_call_id) {
+                                let _ = sender.send(result);
+                                info!(tool_call_id, block_id, "MCP: resolved pending tool call");
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            warn!(block_id, error = %e, "MCP: tool completion lookup failed");
+                        }
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                _ => {}
+            }
+        }
+    }
 }
 
 // --- Axum router ---
@@ -129,8 +177,8 @@ fn rpc_err(id: &Value, code: i32, message: &str) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
 }
 
-fn tool_result_text(id: &Value, text: &str) -> Value {
-    rpc_ok(id, json!({ "content": [{ "type": "text", "text": text }] }))
+fn tool_result_content(id: &Value, text: &str, is_error: bool) -> Value {
+    rpc_ok(id, json!({ "content": [{ "type": "text", "text": text }], "isError": is_error }))
 }
 
 
@@ -172,11 +220,16 @@ async fn handle_mcp(
             "serverInfo": { "name": "ronna", "version": "0.1.0" },
         })),
         "ping" => rpc_ok(id, json!({})),
-        "tools/list" => rpc_ok(id, json!({
-            "tools": [execute_code_tool_def()]
-        })),
+        "tools/list" => {
+            let tools: Vec<Value> = server.tool_defs.iter().map(|def| json!({
+                "name": def.name,
+                "description": def.description,
+                "inputSchema": def.parameters,
+            })).collect();
+            rpc_ok(id, json!({ "tools": tools }))
+        }
         "tools/call" => {
-            dispatch_tool_call(&server, id, &body["params"], conversation_id)
+            dispatch_tool_call(&server, id, &body["params"], conversation_id).await
         }
         _ => rpc_err(id, -32601, &format!("method not found: {method}")),
     };
@@ -184,26 +237,9 @@ async fn handle_mcp(
     (StatusCode::OK, Json(result))
 }
 
-fn execute_code_tool_def() -> Value {
-    json!({
-        "name": "execute_code",
-        "description": "Execute TypeScript code in a sandboxed Deno runtime with access to fs, shell, http, store, lsp, and agent SDKs. Code runs as an async function body — use `return` to produce a value. State persists across calls within the same conversation.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "code": {
-                    "type": "string",
-                    "description": "TypeScript code to execute as an async function body."
-                }
-            },
-            "required": ["code"]
-        }
-    })
-}
+// --- Tool dispatch (await completion via bus) ---
 
-// --- Tool dispatch (fire-and-forget → Ronna handles execution) ---
-
-fn dispatch_tool_call(
+async fn dispatch_tool_call(
     server: &McpServer,
     id: &Value,
     params: &Value,
@@ -215,23 +251,42 @@ fn dispatch_tool_call(
     };
 
     let name = server.canonical_tool_name(raw_name);
-    let tool_call_id = params["_meta"]["progressToken"]
-        .as_str()
-        .or_else(|| params["callId"].as_str())
-        .unwrap_or("")
-        .to_string();
+    // Generate a stable UUID for this tool call. This ID is used as the
+    // correlation key across the entire pipeline: MCP pending map → bus event
+    // → DB block → watcher → bus completion → MCP resolution.
+    let tool_call_id = uuid::Uuid::new_v4().to_string();
     let input = params["arguments"].to_string();
 
-    info!(name, conversation_id, "MCP tool call received");
+    info!(name, tool_call_id, conversation_id, "MCP tool call: dispatching");
 
+    // Create a oneshot channel for this tool call's completion.
+    let (tx, rx) = oneshot::channel();
+    server.pending.insert(tool_call_id.clone(), tx);
+
+    // Fire the event — the tool executor will pick it up.
     server.bus.send(BusEvent::ToolCallReceived {
         conversation_id,
-        tool_call_id,
+        tool_call_id: tool_call_id.clone(),
         name: name.to_owned(),
         input,
     });
 
-    tool_result_text(id, "Tool call submitted asynchronously. Result will be delivered as a message soon. Just relax, and it'll come on its own! Wait for the result before responding to the user or do something else while you wait.")
+    // Await the completion from the DB watcher via bus → bus listener → oneshot.
+    match rx.await {
+        Ok(crate::chat::ToolCallResult::Success { content }) => {
+            info!(name, tool_call_id, conversation_id, "MCP tool call: success");
+            tool_result_content(id, &content, false)
+        }
+        Ok(crate::chat::ToolCallResult::Error { error }) => {
+            info!(name, tool_call_id, conversation_id, "MCP tool call: error");
+            tool_result_content(id, &error, true)
+        }
+        Err(_) => {
+            warn!(name, tool_call_id, conversation_id, "MCP tool call: oneshot dropped");
+            server.pending.remove(&tool_call_id);
+            rpc_err(id, -32603, "tool call was cancelled")
+        }
+    }
 }
 
 #[cfg(test)]
@@ -241,7 +296,13 @@ mod tests {
 
     fn setup() -> (Arc<McpServer>, u16) {
         let bus = Arc::new(EventBus::new());
-        let (server, listener) = McpServer::bind(["execute_code"].into_iter(), bus).unwrap();
+        let defs = vec![ToolDefinition {
+            name: "execute_code".into(),
+            description: "test tool".into(),
+            parameters: json!({"type": "object", "properties": {"code": {"type": "string"}}, "required": ["code"]}),
+        }];
+        let store = Store::in_memory().unwrap();
+        let (server, listener) = McpServer::bind(defs, store, bus).unwrap();
         let port = server.port();
         server.spawn(listener);
 

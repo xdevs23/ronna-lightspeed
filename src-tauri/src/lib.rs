@@ -738,7 +738,8 @@ pub fn run() {
 
             let tool_registry = tools::ToolRegistry::with_builtins();
             let (mcp_server, mcp_listener) = runtime::mcp::McpServer::bind(
-                tool_registry.names(),
+                tool_registry.definitions(),
+                store.clone(),
                 bus.clone(),
             ).expect("failed to bind MCP server");
 

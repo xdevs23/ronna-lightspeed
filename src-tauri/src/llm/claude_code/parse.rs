@@ -263,13 +263,10 @@ impl NdjsonParser {
 
         let mut events = Vec::new();
 
-        // Final text persist
-        if let Some(text) = value["result"].as_str() {
-            if !text.is_empty() {
-                info!(len = text.len(), "claude stream: result → TextFinal");
-                events.push(Ok(StreamEvent::TextFinal { text: text.to_string() }));
-            }
-        }
+        // NOTE: `value["result"]` contains CC's raw response text including
+        // XML tool call markup — NOT suitable for display. The `assistant`
+        // event provides authoritative final content via `ContentFinal`.
+        // We intentionally skip `TextFinal` here.
 
         // Fallback MessageEnd if stream_events didn't deliver one
         if !self.message_end_emitted {

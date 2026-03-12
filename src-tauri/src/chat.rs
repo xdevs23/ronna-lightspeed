@@ -200,6 +200,14 @@ pub enum BusEvent {
     },
 }
 
+/// The outcome of a tool call, as stored in the DB.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ToolCallResult {
+    Success { content: String },
+    Error { error: String },
+}
+
 impl BusEvent {
     /// Extract the conversation_id for routing. Returns `None` for global events.
     pub fn conversation_id(&self) -> Option<i64> {

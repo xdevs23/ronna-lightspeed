@@ -215,9 +215,9 @@ impl ConversationActor {
         self.write_latched.set(false);
     }
 
-    async fn handle_tool_call_received(&self, _provider_tool_call_id: &str, name: &str, input: &str) {
+    async fn handle_tool_call_received(&self, tool_call_id: &str, name: &str, input: &str) {
         let store = self.app.state::<Store>();
-        let tool_call_id = uuid::Uuid::new_v4().to_string();
+        let tool_call_id = tool_call_id.to_string();
 
         let _ = store.insert_tool_call_block(
             self.id, Role::Assistant,
@@ -910,7 +910,9 @@ async fn run_chat_stream_inner(
                 }
             }
 
-            Ok(llm::types::StreamEvent::ThinkingEnd) => {}
+            Ok(llm::types::StreamEvent::ThinkingEnd) => {
+                current_thinking_block = None;
+            }
 
             // --- Data integrity final persist ---
 
@@ -922,12 +924,11 @@ async fn run_chat_stream_inner(
                                 .await.map_err(|e| e.to_string())?;
                         }
                         llm::types::FinalContentBlock::Thinking { text } => {
-                            let block_id = if let Some(id) = current_thinking_block {
-                                id
-                            } else {
-                                store.insert_thinking_block(conversation_id, Role::Assistant)
-                                    .await.map_err(|e| e.to_string())?
-                            };
+                            // Create a new finalized thinking block — the
+                            // streaming_thinking block is transient and will
+                            // be hidden by the frontend once this exists.
+                            let block_id = store.insert_thinking_block(conversation_id, Role::Assistant)
+                                .await.map_err(|e| e.to_string())?;
                             store.append_to_block_by_id(
                                 block_id, "block_thinking", text.clone(), now.clone(),
                             ).await.map_err(|e| e.to_string())?;
