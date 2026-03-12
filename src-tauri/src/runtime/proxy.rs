@@ -441,11 +441,6 @@ impl ProxyHandler for AppProxyHandler<'_> {
                 self.lsp.handle(method, params).await?
             }
 
-            method if method.starts_with("agent.") => {
-                warn!(method, "agent proxy not yet implemented");
-                return Err(format!("{method} not yet implemented"));
-            }
-
             _ => {
                 warn!(method, "unknown proxy method");
                 return Err(format!("unknown proxy method: {method}"));

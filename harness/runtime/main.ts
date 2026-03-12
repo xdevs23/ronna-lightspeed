@@ -1,6 +1,6 @@
 import { TextLineStream } from "@std/streams/text-line-stream";
 import {
-  store, lsp, agent, web,
+  store, lsp, web,
   resolveResponse, sendResponse, sendErrorResponse,
   writeLine, parseMessage, makeNotification,
 } from "./sdk/mod.ts";
@@ -19,7 +19,7 @@ for (const level of ["log", "warn", "error", "info", "debug"] as const) {
 
 // Expose SDK as Ronna.* on globalThis so user code can access it without imports
 const ronna = createRonna();
-const modules: Record<string, object> = { store, lsp, agent, web };
+const modules: Record<string, object> = { store, lsp, web };
 
 function enumerate(): string[] {
   return Object.keys(modules);
@@ -27,7 +27,7 @@ function enumerate(): string[] {
 
 const RonnaGlobal: Record<string, unknown> = {
   submit: ronna.submit.bind(ronna),
-  store, lsp, agent, web,
+  store, lsp, web,
   enumerate,
 };
 Object.defineProperty(RonnaGlobal, "_reset", { value: ronna._reset.bind(ronna), enumerable: false });
