@@ -15,6 +15,18 @@ export interface RonnaGlobal {
   _collect(defaultExport: JsonValue | undefined): JsonObject;
 }
 
+function rejectUndefined(obj: Record<string, unknown>, context: string): void {
+  for (const [key, val] of Object.entries(obj)) {
+    if (val === undefined) {
+      throw new Error(
+        `${context}: property '${key}' is undefined. ` +
+        `This usually means you accessed a property that doesn't exist. ` +
+        `Use Ronna.lsp.inspect() to discover available properties.`,
+      );
+    }
+  }
+}
+
 function toObject(value: JsonValue): JsonObject {
   if (value !== null && typeof value === "object" && !Array.isArray(value)) {
     return value as JsonObject;
@@ -46,6 +58,9 @@ export function createRonna(): RonnaGlobal {
 
   return {
     submit(value: JsonValue, priority = 0): void {
+      if (value !== null && typeof value === "object" && !Array.isArray(value)) {
+        rejectUndefined(value as Record<string, unknown>, "Ronna.submit()");
+      }
       submits.push({ value: toObject(value), priority, order: callOrder++ });
     },
 
@@ -55,6 +70,9 @@ export function createRonna(): RonnaGlobal {
     },
 
     _collect(defaultExport: JsonValue | undefined): JsonObject {
+      if (defaultExport !== null && defaultExport !== undefined && typeof defaultExport === "object" && !Array.isArray(defaultExport)) {
+        rejectUndefined(defaultExport as Record<string, unknown>, "export default");
+      }
       const entries: SubmitEntry[] = [
         { value: toObject(defaultExport ?? {}), priority: 0, order: -1 },
         ...submits,

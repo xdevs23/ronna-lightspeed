@@ -65,6 +65,21 @@ impl Store {
         }).await
     }
 
+    pub async fn insert_system_prompt(
+        &self,
+        conversation_id: i64,
+        content: String,
+    ) -> Result<i64, StoreError> {
+        self.run(move |conn| {
+            let block_id = insert_block(conn, conversation_id, "system", "system_prompt")?;
+            conn.execute(
+                "INSERT INTO block_text (block_id, content) VALUES (?1, ?2)",
+                params![block_id, content],
+            )?;
+            Ok(block_id)
+        }).await
+    }
+
     pub async fn insert_streaming_block(
         &self,
         conversation_id: i64,

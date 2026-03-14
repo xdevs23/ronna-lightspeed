@@ -234,7 +234,8 @@ impl ConversationActor {
                 handle.abort();
             }
             tasks.clear();
-            tracing::info!(conversation_id = self.id, "turn interrupted");
+            self.write_latched.set(true);
+            tracing::info!(conversation_id = self.id, "turn interrupted, latched");
         }
     }
 

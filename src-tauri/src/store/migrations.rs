@@ -202,6 +202,19 @@ const MIGRATIONS: &[&str] = &[
     ",
     // v2: search provider selection per conversation
     "ALTER TABLE conversations ADD COLUMN search_provider_key TEXT;",
+    // v3: at most one system_prompt block per conversation
+    "CREATE TRIGGER IF NOT EXISTS trg_unique_system_prompt
+         BEFORE INSERT ON conversation_blocks
+         WHEN (SELECT block_type FROM blocks WHERE id = NEW.block_id) = 'system_prompt'
+     BEGIN
+         SELECT RAISE(ABORT, 'conversation already has a system prompt')
+         WHERE EXISTS (
+             SELECT 1 FROM conversation_blocks cb
+             JOIN blocks b ON b.id = cb.block_id
+             WHERE cb.conversation_id = NEW.conversation_id
+               AND b.block_type = 'system_prompt'
+         );
+     END;",
 ];
 
 pub fn run(conn: &Connection) -> rusqlite::Result<()> {

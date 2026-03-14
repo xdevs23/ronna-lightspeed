@@ -95,7 +95,7 @@ watch(() => chat.activeConversationId, async (id) => {
   activate()
 })
 
-watch(() => chat.activeBlocks.length, scrollToBottom)
+watch(() => chat.activeBlocks, scrollToBottom)
 
 function onModelSelect(entry: ModelEntry) {
   settings.setChatModel(entry)
@@ -105,13 +105,20 @@ function onModelSelect(entry: ModelEntry) {
   }
 }
 
-const pendingSearchProvider = ref<string | null>(null)
+const SEARCH_PROVIDER_STORAGE_KEY = 'ronna:lastSearchProvider'
+
+const pendingSearchProvider = ref<string | null>(
+  localStorage.getItem(SEARCH_PROVIDER_STORAGE_KEY),
+)
 
 const activeSearchProvider = computed(() =>
   chat.activeConversation?.search_provider_key ?? pendingSearchProvider.value,
 )
 
 async function onSearchSelect(key: string | null) {
+  if (key) localStorage.setItem(SEARCH_PROVIDER_STORAGE_KEY, key)
+  else localStorage.removeItem(SEARCH_PROVIDER_STORAGE_KEY)
+
   if (!chat.activeConversationId) {
     pendingSearchProvider.value = key
     return

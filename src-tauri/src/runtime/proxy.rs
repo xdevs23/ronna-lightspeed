@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -8,6 +9,8 @@ use async_lsp::lsp_types::{
 use serde_json::Value;
 use tokio::sync::Mutex;
 use tracing::{info, warn};
+
+use pulldown_cmark::{Event, Parser as MdParser};
 
 use crate::search::{SearchQuery, SearchRegistry, SearchResult};
 use crate::store::Store;
@@ -329,6 +332,187 @@ impl Subscription for SearchSubscription {
     }
 }
 
+// --- Page cache: holds fetched web pages for the lifetime of an execution ---
+
+struct CachedPage {
+    markdown: String,
+}
+
+type PageCache = std::sync::Mutex<HashMap<String, CachedPage>>;
+
+/// Extract a title from the first markdown heading, or fall back to the URL.
+fn extract_title(markdown: &str) -> String {
+    for line in markdown.lines() {
+        let trimmed = line.trim();
+        if let Some(heading) = trimmed.strip_prefix("# ") {
+            return heading.trim().to_string();
+        }
+    }
+    String::new()
+}
+
+/// Find snippets in markdown content matching `query`, with bidirectional
+/// semantic context expansion to sentence boundaries.
+///
+/// If a snippet is short (< 8 words), expands further to include surrounding
+/// structural context (full list items, headings, etc.).
+fn find_snippets(markdown: &str, query: &str) -> Vec<String> {
+    let query_lower = query.to_lowercase();
+    let md_lower = markdown.to_lowercase();
+    let mut snippets = Vec::new();
+    let mut search_from = 0;
+
+    while let Some(pos) = md_lower[search_from..].find(&query_lower) {
+        let abs_pos = search_from + pos;
+        let snippet = expand_to_context(markdown, abs_pos, query.len());
+        snippets.push(snippet);
+        search_from = abs_pos + query.len();
+    }
+
+    snippets
+}
+
+/// Count prose words in a markdown fragment by parsing it and collecting only text events.
+fn prose_word_count(md: &str) -> usize {
+    MdParser::new(md)
+        .filter_map(|event| match event {
+            Event::Text(text) => Some(text.split_whitespace().count()),
+            Event::Code(text) => Some(text.split_whitespace().count()),
+            _ => None,
+        })
+        .sum()
+}
+
+/// Check whether a markdown fragment is essentially just a link (no substantial prose).
+fn is_link_only(md: &str) -> bool {
+    let mut has_link = false;
+    let mut text_words = 0usize;
+    for event in MdParser::new(md) {
+        match event {
+            Event::Start(pulldown_cmark::Tag::Link { .. }) => has_link = true,
+            Event::Text(t) | Event::Code(t) => text_words += t.split_whitespace().count(),
+            _ => {}
+        }
+    }
+    has_link && text_words < 8
+}
+
+/// Find the start of the next paragraph after `block_end` in `text`.
+/// Returns the range `start..end` of that paragraph, or `None`.
+fn next_paragraph(text: &str, block_end: usize) -> Option<std::ops::Range<usize>> {
+    let bytes = text.as_bytes();
+    // Skip past blank lines
+    let mut start = block_end;
+    while start < bytes.len() && bytes[start] == b'\n' {
+        start += 1;
+    }
+    if start >= bytes.len() {
+        return None;
+    }
+    // Scan forward for paragraph end
+    let mut end = start;
+    while end < bytes.len() {
+        if end + 1 < bytes.len() && bytes[end] == b'\n' && bytes[end + 1] == b'\n' {
+            break;
+        }
+        if end + 1 < bytes.len() && bytes[end] == b'\n' && bytes[end + 1] == b'#' {
+            break;
+        }
+        end += 1;
+    }
+    Some(start..end)
+}
+
+/// Expand a match at `pos` (length `match_len`) bidirectionally to sentence
+/// boundaries. If the result is short (< 8 prose words), expand further to
+/// structural boundaries (paragraph/block level). If the block is just a link,
+/// also include the next paragraph (e.g. accordion question → answer).
+fn expand_to_context(text: &str, pos: usize, match_len: usize) -> String {
+    let sentence = expand_to_sentences(text, pos, match_len);
+    if prose_word_count(&sentence) < 8 {
+        let block = expand_to_block(text, pos);
+        if is_link_only(&block) {
+            // Find where this block ends in the source text
+            let block_trimmed = block.trim();
+            if let Some(block_start) = text.find(block_trimmed) {
+                let block_end = block_start + block_trimmed.len();
+                if let Some(next) = next_paragraph(text, block_end) {
+                    return format!("{}\n\n{}", block_trimmed, text[next].trim());
+                }
+            }
+        }
+        block
+    } else {
+        sentence
+    }
+}
+
+/// Expand to sentence boundaries (`. `, `! `, `? `, or newlines).
+fn expand_to_sentences(text: &str, pos: usize, match_len: usize) -> String {
+    let bytes = text.as_bytes();
+
+    // Scan backward for sentence start
+    let mut start = pos;
+    while start > 0 {
+        let b = bytes[start - 1];
+        if b == b'\n' {
+            break;
+        }
+        if start >= 2 && matches!(bytes[start - 2], b'.' | b'!' | b'?') && b == b' ' {
+            break;
+        }
+        start -= 1;
+    }
+
+    // Scan forward for sentence end
+    let mut end = pos + match_len;
+    while end < bytes.len() {
+        let b = bytes[end];
+        if b == b'\n' {
+            break;
+        }
+        if matches!(b, b'.' | b'!' | b'?') && end + 1 < bytes.len() && bytes[end + 1] == b' ' {
+            end += 1;
+            break;
+        }
+        end += 1;
+    }
+
+    text[start..end].trim().to_string()
+}
+
+/// Expand to the full block (paragraph / list item / section) containing `pos`.
+/// Blocks are separated by blank lines or markdown headings.
+fn expand_to_block(text: &str, pos: usize) -> String {
+    let bytes = text.as_bytes();
+
+    // Scan backward for block start (blank line or heading)
+    let mut start = pos;
+    while start > 0 {
+        if start >= 2 && bytes[start - 1] == b'\n' && bytes[start - 2] == b'\n' {
+            break;
+        }
+        if bytes[start] == b'#' && (start == 0 || bytes[start - 1] == b'\n') {
+            break;
+        }
+        start -= 1;
+    }
+
+    // Scan forward for block end
+    let mut end = pos;
+    while end < bytes.len() {
+        if end + 1 < bytes.len() && bytes[end] == b'\n' && bytes[end + 1] == b'\n' {
+            break;
+        }
+        if end + 1 < bytes.len() && bytes[end] == b'\n' && bytes[end + 1] == b'#' {
+            break;
+        }
+        end += 1;
+    }
+
+    text[start..end].trim().to_string()
+}
+
 // --- App proxy: routes all SDK proxy calls from the Deno runtime ---
 
 pub struct AppProxyHandler<'a> {
@@ -339,6 +523,7 @@ pub struct AppProxyHandler<'a> {
     /// The user-selected search provider key (e.g. "serper:abc123").
     /// Set from the UI, like the model picker.
     search_provider_key: Option<String>,
+    pages: PageCache,
 }
 
 impl<'a> AppProxyHandler<'a> {
@@ -355,6 +540,7 @@ impl<'a> AppProxyHandler<'a> {
             lsp,
             search_registry,
             search_provider_key,
+            pages: std::sync::Mutex::new(HashMap::new()),
         }
     }
 }
@@ -411,6 +597,76 @@ impl ProxyHandler for AppProxyHandler<'_> {
                     )
                 })
                 .map_err(|e| e.to_string())?,
+
+            "web.fetch" => {
+                let url = params["url"]
+                    .as_str()
+                    .ok_or("web.fetch: missing 'url' param")?
+                    .to_string();
+
+                info!(url = %url, "web.fetch: fetching");
+
+                let response = reqwest::get(&url)
+                    .await
+                    .map_err(|e| format!("web.fetch: request failed: {e}"))?;
+
+                let html = response
+                    .text()
+                    .await
+                    .map_err(|e| format!("web.fetch: failed to read body: {e}"))?;
+
+                let markdown = html_to_markdown_rs::convert(&html, None)
+                    .map_err(|e| format!("web.fetch: html-to-markdown failed: {e}"))?;
+
+                info!(markdown = %markdown, "web.fetch: converted markdown");
+
+                let title = extract_title(&markdown);
+                let content_length = markdown.len();
+                let page_id = uuid::Uuid::new_v4().to_string();
+
+                self.pages.lock().unwrap().insert(page_id.clone(), CachedPage { markdown });
+
+                info!(page_id, url = %url, title, content_length, "web.fetch: cached");
+
+                serde_json::json!({
+                    "id": page_id,
+                    "url": url,
+                    "title": title,
+                    "contentLength": content_length,
+                })
+            }
+
+            "web.pageText" => {
+                let page_id = params["pageId"]
+                    .as_str()
+                    .ok_or("web.pageText: missing 'pageId' param")?;
+
+                let pages = self.pages.lock().unwrap();
+                let page = pages.get(page_id)
+                    .ok_or_else(|| format!("web.pageText: page '{page_id}' not found"))?;
+
+                info!(page_id, len = page.markdown.len(), "web.pageText");
+
+                Value::String(page.markdown.clone())
+            }
+
+            "web.findSnippets" => {
+                let page_id = params["pageId"]
+                    .as_str()
+                    .ok_or("web.findSnippets: missing 'pageId' param")?;
+                let query = params["query"]
+                    .as_str()
+                    .ok_or("web.findSnippets: missing 'query' param")?;
+
+                let pages = self.pages.lock().unwrap();
+                let page = pages.get(page_id)
+                    .ok_or_else(|| format!("web.findSnippets: page '{page_id}' not found"))?;
+
+                let snippets = find_snippets(&page.markdown, query);
+                info!(page_id, query, count = snippets.len(), "web.findSnippets");
+
+                serde_json::to_value(&snippets).map_err(|e| e.to_string())?
+            }
 
             "web.search" => {
                 let query = params["query"]

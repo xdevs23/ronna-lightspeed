@@ -7,6 +7,15 @@ export interface SearchResult {
   snippet: string;
 }
 
+export interface WebPage {
+  readonly id: string;
+  readonly url: string;
+  readonly title: string;
+  readonly contentLength: number;
+  text(): Promise<string>;
+  findSnippets(query: string): Promise<string[]>;
+}
+
 /**
  * Search the web using the user-configured search provider.
  *
@@ -88,6 +97,43 @@ export function search(query: string): AsyncIterable<SearchResult> {
           return { value: undefined as unknown as SearchResult, done: true };
         },
       };
+    },
+  };
+}
+
+/**
+ * Fetch a web page and return a handle for content extraction.
+ *
+ * The page content is held server-side (Rust) — Deno never touches the
+ * network directly. Methods like `findSnippets` send proxy calls back
+ * to Rust to search the cached content.
+ *
+ * ```ts
+ * const page = await Ronna.web.fetch("https://example.com/docs");
+ * const snippets = await page.findSnippets("useEffect");
+ * ```
+ */
+export async function fetch(url: string): Promise<WebPage> {
+  const meta = (await proxyCall("web.fetch", { url })) as {
+    id: string;
+    url: string;
+    title: string;
+    contentLength: number;
+  };
+
+  return {
+    id: meta.id,
+    url: meta.url,
+    title: meta.title,
+    contentLength: meta.contentLength,
+    async text(): Promise<string> {
+      return (await proxyCall("web.pageText", { pageId: meta.id })) as string;
+    },
+    async findSnippets(query: string): Promise<string[]> {
+      return (await proxyCall("web.findSnippets", {
+        pageId: meta.id,
+        query,
+      })) as string[];
     },
   };
 }

@@ -535,6 +535,10 @@ async fn set_conversation_search_provider(
         .map_err(|e| e.to_string())
 }
 
+const SYSTEM_PROMPT: &str = "\
+You are a helpful assistant inside Ronna Lightspeed, a desktop AI application. \
+Respond concisely and directly.";
+
 #[tauri::command]
 async fn create_conversation(
     provider_id: String,
@@ -545,6 +549,11 @@ async fn create_conversation(
 ) -> Result<Conversation, String> {
     let id = store
         .create_conversation(provider_id, external_id, display_name, vendor)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    store
+        .insert_system_prompt(id, SYSTEM_PROMPT.into())
         .await
         .map_err(|e| e.to_string())?;
 

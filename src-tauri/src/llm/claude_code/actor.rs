@@ -299,14 +299,13 @@ async fn spawn_process(
     args.push("--model".into());
     args.push(ctx.model.clone());
 
-    let first_system = ctx.blocks.iter()
-        .find(|b| b.role == ChatRole::System)
-        .and_then(|b| b.fields.get("content").and_then(|v| v.as_str()).map(String::from));
-
-    if let Some(prompt) = first_system {
-        args.push("--system-prompt".into());
-        args.push(prompt);
-    }
+    let mut system_prompt = ctx.blocks.iter()
+        .find(|b| b.role == ChatRole::System && b.block_type == "system_prompt")
+        .and_then(|b| b.fields.get("content").and_then(|v| v.as_str()).map(String::from))
+        .unwrap_or_default();
+    system_prompt.push_str(super::TOOL_INSTRUCTIONS);
+    args.push("--system-prompt".into());
+    args.push(system_prompt);
 
     if !use_subscription {
         if let Some(key) = ctx.config["api_key"].as_str() {
@@ -321,6 +320,7 @@ async fn spawn_process(
         conversation_id,
         jsonl = %jsonl_path.display(),
         watermark,
+        ?args,
         "spawning claude subprocess"
     );
 

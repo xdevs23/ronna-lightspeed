@@ -67,7 +67,7 @@ fn row_to_block(row: &rusqlite::Row<'_>) -> rusqlite::Result<Block> {
     let mut fields = serde_json::Map::new();
 
     match block_type.as_str() {
-        "text" | "streaming" => {
+        "text" | "streaming" | "system_prompt" => {
             fields.insert(
                 "content".into(),
                 Value::String(row.get::<_, Option<String>>(4)?.unwrap_or_default()),

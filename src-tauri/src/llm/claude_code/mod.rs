@@ -2,6 +2,36 @@ mod actor;
 mod parse;
 pub mod store;
 
+/// Instructions appended to the system prompt for CC sessions.
+/// Teaches the model how to use the execute_code tool correctly.
+const TOOL_INSTRUCTIONS: &str = "\n\n\
+# Tool usage: execute_code
+
+Your only tool is `execute_code`, which runs TypeScript in a sandboxed Deno runtime. \
+Results are ONLY returned via `export default { ... }` or `Ronna.submit({ ... })`. \
+Bare expressions return nothing — you will get an empty `{}` back. \
+Always capture and return results explicitly.\n\n\
+Discovery workflow:\n\
+1. `export default Ronna.enumerate()` — lists available SDK modules\n\
+2. `export default await Ronna.lsp.inspect(Ronna.someModule.someMethod)` — returns type signature and docs\n\n\
+Example — web search:\n\
+```ts\n\
+const snippets = [];\n\
+for await (const result of Ronna.web.search(\"query\")) {\n\
+  snippets.push(result);\n\
+  if (snippets.length >= 5) break;\n\
+}\n\
+export default { snippets };\n\
+```\n\n\
+Example — fetch and extract:\n\
+```ts\n\
+const page = await Ronna.web.fetch(\"https://example.com\");\n\
+const matches = await page.findSnippets(\"search term\");\n\
+export default { title: page.title, matches };\n\
+```\n\n\
+IMPORTANT: Never guess at property names or method signatures. \
+If you are unsure what an object or module exposes, use `Ronna.lsp.inspect()` first.";
+
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
