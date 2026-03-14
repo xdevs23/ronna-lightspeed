@@ -13,17 +13,6 @@ pub struct ConversationModel {
     pub provider_name: String,
 }
 
-/// Why a turn ended. Carried on `BusEvent::TurnFinished`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TurnOutcome {
-    Complete,
-    ToolUse,
-    MaxTokens,
-    Interrupted,
-    Error(String),
-}
-
 #[derive(Debug, Clone, Serialize)]
 pub struct Conversation {
     pub id: i64,
@@ -152,10 +141,16 @@ pub enum BusEvent {
     StreamDone {
         conversation_id: i64,
         usage: Option<StreamUsage>,
+        stop_reason: Option<crate::llm::types::StopReason>,
     },
     StreamError {
         conversation_id: i64,
         error: String,
+    },
+    /// The provider stream has fully closed. Distinct from StreamDone
+    /// (which fires per-turn) — this fires once when the stream exits.
+    StreamClosed {
+        conversation_id: i64,
     },
 
     // ─── Data plane (DB state → frontend re-fetch) ───────────────────
@@ -189,15 +184,6 @@ pub enum BusEvent {
     },
     UnlatchAll {},
 
-    // ─── Lattice events (reactive pipeline) ──────────────────────────
-
-    TurnRequested {
-        conversation_id: i64,
-    },
-    TurnFinished {
-        conversation_id: i64,
-        outcome: TurnOutcome,
-    },
 }
 
 /// The outcome of a tool call, as stored in the DB.
@@ -216,14 +202,13 @@ impl BusEvent {
             | Self::StreamStatus { conversation_id, .. }
             | Self::StreamDone { conversation_id, .. }
             | Self::StreamError { conversation_id, .. }
+            | Self::StreamClosed { conversation_id, .. }
             | Self::BlocksChanged { conversation_id, .. }
             | Self::DraftPromoted { conversation_id, .. }
             | Self::BlocksAppended { conversation_id, .. }
             | Self::ToolCallReceived { conversation_id, .. }
             | Self::InterruptRequested { conversation_id, .. }
-            | Self::UnlatchRequested { conversation_id, .. }
-            | Self::TurnRequested { conversation_id, .. }
-            | Self::TurnFinished { conversation_id, .. } => Some(*conversation_id),
+            | Self::UnlatchRequested { conversation_id, .. } => Some(*conversation_id),
 
             Self::UnlatchAll { .. } => None,
         }

@@ -597,3 +597,73 @@ The **team lead or a dedicated merger agent** is responsible for merging worktre
 ### Worktree Storage
 
 `$XDG_DATA_HOME/ronna/worktrees/<project-hash>/<session-name>/` (via the `Platform` trait, Linux-only for now).
+
+## Provider Bus Architecture
+
+### Turns Don't Exist
+
+Turns are not a first-class concept in Ronna. There is no "start turn", no "end turn", no turn ID, no turn lifecycle. Turns are just a symptom of the request-response pattern. The reality is simpler:
+
+- Blocks appear in the DB (user blocks, tool result blocks)
+- The provider needs to know about new blocks
+- The provider emits events that become blocks
+- That's it
+
+### The Provider Channel
+
+Each provider conversation gets a **bidirectional channel** — no procedural calling, no imperative waiting. Just events, asynchronous, possibly out of order, handled by IDs.
+
+**Outbound (to provider):** "here are new blocks for conversation X"
+
+```rust
+enum ProviderRequest {
+    BlocksAvailable { ctx: StreamContext },
+    Interrupt,
+}
+```
+
+**Inbound (from provider):** stream events that become blocks. No wrapper needed. The provider emits `StreamEvent`s. The ingestion side persists them as blocks.
+
+### The Cycle
+
+**blocks → provider → events → blocks → provider → ...**
+
+The scheduler detects unanswered blocks. It doesn't "start a turn." It tells the provider "there are blocks you haven't seen yet." The provider decides what to do — maybe it streams a response, maybe it doesn't.
+
+`MessageEnd` from the provider isn't "turn complete" — it's just "I'm done emitting blocks for now." Which creates blocks in the DB. Which might trigger more work (tool calls → tool results → more unanswered blocks → provider gets notified again).
+
+### Provider Binding
+
+Each provider module exposes a `bind()` method that returns a channel pair:
+
+```rust
+fn bind(&self, conv_id: i64, config: Value)
+    -> (mpsc::UnboundedSender<ProviderRequest>, mpsc::UnboundedReceiver<ProviderEvent>);
+```
+
+The ConversationActor holds the sender + receiver. The provider spawns whatever it needs internally — for HTTP providers, a simple loop; for Claude Code, the existing subprocess actor.
+
+### Event Ingestion
+
+A reactive event ingestion loop reacts to provider events:
+
+- `TextDelta` → persist streaming block
+- `ToolUseEnd` → persist tool call block
+- `MessageEnd` → persist final block, emit `StreamDone` on the frontend bus
+
+This replaces the 300+ line imperative `run_chat_stream_inner` with a reactive event handler.
+
+### What This Eliminates
+
+- `ProviderModule::stream()` returning `StreamOutput` — replaced by `bind()` channel pair
+- `ProviderModule::interrupt()` method — replaced by `ProviderRequest::Interrupt` through the channel
+- `run_chat_stream_inner` imperative stream consumption — replaced by reactive event ingestion
+- Turn IDs, turn lifecycle, TurnComplete — none of these exist
+- Completion watchers mapping JoinHandle results — gone
+
+### What Stays
+
+- `EventBus` (frontend + reactor bus) — untouched
+- `BusEvent` variants — untouched
+- Block persistence operations — same, just driven by events instead of imperative loop
+- CC actor's internal subprocess management — same lifecycle, different input channel

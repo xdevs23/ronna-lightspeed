@@ -261,8 +261,6 @@ export interface ModelEntry {
 
 // --- Event bus ---
 
-export type TurnOutcome = 'complete' | 'tool_use' | 'max_tokens' | 'interrupted' | { error: string }
-
 export interface StreamStatus {
   label: string
   subtitle: string | null
@@ -272,8 +270,9 @@ export type BusEvent = { seq: number; ts: number } & (
   | { type: 'title_updated'; conversation_id: number; title: string }
   // Streaming plane (ephemeral, not persisted)
   | { type: 'stream_status'; conversation_id: number; label: string; subtitle: string | null }
-  | { type: 'stream_done'; conversation_id: number; usage?: { input_tokens: number; output_tokens: number } }
+  | { type: 'stream_done'; conversation_id: number; usage?: { input_tokens: number; output_tokens: number }; stop_reason?: StopReason }
   | { type: 'stream_error'; conversation_id: number; error: string }
+  | { type: 'stream_closed'; conversation_id: number }
   // Data plane (DB → frontend re-fetch)
   | { type: 'blocks_changed'; conversation_id: number; block_id: number }
   // Intent events (IPC → reactor)
@@ -282,9 +281,6 @@ export type BusEvent = { seq: number; ts: number } & (
   | { type: 'interrupt_requested'; conversation_id: number }
   | { type: 'unlatch_requested'; conversation_id: number }
   | { type: 'unlatch_all' }
-  // Lattice events (reactive pipeline)
-  | { type: 'turn_requested'; conversation_id: number }
-  | { type: 'turn_finished'; conversation_id: number; outcome: TurnOutcome }
 )
 
 export interface BranchPoint {

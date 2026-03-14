@@ -17,6 +17,9 @@ pub mod search;
 pub mod session;
 pub mod skills;
 pub mod store;
+pub mod ingestion;
+pub mod provider_actor;
+pub mod provider_bus;
 pub mod tools;
 pub mod turns;
 pub mod worktree;
@@ -744,6 +747,7 @@ pub fn run() {
                 Store::open(&db_path, &config_dir).expect("failed to open database");
 
             let bus = std::sync::Arc::new(EventBus::new());
+            let provider_bus = std::sync::Arc::new(provider_bus::ProviderBus::new());
 
             let tool_registry = tools::ToolRegistry::with_builtins();
             let (mcp_server, mcp_listener) = runtime::mcp::McpServer::bind(
@@ -765,6 +769,7 @@ pub fn run() {
             app.manage(deferred_manager);
             app.manage(deferred_search);
             app.manage(bus);
+            app.manage(provider_bus);
             app.manage(tool_registry);
             app.manage(mcp_server.clone());
 

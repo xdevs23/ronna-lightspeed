@@ -124,6 +124,41 @@ pub struct ModelInfo {
     pub vendor: String,
 }
 
+// ─── Provider bus events ──────────────────────────────────────────────────────
+
+/// Typed events that flow on the dedicated provider bus.
+/// Both directions share the same enum — conversation actors emit
+/// `BlocksReady`/`Interrupt`, provider actors emit `Stream`/`StreamError`.
+#[derive(Debug, Clone)]
+pub enum ProviderEvent {
+    /// Unanswered blocks exist — provider should read DB and respond.
+    BlocksReady { conversation_id: i64 },
+    /// Cancel the active stream for this conversation.
+    Interrupt { conversation_id: i64 },
+    /// A single streaming event from the provider.
+    Stream { conversation_id: i64, event: StreamEvent },
+    /// Provider-side error (stringified — LlmError isn't Clone).
+    StreamError { conversation_id: i64, error: String },
+    /// The provider stream has fully closed (EventStream yielded None or errored out).
+    /// Distinct from `StreamDone` (which fires per-turn on MessageEnd) — this fires
+    /// once when `run_stream` exits, meaning the provider has nothing more to say.
+    StreamClosed { conversation_id: i64 },
+}
+
+impl ProviderEvent {
+    pub fn conversation_id(&self) -> i64 {
+        match self {
+            Self::BlocksReady { conversation_id }
+            | Self::Interrupt { conversation_id }
+            | Self::Stream { conversation_id, .. }
+            | Self::StreamError { conversation_id, .. }
+            | Self::StreamClosed { conversation_id } => *conversation_id,
+        }
+    }
+}
+
+// ──────────────────────────────────────────────────────────────────────────────
+
 #[derive(Debug, thiserror::Error)]
 pub enum LlmError {
     #[error("http error: {0}")]
