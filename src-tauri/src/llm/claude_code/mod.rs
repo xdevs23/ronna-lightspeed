@@ -470,13 +470,16 @@ impl ProviderModule for ClaudeCodeModule {
 
             let handle = actor::ensure_actor(&self.actors, conv_id, self.mcp.clone(), self.provider_bus.clone());
 
-            let (event_tx, event_rx) = mpsc::unbounded_channel();
+            // Lifecycle channel — content events go directly to the ProviderBus
+            // from the stdout reader task. This channel exists only to keep the
+            // provider_actor's stream alive until the turn completes.
+            let (lifecycle_tx, lifecycle_rx) = mpsc::unbounded_channel();
 
-            handle.tx.send(actor::WorkItem::Turn { ctx, event_tx })
+            handle.tx.send(actor::WorkItem::Turn { ctx, _lifecycle_tx: lifecycle_tx })
                 .map_err(|_| LlmError::Stream("cc actor channel closed".into()))?;
 
             let event_stream: EventStream = Box::pin(
-                tokio_stream::wrappers::UnboundedReceiverStream::new(event_rx),
+                tokio_stream::wrappers::UnboundedReceiverStream::new(lifecycle_rx),
             );
 
             Ok(StreamOutput {
