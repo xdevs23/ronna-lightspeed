@@ -195,8 +195,10 @@ impl DenoRuntime {
                         .as_ref()
                         .and_then(|d| serde_json::from_value::<StructuredError>(d.clone()).ok())
                         .unwrap_or_else(|| StructuredError {
-                            message: error.message.clone(),
                             name: "Error".into(),
+                            message: error.message.clone(),
+                            line: None,
+                            column: None,
                         });
                     return Ok(ExecResult {
                         ok: false,

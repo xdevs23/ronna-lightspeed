@@ -13,6 +13,9 @@ export const useChatStore = defineStore('chat', () => {
   const streamErrors = shallowReactive(new Map<number, string>())
   const branchPoints = shallowReactive(new Map<number, BranchPoint[]>())
 
+  interface ConversationState { latched: boolean; workDue: boolean; workRunning: boolean }
+  const conversationStates = shallowReactive(new Map<number, ConversationState>())
+
   const activeConversation = computed(() =>
     activeConversationId.value
       ? conversations.value.find((c) => c.id === activeConversationId.value) ?? null
@@ -75,8 +78,19 @@ export const useChatStore = defineStore('chat', () => {
       : null,
   )
 
-  const isStreaming = computed(() => activeStatus.value !== null)
-  const streamingConversations = computed(() => new Set(streamStatuses.keys()))
+  const isStreaming = computed(() => {
+    if (!activeConversationId.value) return false
+    const state = conversationStates.get(activeConversationId.value)
+    if (!state) return false
+    return (state.workDue || state.workRunning) && !state.latched
+  })
+  const streamingConversations = computed(() => {
+    const set = new Set<number>()
+    for (const [id, state] of conversationStates) {
+      if ((state.workDue || state.workRunning) && !state.latched) set.add(id)
+    }
+    return set
+  })
 
 
   const { ensureLoaded } = useLazyLoad(async () => {
@@ -274,6 +288,15 @@ export const useChatStore = defineStore('chat', () => {
       case 'stream_done': {
         streamStatuses.delete(event.conversation_id)
         refreshBlocks(event.conversation_id)
+        break
+      }
+
+      case 'conversation_state': {
+        conversationStates.set(event.conversation_id, {
+          latched: event.latched,
+          workDue: event.work_due,
+          workRunning: event.work_running,
+        })
         break
       }
 

@@ -16,6 +16,7 @@ use tracing::{info, warn};
 
 use crate::chat::{Block, Role as ChatRole};
 use crate::llm::types::*;
+use crate::provider_bus::ProviderBus;
 
 use super::parse::NdjsonParser;
 
@@ -43,8 +44,6 @@ pub(super) enum WorkItem {
         ctx: super::super::provider_module::StreamContext,
         event_tx: mpsc::UnboundedSender<Result<StreamEvent, LlmError>>,
     },
-    /// Send a cancel signal to the running process.
-    Interrupt,
 }
 
 // ─── Process state ───────────────────────────────────────────────────────
@@ -77,6 +76,7 @@ pub(super) fn ensure_actor(
     registry: &ActorRegistry,
     conversation_id: i64,
     mcp: Arc<crate::runtime::mcp::McpServer>,
+    provider_bus: Arc<ProviderBus>,
 ) -> ConversationHandle {
     // Fast path: actor already exists and is alive.
     if let Some(entry) = registry.get(&conversation_id) {
@@ -88,37 +88,45 @@ pub(super) fn ensure_actor(
     // Spawn a new actor.
     let (tx, rx) = mpsc::unbounded_channel();
     let reg = registry.clone();
-    tokio::spawn(run_actor(conversation_id, rx, mcp, reg));
+    tokio::spawn(run_actor(conversation_id, rx, mcp, provider_bus, reg));
     let handle = ConversationHandle { tx: tx.clone() };
     registry.insert(conversation_id, ConversationHandle { tx });
     handle
 }
 
 /// The actor loop. Owns the CC process, processes work items sequentially.
+///
+/// Listens on two channels: the work mpsc (Turn items from the module)
+/// and the ProviderBus (Interrupt events from the turn system).
 async fn run_actor(
     conversation_id: i64,
     mut work_rx: mpsc::UnboundedReceiver<WorkItem>,
     mcp: Arc<crate::runtime::mcp::McpServer>,
+    provider_bus: Arc<ProviderBus>,
     registry: ActorRegistry,
 ) {
     info!(conversation_id, "cc actor started");
 
+    let mut bus_rx = provider_bus.subscribe();
     let mut process: Option<ProcessState> = None;
 
-    while let Some(item) = work_rx.recv().await {
-        match item {
-            WorkItem::Turn { ctx, event_tx } => {
-                process_turn(conversation_id, &mut process, &ctx, &event_tx, &mcp).await;
-            }
-            WorkItem::Interrupt => {
-                if let Some(ref mut ps) = process {
-                    let msg = StdinMessage::ControlCancelRequest {};
-                    if let Ok(json) = serde_json::to_string(&msg) {
-                        let line = format!("{json}\n");
-                        let _ = ps.stdin.write_all(line.as_bytes()).await;
-                        let _ = ps.stdin.flush().await;
-                        info!(conversation_id, "sent cancel to claude subprocess");
+    loop {
+        tokio::select! {
+            item = work_rx.recv() => {
+                match item {
+                    Some(WorkItem::Turn { ctx, event_tx }) => {
+                        process_turn(conversation_id, &mut process, &ctx, &event_tx, &mcp).await;
                     }
+                    None => break,
+                }
+            }
+            event = bus_rx.recv() => {
+                match event {
+                    Ok(ProviderEvent::Interrupt { conversation_id: cid, .. }) if cid == conversation_id => {
+                        send_cancel(&mut process, conversation_id).await;
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    _ => {}
                 }
             }
         }
@@ -126,6 +134,19 @@ async fn run_actor(
 
     info!(conversation_id, "cc actor stopped");
     registry.remove(&conversation_id);
+}
+
+/// Send `ControlCancelRequest` to the cc subprocess via stdin.
+async fn send_cancel(process: &mut Option<ProcessState>, conversation_id: i64) {
+    if let Some(ps) = process {
+        let msg = StdinMessage::ControlCancelRequest {};
+        if let Ok(json) = serde_json::to_string(&msg) {
+            let line = format!("{json}\n");
+            let _ = ps.stdin.write_all(line.as_bytes()).await;
+            let _ = ps.stdin.flush().await;
+            info!(conversation_id, "sent cancel to claude subprocess");
+        }
+    }
 }
 
 /// Process a single turn: ensure process, send stdin, relay stdout events.

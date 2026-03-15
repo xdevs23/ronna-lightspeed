@@ -118,18 +118,6 @@ pub trait ProviderModule: Send + Sync {
         Box::pin(async move { Ok(config) })
     }
 
-    // --- Interrupt (optional) ---
-
-    /// Whether this provider supports graceful interrupt of a running stream.
-    fn supports_interrupt(&self) -> bool {
-        false
-    }
-
-    /// Signal a running stream to stop gracefully.
-    fn interrupt(&self, conversation_id: i64) -> BoxFuture<'_, Result<(), LlmError>> {
-        let _ = conversation_id;
-        Box::pin(async { Ok(()) })
-    }
 
     // --- Search (optional) ---
 

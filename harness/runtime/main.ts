@@ -85,21 +85,45 @@ const execPromise = new Promise<{ id: number; code: string }>((resolve) => {
 const { id: execId, code } = await execPromise;
 ronna._reset();
 
+interface CallSite { getFileName(): string | null; getLineNumber(): number | null; getColumnNumber(): number | null }
+
+const _originalPrepare = Error.prepareStackTrace;
+Error.prepareStackTrace = (err: Error, sites: CallSite[]) => {
+  Object.defineProperty(err, '__sites', { value: sites, configurable: true });
+  return _originalPrepare?.(err, sites as never);
+};
+
 try {
   const mod = await import(toDataUrl(code));
   const result = ronna._collect(mod.default);
   sendResponse(execId, result);
 } catch (e) {
-  const error = e instanceof Error
-    ? { message: e.message, name: e.name }
-    : { message: String(e), name: "Error" };
+  const data: Record<string, unknown> = {
+    name: e instanceof Error ? e.name : "Error",
+    message: e instanceof Error ? e.message : String(e),
+  };
+
+  if (e instanceof Error) {
+    void e.stack;
+    const sites = (e as Record<string, unknown>).__sites as CallSite[] | undefined;
+    const frame = sites?.find(s => (s.getFileName() ?? '').startsWith('data:'));
+    if (frame) {
+      const line = frame.getLineNumber();
+      const col = frame.getColumnNumber();
+      if (line != null) data.line = line;
+      if (col != null) data.column = col;
+    }
+  }
+
   writeLine({
     jsonrpc: "2.0",
     id: execId,
     error: {
       code: EXECUTION_ERROR,
-      message: error.message,
-      data: error,
+      message: data.message as string,
+      data,
     },
   });
+} finally {
+  Error.prepareStackTrace = _originalPrepare;
 }

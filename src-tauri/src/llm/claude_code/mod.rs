@@ -241,15 +241,20 @@ fn cli_version(binary: &str) -> Option<String> {
 pub struct ClaudeCodeModule {
     actors: actor::ActorRegistry,
     mcp: Arc<crate::runtime::mcp::McpServer>,
+    provider_bus: Arc<crate::provider_bus::ProviderBus>,
     store: store::ClaudeCodeStore,
 }
 
 impl ClaudeCodeModule {
-    pub async fn new(mcp: Arc<crate::runtime::mcp::McpServer>, tx: crate::store::StoreTx) -> Self {
+    pub async fn new(
+        mcp: Arc<crate::runtime::mcp::McpServer>,
+        provider_bus: Arc<crate::provider_bus::ProviderBus>,
+        tx: crate::store::StoreTx,
+    ) -> Self {
         let store = store::ClaudeCodeStore::new(tx)
             .await
             .expect("claude_code domain migration failed");
-        Self { actors: actor::new_registry(), mcp, store }
+        Self { actors: actor::new_registry(), mcp, provider_bus, store }
     }
 
     /// Write conversation history as a CC-compatible JSONL file for `--resume`.
@@ -463,7 +468,7 @@ impl ProviderModule for ClaudeCodeModule {
         Box::pin(async move {
             let conv_id = ctx.conversation_id;
 
-            let handle = actor::ensure_actor(&self.actors, conv_id, self.mcp.clone());
+            let handle = actor::ensure_actor(&self.actors, conv_id, self.mcp.clone(), self.provider_bus.clone());
 
             let (event_tx, event_rx) = mpsc::unbounded_channel();
 
@@ -676,19 +681,4 @@ impl ProviderModule for ClaudeCodeModule {
         })
     }
 
-    fn supports_interrupt(&self) -> bool {
-        true
-    }
-
-    fn interrupt(&self, conversation_id: i64) -> Pin<Box<dyn Future<Output = Result<(), LlmError>> + Send + '_>> {
-        Box::pin(async move {
-            if let Some(entry) = self.actors.get(&conversation_id) {
-                let _ = entry.tx.send(actor::WorkItem::Interrupt);
-                info!(conversation_id, "sent interrupt to cc actor");
-                Ok(())
-            } else {
-                Err(LlmError::Stream("no active claude process for this conversation".into()))
-            }
-        })
-    }
 }

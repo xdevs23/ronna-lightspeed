@@ -184,6 +184,16 @@ pub enum BusEvent {
     },
     UnlatchAll {},
 
+    // ─── State plane (backend state → frontend) ─────────────────────
+
+    /// Conversation state changed. Frontend derives stop-button visibility
+    /// and other UI state from these flags.
+    ConversationState {
+        conversation_id: i64,
+        latched: bool,
+        work_due: bool,
+        work_running: bool,
+    },
 }
 
 /// The outcome of a tool call, as stored in the DB.
@@ -208,7 +218,8 @@ impl BusEvent {
             | Self::BlocksAppended { conversation_id, .. }
             | Self::ToolCallReceived { conversation_id, .. }
             | Self::InterruptRequested { conversation_id, .. }
-            | Self::UnlatchRequested { conversation_id, .. } => Some(*conversation_id),
+            | Self::UnlatchRequested { conversation_id, .. }
+            | Self::ConversationState { conversation_id, .. } => Some(*conversation_id),
 
             Self::UnlatchAll { .. } => None,
         }

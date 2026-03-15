@@ -709,13 +709,14 @@ fn list_branches(project_path: String) -> Result<Vec<String>, String> {
 
 async fn build_registry(
     mcp: std::sync::Arc<runtime::mcp::McpServer>,
+    provider_bus: std::sync::Arc<provider_bus::ProviderBus>,
     tx: store::StoreTx,
 ) -> ProviderRegistry {
     let mut registry = ProviderRegistry::new();
     registry.register(Box::new(llm::anthropic::AnthropicModule::new(tx.clone()).await));
     registry.register(Box::new(llm::openai::OpenAiModule::new(tx.clone()).await));
     registry.register(Box::new(llm::openai::OpenRouterModule::new(tx.clone()).await));
-    registry.register(Box::new(llm::claude_code::ClaudeCodeModule::new(mcp, tx).await));
+    registry.register(Box::new(llm::claude_code::ClaudeCodeModule::new(mcp, provider_bus, tx).await));
     registry
 }
 
@@ -781,9 +782,10 @@ pub fn run() {
                 let store = handle.state::<Store>();
                 let tx = store.tx();
                 let mcp = handle.state::<std::sync::Arc<runtime::mcp::McpServer>>();
+                let provider_bus = handle.state::<std::sync::Arc<provider_bus::ProviderBus>>();
 
                 tracing::info!("deferred init: building registry");
-                let registry = build_registry((*mcp).clone(), tx).await;
+                let registry = build_registry((*mcp).clone(), (*provider_bus).clone(), tx).await;
                 tracing::info!("deferred init: registry built");
 
                 let manager = SessionManager::load(&store).await;

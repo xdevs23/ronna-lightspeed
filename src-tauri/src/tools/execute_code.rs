@@ -158,14 +158,22 @@ pub(super) async fn run_pending(
                             value = ?r.value,
                             "code execution failed"
                         );
-                        let error_msg = if let Some(ref err) = r.error {
-                            if err.name == "PermissionDenied" {
+                        let error_msg = match r.error {
+                            Some(ref err) if err.name == "PermissionDenied" => {
                                 "Permission denied. Accessing environment variables, file system and the like is not allowed.".to_string()
-                            } else {
-                                "Code execution failed".to_string()
                             }
-                        } else {
-                            "Code execution failed".to_string()
+                            Some(ref err) => {
+                                let mut msg = format!("{}: {}", err.name, err.message);
+                                if let Some(line) = err.line {
+                                    msg.push_str(&format!(" (line {line}"));
+                                    if let Some(col) = err.column {
+                                        msg.push_str(&format!(":{col}"));
+                                    }
+                                    msg.push(')');
+                                }
+                                msg
+                            }
+                            None => "Code execution failed".to_string(),
                         };
                         let _ = store.fail_tool_call_block(
                             conv_id,
@@ -177,12 +185,13 @@ pub(super) async fn run_pending(
                 }
             }
             Err(e) => {
-                let _ = store.complete_code_execution(exec.id, 1, None, Some(e.to_string())).await;
+                let error_msg = e.to_string();
+                let _ = store.complete_code_execution(exec.id, 1, None, Some(error_msg.clone())).await;
                 if let Some(tool_call_id) = &exec.tool_call_id {
                     let _ = store.fail_tool_call_block(
                         conv_id,
                         tool_call_id.clone(),
-                        "Code execution failed".to_string(),
+                        error_msg,
                     ).await;
                     super::clear_in_flight(conv_id, tool_call_id);
                 }

@@ -310,6 +310,40 @@ async fn run_scheduler(
     }
 }
 
+/// State broadcaster — emits `ConversationState` to the frontend whenever
+/// the conversation's latched/streaming state or block inventory changes.
+/// Purely reactive: reads the same signals as the scheduler, derives state,
+/// pushes it out. No imperative send() calls anywhere else.
+async fn run_state_broadcaster(
+    conv_id: i64,
+    app: tauri::AppHandle,
+    read_latched: ReadSignal<bool>,
+    read_streaming: ReadSignal<bool>,
+) {
+    let store = app.state::<Store>();
+    let bus = app.state::<std::sync::Arc<EventBus>>();
+    let db_changes = store.changes.clone();
+
+    reactive! {
+        let latched = read_latched.get();
+        let streaming = read_streaming.get();
+        db_changes.react();
+
+        let work_due = !store
+            .get_unanswered_blocks(conv_id)
+            .await
+            .unwrap_or_default()
+            .is_empty();
+
+        bus.send(BusEvent::ConversationState {
+            conversation_id: conv_id,
+            latched,
+            work_due,
+            work_running: streaming,
+        });
+    }
+}
+
 impl PerConversationActor for ConversationActor {
     fn spawn(id: i64, app: tauri::AppHandle) -> tokio::sync::mpsc::UnboundedSender<BusEvent> {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
@@ -319,9 +353,15 @@ impl PerConversationActor for ConversationActor {
         let scheduler = tokio::spawn(run_scheduler(
             id,
             app.clone(),
+            read_latched.clone(),
+            read_streaming.clone(),
+            write_streaming.clone(),
+        ));
+        let state_broadcaster = tokio::spawn(run_state_broadcaster(
+            id,
+            app.clone(),
             read_latched,
             read_streaming,
-            write_streaming.clone(),
         ));
         let tool_handles = tools::spawn_pipeline(id, app.clone());
         let provider_actor_handle = crate::provider_actor::spawn(id, app.clone());
@@ -337,6 +377,7 @@ impl PerConversationActor for ConversationActor {
         tokio::spawn(async move {
             actor.run().await;
             scheduler.abort();
+            state_broadcaster.abort();
             provider_actor_handle.abort();
             ingestion_handle.abort();
             for h in &tool_handles {

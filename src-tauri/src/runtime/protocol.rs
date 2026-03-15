@@ -184,6 +184,8 @@ fn parse_id(value: Option<&Value>) -> Result<u64, String> {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StructuredError {
-    pub message: String,
     pub name: String,
+    pub message: String,
+    pub line: Option<u32>,
+    pub column: Option<u32>,
 }
