@@ -19,17 +19,26 @@ use crate::chat::{Block, Role as ChatRole};
 const API_VERSION: &str = "2023-06-01";
 const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
 
+/// Derive the effective role for message grouping. Roleless tool_result/tool_error
+/// blocks map to Tool (rendered as user messages per API contract).
+fn effective_role(block: &Block) -> Option<ChatRole> {
+    block.role.or(match block.block_type.as_str() {
+        "tool_result" | "tool_error" => Some(ChatRole::Tool),
+        _ => None,
+    })
+}
+
 /// Convert Ronna blocks into Anthropic messages with native tool support.
 fn blocks_to_messages(blocks: &[Block]) -> Vec<Message> {
     let mut messages = Vec::new();
     let mut i = 0;
     while i < blocks.len() {
-        let role = match blocks[i].role {
+        let role = match effective_role(&blocks[i]) {
             Some(r) => r,
             None => { i += 1; continue; }
         };
         let start = i;
-        while i < blocks.len() && blocks[i].role == Some(role) {
+        while i < blocks.len() && effective_role(&blocks[i]) == Some(role) {
             i += 1;
         }
         let group = &blocks[start..i];

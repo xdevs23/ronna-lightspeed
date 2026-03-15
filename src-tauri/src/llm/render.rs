@@ -74,6 +74,15 @@ fn render_block(block: &Block) -> Option<String> {
     }
 }
 
+/// Derive the effective role for message grouping. Roleless tool_result/tool_error
+/// blocks map to Tool (rendered as user messages per API contract).
+fn effective_role(block: &Block) -> Option<ChatRole> {
+    block.role.or(match block.block_type.as_str() {
+        "tool_result" | "tool_error" => Some(ChatRole::Tool),
+        _ => None,
+    })
+}
+
 /// Group contiguous blocks by role into LLM messages, rendering each group
 /// to markdown text. This is the default conversion used by API-based
 /// providers (Anthropic, OpenAI). Persistent-subprocess providers (CC)
@@ -82,12 +91,12 @@ pub fn blocks_to_messages(blocks: &[Block]) -> Vec<Message> {
     let mut messages = Vec::new();
     let mut i = 0;
     while i < blocks.len() {
-        let role = match blocks[i].role {
+        let role = match effective_role(&blocks[i]) {
             Some(r) => r,
             None => { i += 1; continue; }
         };
         let start = i;
-        while i < blocks.len() && blocks[i].role == Some(role) {
+        while i < blocks.len() && effective_role(&blocks[i]) == Some(role) {
             i += 1;
         }
         let group = &blocks[start..i];
