@@ -47,8 +47,8 @@ function toggleSettings() {
       class="flex items-center h-13 shrink-0"
       :class="settings.sidebarCollapsed ? 'justify-center' : 'gap-2.5 px-5'"
     >
-      <div class="h-2 w-2 rounded-full bg-ronna-500 animate-pulse pointer-events-none" />
-      <span v-if="!settings.sidebarCollapsed" class="text-sm font-semibold tracking-wide text-text-muted pointer-events-none">ronna</span>
+      <div class="h-2 w-2 rounded-full bg-accent animate-pulse pointer-events-none" />
+      <span v-if="!settings.sidebarCollapsed" class="text-sm font-semibold tracking-wide text-on-bg-muted pointer-events-none">ronna</span>
     </div>
 
     <!-- Mode switcher: expanded -->
@@ -59,8 +59,8 @@ function toggleSettings() {
           class="flex-1 flex items-center justify-center gap-1.5 py-1.5 rounded-[10px] text-[12px] font-medium transition-all duration-150"
           :class="[
             isChat
-              ? 'bg-surface text-text-primary shadow-sm'
-              : 'text-text-muted hover:text-text-secondary'
+              ? 'bg-surface text-on-bg shadow-sm'
+              : 'text-on-bg-muted hover:text-on-bg-secondary'
           ]"
         >
           <MessageSquare class="w-3.5 h-3.5" />
@@ -71,8 +71,8 @@ function toggleSettings() {
           class="flex-1 flex items-center justify-center gap-1.5 py-1.5 rounded-[10px] text-[12px] font-medium transition-all duration-150"
           :class="[
             !isChat
-              ? 'bg-surface text-text-primary shadow-sm'
-              : 'text-text-muted hover:text-text-secondary'
+              ? 'bg-surface text-on-bg shadow-sm'
+              : 'text-on-bg-muted hover:text-on-bg-secondary'
           ]"
         >
           <Code2 class="w-3.5 h-3.5" />
@@ -86,7 +86,7 @@ function toggleSettings() {
       <ActionButton
         @click="switchMode('chat')"
         class="w-9 h-9 flex items-center justify-center rounded-xl transition-colors duration-150"
-        :class="isChat ? 'bg-surface-hover text-text-primary' : 'text-text-muted hover:bg-surface-hover hover:text-text-secondary'"
+        :class="isChat ? 'bg-hover-on-bg text-on-bg' : 'text-on-bg-muted hover:bg-hover-on-bg hover:text-on-bg-secondary'"
         title="Chat"
       >
         <MessageSquare class="w-4 h-4" />
@@ -94,7 +94,7 @@ function toggleSettings() {
       <ActionButton
         @click="switchMode('code')"
         class="w-9 h-9 flex items-center justify-center rounded-xl transition-colors duration-150"
-        :class="!isChat ? 'bg-surface-hover text-text-primary' : 'text-text-muted hover:bg-surface-hover hover:text-text-secondary'"
+        :class="!isChat ? 'bg-hover-on-bg text-on-bg' : 'text-on-bg-muted hover:bg-hover-on-bg hover:text-on-bg-secondary'"
         title="Code"
       >
         <Code2 class="w-4 h-4" />
@@ -113,8 +113,8 @@ function toggleSettings() {
         :class="[
           settings.sidebarCollapsed ? 'justify-center py-2.5' : 'gap-2.5 px-3 py-2.5',
           route.path === '/settings'
-            ? 'bg-surface-hover text-text-primary'
-            : 'text-text-secondary hover:bg-surface-hover'
+            ? 'bg-hover-on-bg text-on-bg'
+            : 'text-on-bg-secondary hover:bg-hover-on-bg'
         ]"
         :title="settings.sidebarCollapsed ? 'Settings' : undefined"
       >
@@ -124,7 +124,7 @@ function toggleSettings() {
 
       <ActionButton
         @click="settings.toggleSidebar()"
-        class="w-full flex items-center rounded-xl text-sm text-text-muted hover:text-text-secondary hover:bg-surface-hover transition-colors duration-150"
+        class="w-full flex items-center rounded-xl text-sm text-on-bg-muted hover:text-on-bg-secondary hover:bg-hover-on-bg transition-colors duration-150"
         :class="settings.sidebarCollapsed ? 'justify-center py-2.5' : 'gap-2.5 px-3 py-2.5'"
         :title="settings.sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'"
       >

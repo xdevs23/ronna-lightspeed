@@ -81,39 +81,39 @@ onBeforeUnmount(() => {
       <div v-if="!showModelPicker" class="p-1.5 space-y-0.5">
         <ActionButton
           @click="onDuplicate"
-          class="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-left hover:bg-surface-hover transition-colors duration-150"
+          class="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-left hover:bg-hover-on-surface transition-colors duration-150"
         >
-          <Copy class="w-4 h-4 shrink-0 text-text-muted" />
+          <Copy class="w-4 h-4 shrink-0 text-on-surface-raised-muted" />
           <div class="min-w-0">
-            <span class="block text-[13px] font-medium text-text-primary">Duplicate thread</span>
-            <span class="block text-[10px] text-text-muted">Continue from this point</span>
+            <span class="block text-[13px] font-medium text-on-surface-raised">Duplicate thread</span>
+            <span class="block text-[10px] text-on-surface-raised-muted">Continue from this point</span>
           </div>
         </ActionButton>
 
         <ActionButton
           @click="onSelectModel"
-          class="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-left hover:bg-surface-hover transition-colors duration-150"
+          class="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-left hover:bg-hover-on-surface transition-colors duration-150"
         >
-          <RefreshCw class="w-4 h-4 shrink-0 text-text-muted" />
+          <RefreshCw class="w-4 h-4 shrink-0 text-on-surface-raised-muted" />
           <div class="min-w-0">
-            <span class="block text-[13px] font-medium text-text-primary">Switch model</span>
-            <span class="block text-[10px] text-text-muted">Try a different model</span>
+            <span class="block text-[13px] font-medium text-on-surface-raised">Switch model</span>
+            <span class="block text-[10px] text-on-surface-raised-muted">Try a different model</span>
           </div>
         </ActionButton>
 
         <ActionButton
           @click="onNewThread"
-          class="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-left hover:bg-surface-hover transition-colors duration-150"
+          class="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-left hover:bg-hover-on-surface transition-colors duration-150"
         >
-          <Plus class="w-4 h-4 shrink-0 text-text-muted" />
+          <Plus class="w-4 h-4 shrink-0 text-on-surface-raised-muted" />
           <div class="min-w-0">
-            <span class="block text-[13px] font-medium text-text-primary">New thread</span>
-            <span class="block text-[10px] text-text-muted">Start fresh with this message</span>
+            <span class="block text-[13px] font-medium text-on-surface-raised">New thread</span>
+            <span class="block text-[10px] text-on-surface-raised-muted">Start fresh with this message</span>
           </div>
         </ActionButton>
 
         <div v-if="shiftHeld" class="px-3 pt-1">
-          <span class="text-[10px] text-ronna-500 font-medium">Shift held — fork in background</span>
+          <span class="text-[10px] text-accent font-medium">Shift held — fork in background</span>
         </div>
       </div>
 
@@ -122,11 +122,11 @@ onBeforeUnmount(() => {
         <div class="flex items-center gap-2 px-2 pt-2 pb-1">
           <ActionButton
             @click="showModelPicker = false"
-            class="w-6 h-6 rounded-lg flex items-center justify-center text-text-muted hover:text-text-secondary hover:bg-surface-hover transition-all duration-150"
+            class="w-6 h-6 rounded-lg flex items-center justify-center text-on-surface-raised-muted hover:text-on-surface-raised-secondary hover:bg-hover-on-surface transition-all duration-150"
           >
             <ChevronLeft class="w-3.5 h-3.5" />
           </ActionButton>
-          <span class="text-[12px] font-medium text-text-secondary">Switch model</span>
+          <span class="text-[12px] font-medium text-on-surface-raised-secondary">Switch model</span>
         </div>
 
         <div class="px-2 pb-1">

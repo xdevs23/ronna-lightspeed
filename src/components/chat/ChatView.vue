@@ -258,12 +258,12 @@ async function retryToolCallById(toolCallId: string) {
         class="flex flex-col items-center justify-center h-full px-6"
       >
         <div class="w-14 h-14 rounded-2xl bg-bg flex items-center justify-center mb-5">
-          <Sparkles class="w-7 h-7 text-ronna-500" />
+          <Sparkles class="w-7 h-7 text-accent" />
         </div>
-        <h2 class="text-lg font-semibold text-text-primary tracking-tight mb-2">
+        <h2 class="text-lg font-semibold text-on-bg tracking-tight mb-2">
           New conversation
         </h2>
-        <p class="text-sm text-text-muted text-center max-w-xs leading-relaxed">
+        <p class="text-sm text-on-bg-muted text-center max-w-xs leading-relaxed">
           Type a message below to start chatting.
         </p>
       </div>
@@ -308,7 +308,7 @@ async function retryToolCallById(toolCallId: string) {
             <!-- Normal message bubble -->
             <div
               v-else
-              class="max-w-[80%] px-4 py-3 rounded-2xl rounded-br-md bg-ronna-600 text-white text-sm leading-relaxed whitespace-pre-wrap"
+              class="max-w-[80%] px-4 py-3 rounded-2xl rounded-br-md bg-bg ring-2 ring-border text-on-bg text-sm leading-relaxed whitespace-pre-wrap"
             >
               {{ groupText(group.blocks) }}
             </div>
@@ -318,7 +318,7 @@ async function retryToolCallById(toolCallId: string) {
               <!-- Branch indicator -->
               <div
                 v-if="activeBranchPoints.has(groupAnchor(group.blocks))"
-                class="flex items-center gap-1 text-text-muted"
+                class="flex items-center gap-1 text-on-bg-muted"
               >
                 <GitBranch class="w-3 h-3" />
                 <span class="text-[10px] tabular-nums">{{ activeBranchPoints.get(groupAnchor(group.blocks)) }}</span>
@@ -343,7 +343,7 @@ async function retryToolCallById(toolCallId: string) {
           </div>
 
           <!-- Roleless group (status blocks) -->
-          <div v-else-if="!group.role" class="flex items-center gap-2 text-text-muted text-[11px]">
+          <div v-else-if="!group.role" class="flex items-center gap-2 text-on-bg-muted text-[11px]">
             <template v-for="block in group.blocks" :key="block.id">
               <div v-if="block.type === 'status' && block.status === 'interrupted'" class="flex items-center gap-1.5">
                 <OctagonX class="w-3 h-3" />
@@ -418,7 +418,7 @@ async function retryToolCallById(toolCallId: string) {
             <!-- Branch indicator for assistant groups -->
             <div
               v-if="activeBranchPoints.has(groupAnchor(group.blocks))"
-              class="flex items-center gap-1 text-text-muted"
+              class="flex items-center gap-1 text-on-bg-muted"
             >
               <GitBranch class="w-3 h-3" />
               <span class="text-[10px] tabular-nums">{{ activeBranchPoints.get(groupAnchor(group.blocks)) }}</span>
@@ -432,13 +432,13 @@ async function retryToolCallById(toolCallId: string) {
             <span
               v-for="i in 3"
               :key="i"
-              class="thinking-dot w-1.5 h-1.5 rounded-full bg-ronna-400"
+              class="thinking-dot w-1.5 h-1.5 rounded-full bg-accent"
               :style="{ animationDelay: `${(i - 1) * 200}ms` }"
             />
           </div>
           <div class="flex flex-col">
-            <span class="text-xs text-text-muted">{{ statusLabel }}</span>
-            <span v-if="statusSubtitle" class="text-[10px] text-text-muted/60">{{ statusSubtitle }}</span>
+            <span class="text-xs text-on-bg-muted">{{ statusLabel }}</span>
+            <span v-if="statusSubtitle" class="text-[10px] text-on-bg-muted/60">{{ statusSubtitle }}</span>
           </div>
         </div>
       </div>
@@ -456,7 +456,7 @@ async function retryToolCallById(toolCallId: string) {
       <button
         v-if="!isAtBottom"
         @click="resume"
-        class="absolute bottom-3 left-1/2 -translate-x-1/2 z-10 w-8 h-8 rounded-full bg-surface-raised ring-1 ring-border shadow-lg flex items-center justify-center text-text-secondary hover:text-text-primary hover:bg-surface-hover transition-colors duration-150 cursor-pointer"
+        class="absolute bottom-3 left-1/2 -translate-x-1/2 z-10 w-8 h-8 rounded-full bg-surface-raised ring-1 ring-border shadow-lg flex items-center justify-center text-on-bg-secondary hover:text-on-bg hover:bg-hover-on-bg transition-colors duration-150 cursor-pointer"
       >
         <ArrowDown class="w-4 h-4" />
       </button>
@@ -464,7 +464,7 @@ async function retryToolCallById(toolCallId: string) {
     </div>
 
     <!-- Error -->
-    <div v-if="activeError" class="mx-6 mb-2 flex items-center gap-2 px-3 py-2 rounded-xl bg-danger-subtle text-danger text-xs">
+    <div v-if="activeError" class="mx-6 mb-2 flex items-center gap-2 px-3 py-2 rounded-xl bg-error-subtle text-error text-xs">
       <AlertCircle class="w-3.5 h-3.5 shrink-0" />
       <span class="truncate">{{ activeError }}</span>
     </div>

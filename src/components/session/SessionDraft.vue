@@ -115,15 +115,15 @@ async function submit() {
             class="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl text-xs font-mono transition-all duration-150"
             :class="[
               branch
-                ? 'bg-bg ring-1 ring-border text-text-secondary hover:ring-border-hover'
-                : 'bg-bg/50 text-text-muted opacity-50'
+                ? 'bg-bg ring-1 ring-border text-on-bg-secondary hover:ring-outline'
+                : 'bg-bg/50 text-on-bg-muted opacity-50'
             ]"
           >
             <GitBranch class="w-3 h-3" />
             <span>{{ branch || 'No branches' }}</span>
             <ChevronDown
               v-if="branches.length > 0"
-              class="w-3 h-3 text-text-muted transition-transform duration-200"
+              class="w-3 h-3 text-on-bg-muted transition-transform duration-200"
               :class="branchOpen ? 'rotate-180' : ''"
             />
           </ActionButton>
@@ -140,15 +140,15 @@ async function submit() {
                 class="w-full flex items-center justify-between gap-3 px-4 py-2.5 text-left transition-colors duration-100"
                 :class="branch === b ? 'bg-bg' : 'hover:bg-bg/50'"
               >
-                <span class="text-sm font-mono text-text-primary truncate">{{ b }}</span>
-                <Check v-if="branch === b" class="w-4 h-4 shrink-0 text-ronna-500" />
+                <span class="text-sm font-mono text-on-surface-raised truncate">{{ b }}</span>
+                <Check v-if="branch === b" class="w-4 h-4 shrink-0 text-accent" />
               </ActionButton>
             </div>
           </PopoverTransition>
         </div>
 
         <!-- Loading branches -->
-        <div v-else-if="loadingBranches" class="flex items-center gap-2 text-text-muted">
+        <div v-else-if="loadingBranches" class="flex items-center gap-2 text-on-bg-muted">
           <Loader2 class="w-3.5 h-3.5 animate-spin" />
           <span class="text-xs">Loading branches...</span>
         </div>
@@ -156,20 +156,20 @@ async function submit() {
 
       <!-- Input -->
       <div
-        class="relative rounded-2xl bg-bg ring-1 ring-border transition-all duration-150 focus-within:ring-ronna-500/50 focus-within:shadow-sm"
+        class="relative rounded-2xl bg-bg ring-1 ring-border transition-all duration-150 focus-within:ring-accent/50 focus-within:shadow-sm"
       >
         <textarea
           v-model="prompt"
           @keydown="handleKeydown"
           placeholder="Describe what you'd like to work on..."
           rows="3"
-          class="w-full resize-none bg-transparent px-4 pt-4 pb-12 text-sm text-text-primary placeholder:text-text-muted/60 focus:outline-none"
+          class="w-full resize-none bg-transparent px-4 pt-4 pb-12 text-sm text-on-bg placeholder:text-on-bg-muted/60 focus:outline-none"
         />
         <div class="absolute bottom-3 right-3">
           <ActionButton
             @click="submit"
             :disabled="!canSubmit || starting"
-            class="flex items-center justify-center w-8 h-8 rounded-xl bg-ronna-600 text-white hover:bg-ronna-700 disabled:opacity-30 transition-all duration-150"
+            class="flex items-center justify-center w-8 h-8 rounded-xl bg-accent text-on-accent hover:bg-accent-hover disabled:opacity-30 transition-all duration-150"
           >
             <Loader2 v-if="starting" class="w-4 h-4 animate-spin" />
             <ArrowUp v-else class="w-4 h-4" />
@@ -178,7 +178,7 @@ async function submit() {
       </div>
 
       <!-- Error -->
-      <p v-if="error" class="text-xs text-danger px-1">{{ error }}</p>
+      <p v-if="error" class="text-xs text-error px-1">{{ error }}</p>
     </div>
   </div>
 </template>

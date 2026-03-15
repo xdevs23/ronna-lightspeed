@@ -22,13 +22,13 @@ const emit = defineEmits<{
 <template>
   <ModalTransition :open="open" @close="emit('cancel')">
     <div class="relative w-full max-w-sm rounded-3xl bg-surface-raised shadow-2xl ring-1 ring-border p-6 space-y-4">
-      <h2 class="text-base font-semibold text-text-primary">{{ title }}</h2>
-      <p class="text-sm text-text-secondary leading-relaxed">{{ message }}</p>
+      <h2 class="text-base font-semibold text-on-surface-raised">{{ title }}</h2>
+      <p class="text-sm text-on-surface-raised-secondary leading-relaxed">{{ message }}</p>
 
       <div class="flex items-center justify-end gap-2 pt-1">
         <ActionButton
           @click="emit('cancel')"
-          class="px-4 py-2 rounded-xl text-sm font-medium text-text-muted hover:text-text-secondary transition-colors duration-150"
+          class="px-4 py-2 rounded-xl text-sm font-medium text-on-surface-raised-muted hover:text-on-surface-raised-secondary transition-colors duration-150"
         >
           Cancel
         </ActionButton>
@@ -36,8 +36,8 @@ const emit = defineEmits<{
           @click="emit('confirm')"
           class="px-5 py-2 rounded-xl text-sm font-medium transition-all duration-150"
           :class="variant === 'danger'
-            ? 'bg-danger text-white hover:bg-danger-hover'
-            : 'bg-ronna-600 text-white hover:bg-ronna-700'"
+            ? 'bg-error text-on-accent hover:bg-error-hover'
+            : 'bg-accent text-on-accent hover:bg-accent-hover'"
         >
           {{ confirmLabel }}
         </ActionButton>

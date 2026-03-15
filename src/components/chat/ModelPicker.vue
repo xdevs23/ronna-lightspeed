@@ -149,15 +149,15 @@ onMounted(() => {
         locked
           ? 'cursor-default'
           : open
-            ? 'bg-surface-hover ring-1 ring-border cursor-pointer'
-            : 'hover:bg-surface-hover cursor-pointer',
+            ? 'bg-hover-on-surface ring-1 ring-border cursor-pointer'
+            : 'hover:bg-hover-on-surface cursor-pointer',
         phase === 'model_missing' && 'opacity-50',
       ]"
     >
       <!-- Phase: loading — spinner only, no label -->
       <Loader2
         v-if="phase === 'loading'"
-        class="w-3 h-3 text-text-muted animate-spin"
+        class="w-3 h-3 text-on-surface-raised-muted animate-spin"
       />
 
       <!-- All other phases: show label + trailing icon -->
@@ -165,30 +165,30 @@ onMounted(() => {
         <span
           v-if="triggerLabel.vendor"
           class="shrink-0 inline-flex items-center px-1.5 py-0.5 rounded-md text-[9px] font-semibold tracking-tight leading-none uppercase"
-          :class="locked ? 'bg-text-muted/10 text-text-muted' : 'bg-ronna-500/10 text-ronna-600'"
+          :class="locked ? 'bg-on-surface-raised-muted/10 text-on-surface-raised-muted' : 'bg-accent/10 text-accent'"
         >{{ triggerLabel.vendor }}</span>
 
-        <span class="text-[12px] font-medium text-text-primary truncate">
+        <span class="text-[12px] font-medium text-on-surface-raised truncate">
           {{ triggerLabel.name }}
         </span>
 
         <span
           v-if="triggerLabel.provider"
-          class="text-[10px] text-text-muted truncate hidden sm:inline"
+          class="text-[10px] text-on-surface-raised-muted truncate hidden sm:inline"
         >{{ triggerLabel.provider }}</span>
 
         <AlertTriangle
           v-if="phase === 'error'"
-          class="w-3 h-3 text-danger ml-0.5 shrink-0"
+          class="w-3 h-3 text-error ml-0.5 shrink-0"
         />
         <Loader2
           v-else-if="phase === 'pending'"
-          class="w-3 h-3 text-text-muted animate-spin ml-0.5 shrink-0"
+          class="w-3 h-3 text-on-surface-raised-muted animate-spin ml-0.5 shrink-0"
         />
-        <Lock v-else-if="locked && !open" class="w-2.5 h-2.5 text-text-muted/50 ml-0.5 shrink-0" />
+        <Lock v-else-if="locked && !open" class="w-2.5 h-2.5 text-on-surface-raised-muted/50 ml-0.5 shrink-0" />
         <ChevronDown
           v-else
-          class="w-3 h-3 text-text-muted transition-transform duration-200 ml-0.5 shrink-0"
+          class="w-3 h-3 text-on-surface-raised-muted transition-transform duration-200 ml-0.5 shrink-0"
           :class="open && 'rotate-180'"
         />
       </template>
@@ -210,14 +210,14 @@ onMounted(() => {
         <!-- Search -->
         <div class="shrink-0" :class="inline ? 'pb-1 border-b border-border-subtle' : 'p-2 pb-1'">
           <div class="relative">
-            <Search class="absolute left-3 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-text-muted pointer-events-none" />
+            <Search class="absolute left-3 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-on-surface-raised-muted pointer-events-none" />
             <input
               ref="searchEl"
               v-model="search"
               type="text"
               placeholder="Search models..."
-              class="w-full pl-8 pr-3 py-2 rounded-xl text-[12px] bg-transparent text-text-primary placeholder-text-muted outline-none transition-shadow duration-150"
-              :class="!inline && 'bg-bg ring-1 ring-border-subtle focus:ring-ronna-500/40'"
+              class="w-full pl-8 pr-3 py-2 rounded-xl text-[12px] bg-transparent text-on-surface-raised placeholder-on-surface-raised-muted outline-none transition-shadow duration-150"
+              :class="!inline && 'bg-bg ring-1 ring-border-subtle focus:ring-accent/40'"
             />
           </div>
         </div>
@@ -229,7 +229,7 @@ onMounted(() => {
           <template v-if="hasSearch">
             <!-- Top Picks -->
             <div v-if="topPicks.length > 0" class="px-2 pt-1">
-              <p class="sticky top-0 z-10 px-2 py-1 text-[10px] font-medium text-text-muted uppercase tracking-widest" :class="inline ? 'bg-surface-raised' : 'bg-surface-raised'">
+              <p class="sticky top-0 z-10 px-2 py-1 text-[10px] font-medium text-on-surface-raised-muted uppercase tracking-widest" :class="inline ? 'bg-surface-raised' : 'bg-surface-raised'">
                 <TrendingUp class="w-3 h-3 inline-block mr-1 -mt-px" />Top Picks
               </p>
               <div class="space-y-0.5">
@@ -249,7 +249,7 @@ onMounted(() => {
 
             <!-- Filtered results -->
             <div class="px-2 pb-2">
-              <p class="sticky top-0 z-10 bg-surface-raised px-2 py-1 text-[10px] font-medium text-text-muted uppercase tracking-widest">
+              <p class="sticky top-0 z-10 bg-surface-raised px-2 py-1 text-[10px] font-medium text-on-surface-raised-muted uppercase tracking-widest">
                 <Layers class="w-3 h-3 inline-block mr-1 -mt-px" />Results
               </p>
               <VirtualList v-if="filtered.length > 0" :items="filtered" :item-height="30">
@@ -259,7 +259,7 @@ onMounted(() => {
               </VirtualList>
 
               <div v-if="filtered.length === 0" class="py-4 text-center">
-                <p class="text-[11px] text-text-muted">No models match "{{ search }}"</p>
+                <p class="text-[11px] text-on-surface-raised-muted">No models match "{{ search }}"</p>
               </div>
             </div>
           </template>
@@ -268,7 +268,7 @@ onMounted(() => {
           <template v-else>
             <!-- Recents -->
             <div v-if="recents.length > 0" class="px-2 pt-1">
-              <p class="sticky top-0 z-10 bg-surface-raised px-2 py-1 text-[10px] font-medium text-text-muted uppercase tracking-widest">
+              <p class="sticky top-0 z-10 bg-surface-raised px-2 py-1 text-[10px] font-medium text-on-surface-raised-muted uppercase tracking-widest">
                 <Clock class="w-3 h-3 inline-block mr-1 -mt-px" />Recents
               </p>
               <div class="space-y-0.5">
@@ -287,14 +287,14 @@ onMounted(() => {
 
             <!-- All Models -->
             <div class="px-2 pb-2">
-              <p class="sticky top-0 z-10 bg-surface-raised px-2 py-1 text-[10px] font-medium text-text-muted uppercase tracking-widest">
+              <p class="sticky top-0 z-10 bg-surface-raised px-2 py-1 text-[10px] font-medium text-on-surface-raised-muted uppercase tracking-widest">
                 <Layers class="w-3 h-3 inline-block mr-1 -mt-px" />All Models
               </p>
 
               <!-- Loading badge -->
               <div v-if="catalog.loadingCount > 0" class="flex items-center gap-1.5 px-2 py-1.5">
-                <Loader2 class="w-3 h-3 animate-spin text-text-muted" />
-                <span class="text-[10px] text-text-muted">
+                <Loader2 class="w-3 h-3 animate-spin text-on-surface-raised-muted" />
+                <span class="text-[10px] text-on-surface-raised-muted">
                   Loading {{ catalog.loadingCount }} provider{{ catalog.loadingCount > 1 ? 's' : '' }}…
                 </span>
               </div>
@@ -307,8 +307,8 @@ onMounted(() => {
               </VirtualList>
 
               <div v-else-if="catalog.loadingCount === 0" class="py-6 text-center">
-                <p class="text-[11px] text-text-muted">No providers configured</p>
-                <p class="text-[10px] text-text-muted mt-0.5">Add one in Settings</p>
+                <p class="text-[11px] text-on-surface-raised-muted">No providers configured</p>
+                <p class="text-[10px] text-on-surface-raised-muted mt-0.5">Add one in Settings</p>
               </div>
             </div>
           </template>

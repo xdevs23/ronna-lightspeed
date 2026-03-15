@@ -180,22 +180,22 @@ async function removeProvider(id: string) {
         v-for="instance in instances"
         :key="instance.id"
         @click="editProvider(instance)"
-        class="group flex items-center gap-4 px-4 py-3.5 rounded-2xl cursor-pointer transition-all duration-150 bg-bg hover:bg-surface-hover"
+        class="group flex items-center gap-4 px-4 py-3.5 rounded-2xl cursor-pointer transition-all duration-150 bg-bg hover:bg-hover-on-surface"
       >
         <div class="flex-1 min-w-0">
           <div class="flex items-center gap-2.5">
-            <span class="text-sm font-medium text-text-primary">{{ instance.name }}</span>
-            <span class="px-2 py-0.5 rounded-lg text-[11px] font-medium text-text-muted bg-border-subtle">
+            <span class="text-sm font-medium text-on-surface-raised">{{ instance.name }}</span>
+            <span class="px-2 py-0.5 rounded-lg text-[11px] font-medium text-on-surface-raised-muted bg-border-subtle">
               {{ vendorLabel(instance.type) }}
             </span>
           </div>
-          <p v-if="instance.subtitle" class="text-xs text-text-muted mt-0.5 truncate font-mono">
+          <p v-if="instance.subtitle" class="text-xs text-on-surface-raised-muted mt-0.5 truncate font-mono">
             {{ instance.subtitle }}
           </p>
         </div>
         <ActionButton
           @click.stop="removeProvider(instance.id)"
-          class="shrink-0 flex items-center justify-center w-7 h-7 rounded-lg opacity-0 group-hover:opacity-100 text-text-muted hover:text-danger transition-all duration-150"
+          class="shrink-0 flex items-center justify-center w-7 h-7 rounded-lg opacity-0 group-hover:opacity-100 text-on-surface-raised-muted hover:text-error transition-all duration-150"
         >
           <Trash2 class="w-4 h-4" />
         </ActionButton>
@@ -205,13 +205,13 @@ async function removeProvider(id: string) {
     <!-- Empty state -->
     <div v-if="instances.length === 0 && !editing" class="flex flex-col items-center py-16">
       <div class="w-12 h-12 rounded-2xl bg-bg flex items-center justify-center mb-4">
-        <Server class="w-6 h-6 text-text-muted" />
+        <Server class="w-6 h-6 text-on-surface-raised-muted" />
       </div>
-      <p class="text-sm font-medium text-text-secondary mb-1">No providers configured</p>
-      <p class="text-xs text-text-muted mb-6">Add an API provider to start using models</p>
+      <p class="text-sm font-medium text-on-surface-raised-secondary mb-1">No providers configured</p>
+      <p class="text-xs text-on-surface-raised-muted mb-6">Add an API provider to start using models</p>
       <ActionButton
         @click="addProvider"
-        class="flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-medium bg-ronna-600 text-white hover:bg-ronna-700 transition-colors duration-150"
+        class="flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-medium bg-accent text-white hover:bg-accent-hover transition-colors duration-150"
       >
         <Plus class="w-4 h-4" />
         Add provider
@@ -222,7 +222,7 @@ async function removeProvider(id: string) {
     <ActionButton
       v-if="instances.length > 0 && !editing"
       @click="addProvider"
-      class="flex items-center gap-2 px-4 py-2.5 rounded-xl text-sm font-medium text-text-muted hover:text-text-secondary hover:bg-bg transition-all duration-150"
+      class="flex items-center gap-2 px-4 py-2.5 rounded-xl text-sm font-medium text-on-surface-raised-muted hover:text-on-surface-raised-secondary hover:bg-bg transition-all duration-150"
     >
       <Plus class="w-4 h-4" />
       Add provider
@@ -233,12 +233,12 @@ async function removeProvider(id: string) {
       <div v-if="editing" class="relative w-full max-w-md rounded-3xl bg-surface-raised shadow-2xl ring-1 ring-border p-6 space-y-5">
         <!-- Header -->
         <div class="flex items-center justify-between">
-          <h2 class="text-lg font-semibold text-text-primary">
+          <h2 class="text-lg font-semibold text-on-surface-raised">
             {{ isNew ? 'New Provider' : 'Edit Provider' }}
           </h2>
           <ActionButton
             @click="cancelEdit"
-            class="flex items-center justify-center w-7 h-7 rounded-[10px] text-text-muted hover:text-text-secondary bg-bg hover:bg-surface-hover transition-all duration-150"
+            class="flex items-center justify-center w-7 h-7 rounded-[10px] text-on-surface-raised-muted hover:text-on-surface-raised-secondary bg-bg hover:bg-hover-on-surface transition-all duration-150"
           >
             <X class="w-3.5 h-3.5" />
           </ActionButton>
@@ -247,19 +247,19 @@ async function removeProvider(id: string) {
         <div class="space-y-4">
           <!-- Vendor selector (new mode) -->
           <div v-if="isNew" class="relative">
-            <label class="block text-[11px] font-medium text-text-muted uppercase tracking-wider mb-1.5">Vendor</label>
+            <label class="block text-[11px] font-medium text-on-surface-raised-muted uppercase tracking-wider mb-1.5">Vendor</label>
             <ActionButton
               @click="vendorOpen = !vendorOpen"
-              class="w-full flex items-center justify-between px-4 py-3 rounded-xl bg-bg hover:bg-surface-hover transition-all duration-150"
+              class="w-full flex items-center justify-between px-4 py-3 rounded-xl bg-bg hover:bg-hover-on-surface transition-all duration-150"
             >
               <div class="text-left">
-                <span class="block text-sm font-medium text-text-primary">{{ vendorLabel(editing.type) }}</span>
-                <span class="block text-xs text-text-muted mt-0.5">
+                <span class="block text-sm font-medium text-on-surface-raised">{{ vendorLabel(editing.type) }}</span>
+                <span class="block text-xs text-on-surface-raised-muted mt-0.5">
                   {{ PROVIDER_VENDORS.find(p => p.id === editing?.type)?.description }}
                 </span>
               </div>
               <ChevronDown
-                class="w-4 h-4 shrink-0 text-text-muted transition-transform duration-150"
+                class="w-4 h-4 shrink-0 text-on-surface-raised-muted transition-transform duration-150"
                 :class="vendorOpen ? 'rotate-180' : ''"
               />
             </ActionButton>
@@ -274,10 +274,10 @@ async function removeProvider(id: string) {
                   :class="editing.type === pt.id ? 'bg-bg' : 'hover:bg-bg/50'"
                 >
                   <div class="flex-1 min-w-0">
-                    <span class="block text-sm font-medium text-text-primary">{{ pt.label }}</span>
-                    <span class="block text-xs text-text-muted mt-0.5">{{ pt.description }}</span>
+                    <span class="block text-sm font-medium text-on-surface-raised">{{ pt.label }}</span>
+                    <span class="block text-xs text-on-surface-raised-muted mt-0.5">{{ pt.description }}</span>
                   </div>
-                  <Check v-if="editing.type === pt.id" class="w-4 h-4 shrink-0 text-ronna-500" />
+                  <Check v-if="editing.type === pt.id" class="w-4 h-4 shrink-0 text-accent" />
                 </ActionButton>
               </div>
             </PopoverTransition>
@@ -285,20 +285,20 @@ async function removeProvider(id: string) {
 
           <!-- Vendor badge (edit mode — type is fixed) -->
           <div v-else>
-            <label class="block text-[11px] font-medium text-text-muted uppercase tracking-wider mb-1.5">Vendor</label>
+            <label class="block text-[11px] font-medium text-on-surface-raised-muted uppercase tracking-wider mb-1.5">Vendor</label>
             <div class="px-4 py-3 rounded-xl bg-bg">
-              <span class="text-sm font-medium text-text-primary">{{ vendorLabel(editing.type) }}</span>
+              <span class="text-sm font-medium text-on-surface-raised">{{ vendorLabel(editing.type) }}</span>
             </div>
           </div>
 
           <!-- Name -->
           <div>
-            <label class="block text-[11px] font-medium text-text-muted uppercase tracking-wider mb-1.5">Name</label>
+            <label class="block text-[11px] font-medium text-on-surface-raised-muted uppercase tracking-wider mb-1.5">Name</label>
             <input
               v-model="editing.name"
               type="text"
               :placeholder="vendorLabel(editing.type) + ' Production'"
-              class="w-full px-3.5 py-2.5 rounded-xl text-sm bg-bg text-text-primary placeholder-text-muted outline-none focus:ring-2 focus:ring-ronna-500/30 transition-shadow duration-150"
+              class="w-full px-3.5 py-2.5 rounded-xl text-sm bg-bg text-on-surface-raised placeholder-on-surface-raised-muted outline-none focus:ring-2 focus:ring-accent/30 transition-shadow duration-150"
             />
           </div>
 
@@ -320,7 +320,7 @@ async function removeProvider(id: string) {
             <div class="flex items-center gap-2">
               <div
                 v-if="preflightRunning"
-                class="w-3.5 h-3.5 border-2 border-ronna-500 border-t-transparent rounded-full animate-spin shrink-0"
+                class="w-3.5 h-3.5 border-2 border-accent border-t-transparent rounded-full animate-spin shrink-0"
               />
               <span
                 v-if="preflightDone === 'success'"
@@ -328,15 +328,15 @@ async function removeProvider(id: string) {
               />
               <span
                 v-if="preflightDone === 'error'"
-                class="w-2 h-2 rounded-full bg-danger shrink-0"
+                class="w-2 h-2 rounded-full bg-error shrink-0"
               />
-              <span class="text-[11px] font-medium text-text-muted uppercase tracking-wider">
+              <span class="text-[11px] font-medium text-on-surface-raised-muted uppercase tracking-wider">
                 {{ preflightRunning ? 'Building' : preflightDone === 'success' ? 'Complete' : 'Failed' }}
               </span>
             </div>
             <div
               ref="logContainer"
-              class="max-h-40 overflow-y-auto rounded-xl bg-bg px-4 py-3 font-mono text-[11px] leading-relaxed text-text-secondary"
+              class="max-h-40 overflow-y-auto rounded-xl bg-bg px-4 py-3 font-mono text-[11px] leading-relaxed text-on-surface-raised-secondary"
             >
               <div v-for="(line, i) in preflightLog" :key="i">{{ line }}</div>
             </div>
@@ -348,7 +348,7 @@ async function removeProvider(id: string) {
           <template v-if="preflightDone">
             <ActionButton
               @click="closeModal"
-              class="px-5 py-2 rounded-xl text-sm font-medium bg-ronna-600 text-white hover:bg-ronna-700 transition-all duration-150"
+              class="px-5 py-2 rounded-xl text-sm font-medium bg-accent text-white hover:bg-accent-hover transition-all duration-150"
             >
               {{ preflightDone === 'success' ? 'Done' : 'Close' }}
             </ActionButton>
@@ -357,14 +357,14 @@ async function removeProvider(id: string) {
             <ActionButton
               @click="cancelEdit"
               :disabled="preflightRunning"
-              class="px-4 py-2 rounded-xl text-sm font-medium text-text-muted hover:text-text-secondary disabled:opacity-30 transition-colors duration-150"
+              class="px-4 py-2 rounded-xl text-sm font-medium text-on-surface-raised-muted hover:text-on-surface-raised-secondary disabled:opacity-30 transition-colors duration-150"
             >
               Cancel
             </ActionButton>
             <ActionButton
               @click="saveEdit"
               :disabled="!canSave"
-              class="flex items-center gap-2 px-5 py-2 rounded-xl text-sm font-medium bg-ronna-600 text-white hover:bg-ronna-700 disabled:opacity-30 transition-all duration-150"
+              class="flex items-center gap-2 px-5 py-2 rounded-xl text-sm font-medium bg-accent text-white hover:bg-accent-hover disabled:opacity-30 transition-all duration-150"
             >
               <div v-if="saving" class="w-3.5 h-3.5 border-2 border-white border-t-transparent rounded-full animate-spin" />
               {{ saving ? 'Saving...' : preflightRunning ? 'Building...' : isNew ? 'Add' : 'Save' }}

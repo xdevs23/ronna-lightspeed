@@ -44,29 +44,29 @@ onMounted(() => {
 </script>
 
 <template>
-  <div class="max-w-[80%] rounded-2xl ring-1 ring-ronna-500/40 bg-bg overflow-hidden">
+  <div class="max-w-[80%] rounded-2xl ring-1 ring-accent/40 bg-bg overflow-hidden">
     <textarea
       ref="textareaEl"
       v-model="text"
       @keydown="onKeydown"
       @input="autoResize"
       rows="1"
-      class="w-full resize-none bg-transparent px-4 py-3 text-sm text-text-primary outline-none leading-relaxed"
+      class="w-full resize-none bg-transparent px-4 py-3 text-sm text-on-bg outline-none leading-relaxed"
     />
     <div class="flex items-center justify-end gap-1 px-2 pb-2">
-      <span v-if="shiftHeld" class="text-[10px] text-ronna-500 font-medium mr-1">
+      <span v-if="shiftHeld" class="text-[10px] text-accent font-medium mr-1">
         background
       </span>
       <ActionButton
         @click="emit('cancel')"
-        class="w-7 h-7 rounded-lg flex items-center justify-center text-text-muted hover:text-text-secondary hover:bg-surface-hover transition-all duration-150"
+        class="w-7 h-7 rounded-lg flex items-center justify-center text-on-bg-muted hover:text-on-bg-secondary hover:bg-hover-on-bg transition-all duration-150"
         title="Cancel"
       >
         <X class="w-3.5 h-3.5" />
       </ActionButton>
       <ActionButton
         @click="submit"
-        class="w-7 h-7 rounded-lg flex items-center justify-center text-ronna-500 hover:text-ronna-400 hover:bg-ronna-500/10 transition-all duration-150"
+        class="w-7 h-7 rounded-lg flex items-center justify-center text-accent hover:text-accent-hover hover:bg-accent/10 transition-all duration-150"
         title="Submit edit"
       >
         <Check class="w-3.5 h-3.5" />

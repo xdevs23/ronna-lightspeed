@@ -21,8 +21,8 @@ const sessionActivity = computed(() => {
 
 <template>
   <div class="w-56 shrink-0 overflow-y-auto border-r border-border-subtle">
-    <p class="px-4 py-3 text-[11px] font-medium text-text-muted uppercase tracking-wider">Agents</p>
-    <div v-if="sessionAgents.length === 0" class="px-4 py-6 text-sm text-text-muted">
+    <p class="px-4 py-3 text-[11px] font-medium text-on-bg-muted uppercase tracking-wider">Agents</p>
+    <div v-if="sessionAgents.length === 0" class="px-4 py-6 text-sm text-on-bg-muted">
       Waiting for agents...
     </div>
     <AgentPanel

@@ -94,12 +94,12 @@ const authIndicator = computed(() => {
   <div class="space-y-5">
     <!-- Source selector -->
     <div>
-      <label class="block text-[11px] font-medium text-text-muted uppercase tracking-wider mb-2">CLI Source</label>
+      <label class="block text-[11px] font-medium text-on-surface-raised-muted uppercase tracking-wider mb-2">CLI Source</label>
 
       <!-- Loading state -->
       <div v-if="probing" class="flex items-center justify-center gap-2 py-6">
-        <Loader2 class="w-4 h-4 text-text-muted animate-spin" />
-        <span class="text-xs text-text-muted">Detecting environment...</span>
+        <Loader2 class="w-4 h-4 text-on-surface-raised-muted animate-spin" />
+        <span class="text-xs text-on-surface-raised-muted">Detecting environment...</span>
       </div>
 
       <!-- Source cards -->
@@ -115,10 +115,10 @@ const authIndicator = computed(() => {
               ? 'opacity-30 cursor-not-allowed'
               : 'cursor-pointer',
             modelValue.source === opt.id && !isDisabled(opt.id)
-              ? 'bg-ronna-500/10 ring-2 ring-ronna-500/30 text-ronna-600 dark:text-ronna-400'
+              ? 'bg-accent/10 ring-2 ring-accent/30 text-accent'
               : !isDisabled(opt.id)
-                ? 'bg-bg hover:bg-surface-hover text-text-muted hover:text-text-secondary'
-                : 'bg-bg text-text-muted'
+                ? 'bg-bg hover:bg-hover-on-surface text-on-surface-raised-muted hover:text-on-surface-raised-secondary'
+                : 'bg-bg text-on-surface-raised-muted'
           ]"
         >
           <component :is="opt.icon" class="w-4 h-4" />
@@ -134,30 +134,30 @@ const authIndicator = computed(() => {
 
     <!-- Nix flake URL -->
     <div v-if="!probing && modelValue.source === 'nix_flake'">
-      <label class="block text-[11px] font-medium text-text-muted uppercase tracking-wider mb-1.5">Flake URL</label>
+      <label class="block text-[11px] font-medium text-on-surface-raised-muted uppercase tracking-wider mb-1.5">Flake URL</label>
       <input
         :value="modelValue.flake_url ?? ''"
         @input="update({ flake_url: ($event.target as HTMLInputElement).value || null })"
         type="text"
         placeholder="github:owner/repo or path:/local/flake"
-        class="w-full px-3.5 py-2.5 rounded-xl text-sm font-mono bg-bg text-text-primary placeholder-text-muted outline-none focus:ring-2 focus:ring-ronna-500/30 transition-shadow duration-150"
+        class="w-full px-3.5 py-2.5 rounded-xl text-sm font-mono bg-bg text-on-surface-raised placeholder-on-surface-raised-muted outline-none focus:ring-2 focus:ring-accent/30 transition-shadow duration-150"
       />
     </div>
 
     <!-- Absolute binary path -->
     <div v-if="!probing && modelValue.source === 'absolute_path'">
-      <label class="block text-[11px] font-medium text-text-muted uppercase tracking-wider mb-1.5">Binary Path</label>
+      <label class="block text-[11px] font-medium text-on-surface-raised-muted uppercase tracking-wider mb-1.5">Binary Path</label>
       <div class="flex gap-2">
         <input
           :value="modelValue.binary_path ?? ''"
           @input="update({ binary_path: ($event.target as HTMLInputElement).value || null })"
           type="text"
           placeholder="/usr/local/bin/claude"
-          class="flex-1 px-3.5 py-2.5 rounded-xl text-sm font-mono bg-bg text-text-primary placeholder-text-muted outline-none focus:ring-2 focus:ring-ronna-500/30 transition-shadow duration-150"
+          class="flex-1 px-3.5 py-2.5 rounded-xl text-sm font-mono bg-bg text-on-surface-raised placeholder-on-surface-raised-muted outline-none focus:ring-2 focus:ring-accent/30 transition-shadow duration-150"
         />
         <button
           @click="browseBinary"
-          class="shrink-0 px-3 py-2.5 rounded-xl bg-bg hover:bg-surface-hover text-text-muted hover:text-text-secondary transition-all duration-150 cursor-pointer"
+          class="shrink-0 px-3 py-2.5 rounded-xl bg-bg hover:bg-hover-on-surface text-on-surface-raised-muted hover:text-on-surface-raised-secondary transition-all duration-150 cursor-pointer"
         >
           <FolderOpen class="w-4 h-4" />
         </button>
@@ -177,15 +177,15 @@ const authIndicator = computed(() => {
       <!-- Subscription toggle -->
       <div class="flex items-center justify-between gap-4">
         <div>
-          <span class="block text-sm font-medium text-text-primary">Use Claude subscription</span>
-          <span class="block text-xs text-text-muted mt-0.5">Authenticate with your existing plan</span>
+          <span class="block text-sm font-medium text-on-surface-raised">Use Claude subscription</span>
+          <span class="block text-xs text-on-surface-raised-muted mt-0.5">Authenticate with your existing plan</span>
         </div>
         <button
           @click="update({ use_subscription: !modelValue.use_subscription })"
           role="switch"
           :aria-checked="modelValue.use_subscription"
           class="relative w-9 h-5 rounded-full transition-colors duration-200 cursor-pointer shrink-0"
-          :class="modelValue.use_subscription ? 'bg-ronna-600' : 'bg-border'"
+          :class="modelValue.use_subscription ? 'bg-accent' : 'bg-border'"
         >
           <span
             class="absolute top-0.5 left-0.5 w-4 h-4 rounded-full bg-white shadow-sm transition-transform duration-200"
@@ -196,13 +196,13 @@ const authIndicator = computed(() => {
 
       <!-- API key (when not using subscription) -->
       <div v-if="!modelValue.use_subscription">
-        <label class="block text-[11px] font-medium text-text-muted uppercase tracking-wider mb-1.5">API Key</label>
+        <label class="block text-[11px] font-medium text-on-surface-raised-muted uppercase tracking-wider mb-1.5">API Key</label>
         <input
           :value="modelValue.api_key ?? ''"
           @input="update({ api_key: ($event.target as HTMLInputElement).value || null })"
           type="password"
           placeholder="sk-ant-..."
-          class="w-full px-3.5 py-2.5 rounded-xl text-sm font-mono bg-bg text-text-primary placeholder-text-muted outline-none focus:ring-2 focus:ring-ronna-500/30 transition-shadow duration-150"
+          class="w-full px-3.5 py-2.5 rounded-xl text-sm font-mono bg-bg text-on-surface-raised placeholder-on-surface-raised-muted outline-none focus:ring-2 focus:ring-accent/30 transition-shadow duration-150"
         />
       </div>
     </template>

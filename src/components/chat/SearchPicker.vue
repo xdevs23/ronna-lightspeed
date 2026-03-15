@@ -63,21 +63,21 @@ onMounted(load)
         locked
           ? 'cursor-default'
           : open
-            ? 'bg-surface-hover ring-1 ring-border cursor-pointer'
-            : 'hover:bg-surface-hover cursor-pointer',
+            ? 'bg-hover-on-surface ring-1 ring-border cursor-pointer'
+            : 'hover:bg-hover-on-surface cursor-pointer',
       ]"
     >
       <Globe
         class="w-3 h-3 shrink-0 transition-colors duration-150"
-        :class="selectedProvider && !locked ? 'text-ronna-600' : 'text-text-muted'"
+        :class="selectedProvider && !locked ? 'text-accent' : 'text-on-surface-raised-muted'"
       />
-      <span class="text-[12px] font-medium text-text-primary truncate max-w-[10rem]">
+      <span class="text-[12px] font-medium text-on-surface-raised truncate max-w-[10rem]">
         {{ triggerLabel }}
       </span>
-      <Lock v-if="locked && !open" class="w-2.5 h-2.5 text-text-muted/50 shrink-0" />
+      <Lock v-if="locked && !open" class="w-2.5 h-2.5 text-on-surface-raised-muted/50 shrink-0" />
       <ChevronDown
         v-else
-        class="w-3 h-3 text-text-muted transition-transform duration-200 shrink-0"
+        class="w-3 h-3 text-on-surface-raised-muted transition-transform duration-200 shrink-0"
         :class="open && 'rotate-180'"
       />
     </button>
@@ -94,14 +94,14 @@ onMounted(load)
             @click="select(null)"
             class="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-left transition-all duration-100"
             :class="!selected
-              ? 'bg-ronna-500/8 text-text-primary'
-              : 'text-text-secondary hover:bg-surface-hover hover:text-text-primary'"
+              ? 'bg-accent/8 text-on-surface-raised'
+              : 'text-on-surface-raised-secondary hover:bg-hover-on-surface hover:text-on-surface-raised'"
           >
-            <Globe class="w-3.5 h-3.5 text-text-muted shrink-0" />
+            <Globe class="w-3.5 h-3.5 text-on-surface-raised-muted shrink-0" />
             <span class="text-[12px] font-medium flex-1">No search</span>
             <Check
               v-if="!selected"
-              class="w-3 h-3 text-ronna-600 shrink-0"
+              class="w-3 h-3 text-accent shrink-0"
             />
           </ActionButton>
 
@@ -115,27 +115,27 @@ onMounted(load)
             @click="select(p.key)"
             class="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-left transition-all duration-100"
             :class="selected === p.key
-              ? 'bg-ronna-500/8 text-text-primary'
-              : 'text-text-secondary hover:bg-surface-hover hover:text-text-primary'"
+              ? 'bg-accent/8 text-on-surface-raised'
+              : 'text-on-surface-raised-secondary hover:bg-hover-on-surface hover:text-on-surface-raised'"
           >
             <Globe
               class="w-3.5 h-3.5 shrink-0"
-              :class="selected === p.key ? 'text-ronna-600' : 'text-text-muted'"
+              :class="selected === p.key ? 'text-accent' : 'text-on-surface-raised-muted'"
             />
             <div class="flex-1 min-w-0">
               <p class="text-[12px] font-medium truncate">{{ p.display_name }}</p>
-              <p class="text-[10px] text-text-muted truncate">{{ p.provider_type }}</p>
+              <p class="text-[10px] text-on-surface-raised-muted truncate">{{ p.provider_type }}</p>
             </div>
             <Check
               v-if="selected === p.key"
-              class="w-3 h-3 text-ronna-600 shrink-0"
+              class="w-3 h-3 text-accent shrink-0"
             />
           </ActionButton>
 
           <!-- Empty state -->
           <div v-if="providers.length === 0" class="py-3 text-center">
-            <p class="text-[11px] text-text-muted">No providers configured</p>
-            <p class="text-[10px] text-text-muted mt-0.5">Add one in Settings → Search</p>
+            <p class="text-[11px] text-on-surface-raised-muted">No providers configured</p>
+            <p class="text-[10px] text-on-surface-raised-muted mt-0.5">Add one in Settings → Search</p>
           </div>
         </div>
       </div>

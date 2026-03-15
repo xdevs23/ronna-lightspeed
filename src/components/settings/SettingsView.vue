@@ -29,10 +29,10 @@ const tabs = [
 
     <!-- Header -->
     <header class="w-full max-w-2xl flex items-center justify-between px-6 pt-2 pb-6">
-      <h1 class="text-2xl font-semibold text-text-primary tracking-tight">Settings</h1>
+      <h1 class="text-2xl font-semibold text-on-surface tracking-tight">Settings</h1>
       <ActionButton
         @click="router.push('/session')"
-        class="flex items-center justify-center w-8 h-8 rounded-[10px] text-text-muted hover:text-text-secondary bg-bg hover:bg-surface-hover transition-all duration-150"
+        class="flex items-center justify-center w-8 h-8 rounded-[10px] text-on-surface-muted hover:text-on-surface-secondary bg-bg hover:bg-hover-on-surface transition-all duration-150"
       >
         <X class="w-4 h-4" />
       </ActionButton>
@@ -48,8 +48,8 @@ const tabs = [
           class="px-4 py-1.5 rounded-[10px] text-[13px] font-medium transition-all duration-150"
           :class="[
             activeTab === tab.id
-              ? 'bg-surface text-text-primary shadow-sm'
-              : 'text-text-muted hover:text-text-secondary'
+              ? 'bg-surface text-on-surface shadow-sm'
+              : 'text-on-surface-muted hover:text-on-surface-secondary'
           ]"
         >
           {{ tab.label }}

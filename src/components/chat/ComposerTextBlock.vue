@@ -88,7 +88,7 @@ defineExpose({ focus, focusAt, cursorPosition })
       @keydown="onKeydown"
       @focus="emit('focus')"
       :placeholder="placeholder"
-      class="absolute inset-0 w-full h-full resize-none overflow-y-auto bg-transparent p-0 text-sm text-text-primary caret-current placeholder-text-muted outline-none leading-relaxed cursor-text"
+      class="absolute inset-0 w-full h-full resize-none overflow-y-auto bg-transparent p-0 text-sm text-on-surface caret-current placeholder-on-surface-muted outline-none leading-relaxed cursor-text"
     />
   </div>
 </template>

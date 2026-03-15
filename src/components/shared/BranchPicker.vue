@@ -29,11 +29,11 @@ function select(branch: string) {
   <div ref="pickerEl" class="relative">
     <ActionButton
       @click="open = !open"
-      class="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-border bg-bg text-xs font-mono font-medium text-text-secondary hover:border-border transition-colors duration-150"
+      class="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-border bg-bg text-xs font-mono font-medium text-on-bg-secondary hover:border-border transition-colors duration-150"
     >
-      <GitBranch class="w-3 h-3 text-text-muted" />
+      <GitBranch class="w-3 h-3 text-on-bg-muted" />
       {{ props.modelValue || 'Select branch' }}
-      <ChevronDown class="w-3 h-3 text-text-muted ml-1" />
+      <ChevronDown class="w-3 h-3 text-on-bg-muted ml-1" />
     </ActionButton>
 
     <PopoverTransition origin="bottom">
@@ -48,13 +48,13 @@ function select(branch: string) {
           class="w-full px-3 py-1.5 text-left text-xs font-mono transition-colors duration-100"
           :class="[
             branch === props.modelValue
-              ? 'bg-ronna-500/10 text-ronna-600'
-              : 'text-text-secondary hover:bg-bg'
+              ? 'bg-accent/10 text-accent'
+              : 'text-on-surface-raised-secondary hover:bg-bg'
           ]"
         >
           {{ branch }}
         </ActionButton>
-        <div v-if="props.branches.length === 0" class="px-3 py-3 text-xs text-text-muted text-center">
+        <div v-if="props.branches.length === 0" class="px-3 py-3 text-xs text-on-surface-raised-muted text-center">
           No branches found
         </div>
       </div>

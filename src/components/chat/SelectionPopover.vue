@@ -41,7 +41,7 @@ function onTrigger(event: MouseEvent) {
         :style="style"
         data-selection-popover
         @mousedown="onTrigger"
-        class="fixed z-50 flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-surface-raised ring-1 ring-border shadow-lg text-text-secondary hover:text-text-primary transition-colors duration-100 cursor-pointer"
+        class="fixed z-50 flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-surface-raised ring-1 ring-border shadow-lg text-on-surface-raised-secondary hover:text-on-surface-raised transition-colors duration-100 cursor-pointer"
       >
         <Quote class="w-3.5 h-3.5" />
         <span class="text-xs font-medium">Quote</span>

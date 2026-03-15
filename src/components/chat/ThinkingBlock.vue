@@ -10,7 +10,6 @@ const props = defineProps<{
 
 const expanded = ref(!props.done)
 const hovered = ref(false)
-// Track whether the user manually toggled — if so, auto-collapse is suppressed.
 const userToggled = ref(props.done)
 
 function toggle() {
@@ -42,15 +41,15 @@ watch(hovered, (isHovered) => {
       class="flex items-center gap-1.5 py-1 cursor-pointer select-none group/toggle"
     >
       <ChevronRight
-        class="w-3 h-3 text-ronna-400 transition-transform duration-200"
+        class="w-3 h-3 text-accent transition-transform duration-200"
         :class="{ 'rotate-90': expanded }"
       />
-      <span class="text-[11px] font-medium tracking-wide uppercase text-ronna-400 group-hover/toggle:text-ronna-500 transition-colors duration-150">
+      <span class="text-[11px] font-medium tracking-wide uppercase text-accent group-hover/toggle:text-accent-hover transition-colors duration-150">
         Thinking
       </span>
       <span
         v-if="!done"
-        class="thinking-pulse w-1.5 h-1.5 rounded-full bg-ronna-400"
+        class="thinking-pulse w-1.5 h-1.5 rounded-full bg-accent"
       />
     </button>
 
@@ -60,10 +59,10 @@ watch(hovered, (isHovered) => {
     >
       <div class="overflow-hidden">
         <div
-          class="pl-[18px] border-l-2 border-ronna-400/20 ml-[5px] mt-0.5 mb-1"
+          class="pl-[18px] border-l-2 border-accent/20 ml-[5px] mt-0.5 mb-1"
         >
           <div
-            class="prose text-[13px] leading-relaxed text-text-secondary opacity-75"
+            class="prose text-[13px] leading-relaxed text-on-bg-secondary opacity-75"
             v-html="renderMarkdown(content)"
           />
         </div>

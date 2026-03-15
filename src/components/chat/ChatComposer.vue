@@ -213,7 +213,7 @@ defineExpose({ insertQuote, setBlocks, saveNow, reset })
         <ActionButton
           v-if="isStreaming"
           @click="emit('stop')"
-          class="shrink-0 flex items-center justify-center w-7 h-7 rounded-lg transition-all duration-150 bg-text-muted/15 text-text-secondary hover:bg-danger/20 hover:text-danger"
+          class="shrink-0 flex items-center justify-center w-7 h-7 rounded-lg transition-all duration-150 bg-on-surface-muted/15 text-on-surface-secondary hover:bg-error/20 hover:text-error"
         >
           <Square class="w-3 h-3 fill-current" />
         </ActionButton>
@@ -224,8 +224,8 @@ defineExpose({ insertQuote, setBlocks, saveNow, reset })
           class="shrink-0 flex items-center justify-center w-7 h-7 rounded-lg transition-all duration-150"
           :class="[
             canSubmit
-              ? 'bg-ronna-600 text-white hover:bg-ronna-700'
-              : 'text-text-muted opacity-30'
+              ? 'bg-accent text-white hover:bg-accent-hover'
+              : 'text-on-surface-muted opacity-30'
           ]"
         >
           <SendHorizontal class="w-3.5 h-3.5" />
@@ -234,8 +234,8 @@ defineExpose({ insertQuote, setBlocks, saveNow, reset })
           @click="emit('toggle-follow')"
           class="shrink-0 flex items-center justify-center w-7 h-7 rounded-lg transition-all duration-150 cursor-pointer"
           :class="following
-            ? 'text-ronna-600 bg-ronna-500/10 hover:bg-ronna-500/15'
-            : 'text-text-muted hover:text-text-secondary hover:bg-surface-hover'"
+            ? 'text-accent bg-accent/10 hover:bg-accent/15'
+            : 'text-on-surface-muted hover:text-on-surface-secondary hover:bg-hover-on-surface'"
         >
           <ChevronsDown v-if="following" class="w-3.5 h-3.5" />
           <Equal v-else class="w-3.5 h-3.5" />
@@ -261,7 +261,7 @@ defineExpose({ insertQuote, setBlocks, saveNow, reset })
           <!-- Drop indicator -->
           <div
             v-if="drag.dragging.value && drag.dropIndex.value === index"
-            class="absolute -top-px left-4 right-4 h-0.5 bg-ronna-500 rounded-full z-10"
+            class="absolute -top-px left-4 right-4 h-0.5 bg-accent rounded-full z-10"
           />
 
           <ComposerQuoteBlock v-if="block.type === 'quote'" :text="block.text" />
@@ -286,7 +286,7 @@ defineExpose({ insertQuote, setBlocks, saveNow, reset })
           >
             <button
               @pointerdown="drag.start(block.id, $event)"
-              class="cursor-grab text-text-muted hover:text-text-secondary"
+              class="cursor-grab text-on-surface-muted hover:text-on-surface-secondary"
             >
               <GripVertical class="w-3.5 h-3.5" />
             </button>
@@ -299,7 +299,7 @@ defineExpose({ insertQuote, setBlocks, saveNow, reset })
           >
             <button
               @click="removeBlock(index)"
-              class="text-text-muted hover:text-danger transition-colors cursor-pointer"
+              class="text-on-surface-muted hover:text-error transition-colors cursor-pointer"
             >
               <X class="w-3 h-3" />
             </button>
@@ -309,7 +309,7 @@ defineExpose({ insertQuote, setBlocks, saveNow, reset })
         <!-- Trailing drop indicator -->
         <div
           v-if="drag.dragging.value && drag.dropIndex.value === blocks.length"
-          class="h-0.5 mx-4 bg-ronna-500 rounded-full"
+          class="h-0.5 mx-4 bg-accent rounded-full"
         />
         <div class="h-3" aria-hidden="true" />
       </div>

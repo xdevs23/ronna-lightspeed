@@ -37,7 +37,7 @@ function formatTime(timestamp: string): string {
 <template>
   <div ref="scrollContainer" class="flex-1 overflow-y-auto">
     <div v-if="activity.length === 0" class="h-full flex items-center justify-center">
-      <p class="text-sm text-text-muted">Activity will appear here as agents work</p>
+      <p class="text-sm text-on-bg-muted">Activity will appear here as agents work</p>
     </div>
 
     <div v-else class="px-5 py-4 space-y-1">
@@ -52,17 +52,17 @@ function formatTime(timestamp: string): string {
 
         <div v-if="isMessage(entry)" class="min-w-0">
           <div class="flex items-center gap-2 mb-1">
-            <span class="text-xs font-semibold text-ronna-600">{{ entry.data.from }}</span>
+            <span class="text-xs font-semibold text-accent">{{ entry.data.from }}</span>
             <ArrowRight class="w-3 h-3 text-border" />
-            <span class="text-xs text-text-muted">{{ entry.data.to }}</span>
+            <span class="text-xs text-on-bg-muted">{{ entry.data.to }}</span>
           </div>
-          <p class="text-sm text-text-secondary leading-relaxed whitespace-pre-wrap break-words select-text">{{ entry.data.content }}</p>
+          <p class="text-sm text-on-bg-secondary leading-relaxed whitespace-pre-wrap break-words select-text">{{ entry.data.content }}</p>
         </div>
 
         <div v-else-if="isAction(entry)" class="min-w-0">
           <div class="flex items-center gap-2">
             <span class="text-xs font-mono font-medium text-success">{{ entry.data.agent_id }}</span>
-            <span class="px-2 py-0.5 rounded-lg text-[10px] font-mono font-medium bg-bg text-text-secondary">
+            <span class="px-2 py-0.5 rounded-lg text-[10px] font-mono font-medium bg-bg text-on-bg-secondary">
               {{ entry.data.action }}
             </span>
           </div>
@@ -70,7 +70,7 @@ function formatTime(timestamp: string): string {
 
         <div v-else class="min-w-0">
           <div class="flex items-center gap-2">
-            <span class="text-xs font-mono text-text-muted">{{ entry.agentId }}</span>
+            <span class="text-xs font-mono text-on-bg-muted">{{ entry.agentId }}</span>
             <span class="text-xs text-border">completed response</span>
           </div>
         </div>

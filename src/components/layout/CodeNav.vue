@@ -55,10 +55,10 @@ async function executeDelete() {
   <nav class="flex-1 overflow-y-auto" :class="settings.sidebarCollapsed ? 'px-2' : 'px-3'">
     <!-- Header: expanded -->
     <div v-if="!settings.sidebarCollapsed" class="flex items-center justify-between px-2 mb-2">
-      <p class="text-[11px] font-medium text-text-muted uppercase tracking-wider">Projects</p>
+      <p class="text-[11px] font-medium text-on-bg-muted uppercase tracking-wider">Projects</p>
       <ActionButton
         @click="addProject"
-        class="flex items-center justify-center w-5 h-5 rounded-md text-text-muted hover:text-text-secondary hover:bg-surface-hover transition-all duration-150"
+        class="flex items-center justify-center w-5 h-5 rounded-md text-on-bg-muted hover:text-on-bg-secondary hover:bg-hover-on-bg transition-all duration-150"
         title="Track a project"
       >
         <Plus class="w-3.5 h-3.5" />
@@ -69,7 +69,7 @@ async function executeDelete() {
     <ActionButton
       v-if="settings.sidebarCollapsed"
       @click="addProject"
-      class="w-full flex items-center justify-center py-2 mb-2 rounded-xl text-text-muted hover:text-text-secondary hover:bg-surface-hover transition-all duration-150"
+      class="w-full flex items-center justify-center py-2 mb-2 rounded-xl text-on-bg-muted hover:text-on-bg-secondary hover:bg-hover-on-bg transition-all duration-150"
       title="Track a project"
     >
       <Plus class="w-4 h-4" />
@@ -77,7 +77,7 @@ async function executeDelete() {
 
     <!-- Empty state: expanded -->
     <div v-if="projects.sorted.length === 0 && !settings.sidebarCollapsed" class="px-2 py-8 text-center">
-      <p class="text-[13px] text-text-muted">No projects tracked</p>
+      <p class="text-[13px] text-on-bg-muted">No projects tracked</p>
     </div>
 
     <!-- Project list: expanded -->
@@ -87,18 +87,18 @@ async function executeDelete() {
         <div class="group flex items-center">
           <ActionButton
             @click="projects.toggleExpanded(project.id)"
-            class="flex-1 flex items-center gap-2 px-2 py-2 rounded-xl text-left transition-colors duration-150 hover:bg-surface-hover min-w-0"
+            class="flex-1 flex items-center gap-2 px-2 py-2 rounded-xl text-left transition-colors duration-150 hover:bg-hover-on-bg min-w-0"
           >
             <ChevronRight
-              class="w-3.5 h-3.5 shrink-0 text-text-muted transition-transform duration-150"
+              class="w-3.5 h-3.5 shrink-0 text-on-bg-muted transition-transform duration-150"
               :class="projects.isExpanded(project.id) ? 'rotate-90' : ''"
             />
-            <FolderOpen class="w-4 h-4 shrink-0 text-text-muted" />
-            <span class="text-sm font-medium text-text-secondary truncate">{{ project.name }}</span>
+            <FolderOpen class="w-4 h-4 shrink-0 text-on-bg-muted" />
+            <span class="text-sm font-medium text-on-bg-secondary truncate">{{ project.name }}</span>
           </ActionButton>
           <ActionButton
             @click.stop="pendingUntrack = project"
-            class="shrink-0 flex items-center justify-center w-6 h-6 rounded-lg opacity-0 group-hover:opacity-100 text-text-muted hover:text-text-secondary transition-all duration-150 mr-1"
+            class="shrink-0 flex items-center justify-center w-6 h-6 rounded-lg opacity-0 group-hover:opacity-100 text-on-bg-muted hover:text-on-bg-secondary transition-all duration-150 mr-1"
             title="Untrack project"
           >
             <X class="w-3 h-3" />
@@ -120,18 +120,18 @@ async function executeDelete() {
               class="flex-1 flex items-center gap-2 px-2 py-1.5 rounded-lg text-left transition-colors duration-150 min-w-0"
               :class="[
                 session.id === sessions.activeSessionId
-                  ? 'bg-surface-hover text-text-primary'
-                  : 'text-text-secondary hover:bg-surface-hover'
+                  ? 'bg-hover-on-bg text-on-bg'
+                  : 'text-on-bg-secondary hover:bg-hover-on-bg'
               ]"
             >
-              <GitBranch v-if="session.branch" class="w-3 h-3 shrink-0 text-text-muted" />
-              <Circle v-else class="w-3 h-3 shrink-0 text-text-muted" />
-              <span class="text-[13px] truncate" :class="!session.branch && 'italic text-text-muted'">{{ session.branch ?? 'Unnamed session' }}</span>
-              <span v-if="session.agent_count" class="ml-auto text-[11px] text-text-muted tabular-nums">{{ session.agent_count }}</span>
+              <GitBranch v-if="session.branch" class="w-3 h-3 shrink-0 text-on-bg-muted" />
+              <Circle v-else class="w-3 h-3 shrink-0 text-on-bg-muted" />
+              <span class="text-[13px] truncate" :class="!session.branch && 'italic text-on-bg-muted'">{{ session.branch ?? 'Unnamed session' }}</span>
+              <span v-if="session.agent_count" class="ml-auto text-[11px] text-on-bg-muted tabular-nums">{{ session.agent_count }}</span>
             </ActionButton>
             <ActionButton
               @click.stop="pendingDelete = session"
-              class="shrink-0 flex items-center justify-center w-5 h-5 rounded-md opacity-0 group-hover/session:opacity-100 text-text-muted hover:text-danger transition-all duration-150 mr-1"
+              class="shrink-0 flex items-center justify-center w-5 h-5 rounded-md opacity-0 group-hover/session:opacity-100 text-on-bg-muted hover:text-error transition-all duration-150 mr-1"
               title="Delete session"
             >
               <Trash2 class="w-2.5 h-2.5" />
@@ -141,7 +141,7 @@ async function executeDelete() {
           <!-- New session button inside project -->
           <ActionButton
             @click="newSession(project.path)"
-            class="w-full flex items-center gap-2 px-2 py-1.5 rounded-lg text-text-muted hover:text-text-secondary hover:bg-surface-hover transition-all duration-150 mt-0.5"
+            class="w-full flex items-center gap-2 px-2 py-1.5 rounded-lg text-on-bg-muted hover:text-on-bg-secondary hover:bg-hover-on-bg transition-all duration-150 mt-0.5"
           >
             <Plus class="w-3 h-3" />
             <span class="text-[13px]">New session</span>
@@ -161,7 +161,7 @@ async function executeDelete() {
       >
         <div
           class="w-9 h-9 rounded-xl flex items-center justify-center text-xs font-mono font-medium transition-colors duration-150"
-          :class="projects.isExpanded(project.id) ? 'bg-surface-hover text-text-primary' : 'text-text-muted hover:bg-surface-hover hover:text-text-secondary'"
+          :class="projects.isExpanded(project.id) ? 'bg-hover-on-bg text-on-bg' : 'text-on-bg-muted hover:bg-hover-on-bg hover:text-on-bg-secondary'"
         >
           {{ project.name.charAt(0).toUpperCase() }}
         </div>

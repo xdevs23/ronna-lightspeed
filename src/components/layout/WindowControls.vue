@@ -27,20 +27,20 @@ onMounted(async () => {
   <div v-if="visible" class="flex items-center gap-1.5 pl-2 ml-2 border-l border-border-subtle">
     <ActionButton
       @click="appWindow.minimize()"
-      class="flex items-center justify-center w-7 h-7 rounded-lg text-text-muted hover:text-text-secondary hover:bg-bg/50 transition-colors duration-150"
+      class="flex items-center justify-center w-7 h-7 rounded-lg text-on-surface-muted hover:text-on-surface-secondary hover:bg-hover-on-surface transition-colors duration-150"
     >
       <Minus class="w-3.5 h-3.5" />
     </ActionButton>
     <ActionButton
       @click="appWindow.toggleMaximize()"
-      class="flex items-center justify-center w-7 h-7 rounded-lg text-text-muted hover:text-text-secondary hover:bg-bg/50 transition-colors duration-150"
+      class="flex items-center justify-center w-7 h-7 rounded-lg text-on-surface-muted hover:text-on-surface-secondary hover:bg-hover-on-surface transition-colors duration-150"
     >
       <Maximize2 v-if="!maximized" class="w-3 h-3" />
       <Square v-else class="w-3 h-3" />
     </ActionButton>
     <ActionButton
       @click="appWindow.close()"
-      class="flex items-center justify-center w-7 h-7 rounded-lg text-text-muted hover:text-danger hover:bg-danger-subtle transition-colors duration-150"
+      class="flex items-center justify-center w-7 h-7 rounded-lg text-on-surface-muted hover:text-error hover:bg-error-subtle transition-colors duration-150"
     >
       <X class="w-3.5 h-3.5" />
     </ActionButton>

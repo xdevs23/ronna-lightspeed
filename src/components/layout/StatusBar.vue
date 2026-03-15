@@ -24,12 +24,12 @@ const activeCount = computed(() => {
 <template>
   <footer class="flex items-center justify-between h-7 px-4 border-t border-border-subtle shrink-0">
     <div class="flex items-center gap-1.5">
-      <div class="h-1.5 w-1.5 rounded-full" :class="sessions.activeSession ? 'bg-success' : 'bg-text-muted'" />
-      <span class="text-[10px] font-mono text-text-muted">
+      <div class="h-1.5 w-1.5 rounded-full" :class="sessions.activeSession ? 'bg-success' : 'bg-on-surface-muted'" />
+      <span class="text-[10px] font-mono text-on-surface-muted">
         {{ sessions.activeSession ? sessions.activeSession.state : 'disconnected' }}
       </span>
     </div>
-    <div class="flex items-center gap-3 text-[10px] font-mono text-text-muted">
+    <div class="flex items-center gap-3 text-[10px] font-mono text-on-surface-muted">
       <span v-if="settings.mode === 'chat'">conv:{{ chat.activeConversationId ?? '–' }} parent:{{ chat.activeConversation?.parent_id ?? '–' }} ({{ chat.conversations.length }})</span>
       <span v-if="agentCount > 0">{{ activeCount }}/{{ agentCount }} agents active</span>
       <span>{{ sessions.sessionList.length }} session{{ sessions.sessionList.length === 1 ? '' : 's' }}</span>

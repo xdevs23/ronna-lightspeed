@@ -118,7 +118,7 @@ async function removeProvider(id: string) {
   <div class="space-y-6">
     <!-- Virtual providers (from model providers) -->
     <div v-if="virtualProviders.length > 0">
-      <h3 class="text-[11px] font-medium text-text-muted uppercase tracking-wider mb-2.5">
+      <h3 class="text-[11px] font-medium text-on-surface-raised-muted uppercase tracking-wider mb-2.5">
         From model providers
       </h3>
       <div class="space-y-2">
@@ -128,13 +128,13 @@ async function removeProvider(id: string) {
           class="flex items-center gap-4 px-4 py-3.5 rounded-2xl bg-bg"
         >
           <div
-            class="flex items-center justify-center w-8 h-8 rounded-xl bg-ronna-500/10 shrink-0"
+            class="flex items-center justify-center w-8 h-8 rounded-xl bg-accent/10 shrink-0"
           >
-            <Globe class="w-4 h-4 text-ronna-500" />
+            <Globe class="w-4 h-4 text-accent" />
           </div>
           <div class="flex-1 min-w-0">
-            <span class="text-sm font-medium text-text-primary">{{ vp.display_name }}</span>
-            <p class="text-xs text-text-muted mt-0.5 font-mono truncate">{{ vp.key }}</p>
+            <span class="text-sm font-medium text-on-surface-raised">{{ vp.display_name }}</span>
+            <p class="text-xs text-on-surface-raised-muted mt-0.5 font-mono truncate">{{ vp.key }}</p>
           </div>
           <span
             class="px-2 py-0.5 rounded-lg text-[11px] font-medium text-success bg-success/10"
@@ -147,7 +147,7 @@ async function removeProvider(id: string) {
 
     <!-- Dedicated providers -->
     <div>
-      <h3 class="text-[11px] font-medium text-text-muted uppercase tracking-wider mb-2.5">
+      <h3 class="text-[11px] font-medium text-on-surface-raised-muted uppercase tracking-wider mb-2.5">
         Search APIs
       </h3>
 
@@ -156,25 +156,25 @@ async function removeProvider(id: string) {
           v-for="row in configs"
           :key="row.id"
           @click="editProvider(row)"
-          class="group flex items-center gap-4 px-4 py-3.5 rounded-2xl cursor-pointer transition-all duration-150 bg-bg hover:bg-surface-hover"
+          class="group flex items-center gap-4 px-4 py-3.5 rounded-2xl cursor-pointer transition-all duration-150 bg-bg hover:bg-hover-on-surface"
         >
           <div class="flex-1 min-w-0">
             <div class="flex items-center gap-2.5">
-              <span class="text-sm font-medium text-text-primary">{{ row.name }}</span>
+              <span class="text-sm font-medium text-on-surface-raised">{{ row.name }}</span>
               <span
-                class="px-2 py-0.5 rounded-lg text-[11px] font-medium text-text-muted bg-border-subtle"
+                class="px-2 py-0.5 rounded-lg text-[11px] font-medium text-on-surface-raised-muted bg-border-subtle"
               >
                 {{ vendorLabel(row.provider_type) }}
               </span>
             </div>
-            <p class="text-xs text-text-muted mt-0.5 font-mono truncate">
+            <p class="text-xs text-on-surface-raised-muted mt-0.5 font-mono truncate">
               {{ row.api_key ? '\u2022'.repeat(8) + row.api_key.slice(-4) : 'No key' }}
             </p>
           </div>
 
           <ActionButton
             @click.stop="removeProvider(row.id)"
-            class="shrink-0 flex items-center justify-center w-7 h-7 rounded-lg opacity-0 group-hover:opacity-100 text-text-muted hover:text-danger transition-all duration-150"
+            class="shrink-0 flex items-center justify-center w-7 h-7 rounded-lg opacity-0 group-hover:opacity-100 text-on-surface-raised-muted hover:text-error transition-all duration-150"
           >
             <Trash2 class="w-4 h-4" />
           </ActionButton>
@@ -187,15 +187,15 @@ async function removeProvider(id: string) {
         class="flex flex-col items-center py-16"
       >
         <div class="w-12 h-12 rounded-2xl bg-bg flex items-center justify-center mb-4">
-          <Globe class="w-6 h-6 text-text-muted" />
+          <Globe class="w-6 h-6 text-on-surface-raised-muted" />
         </div>
-        <p class="text-sm font-medium text-text-secondary mb-1">No search providers</p>
-        <p class="text-xs text-text-muted mb-6">
+        <p class="text-sm font-medium text-on-surface-raised-secondary mb-1">No search providers</p>
+        <p class="text-xs text-on-surface-raised-muted mb-6">
           Add a search API or configure a model provider with search
         </p>
         <ActionButton
           @click="addProvider"
-          class="flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-medium bg-ronna-600 text-white hover:bg-ronna-700 transition-colors duration-150"
+          class="flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-medium bg-accent text-white hover:bg-accent-hover transition-colors duration-150"
         >
           <Plus class="w-4 h-4" />
           Add search provider
@@ -206,7 +206,7 @@ async function removeProvider(id: string) {
       <ActionButton
         v-if="configs.length > 0 || virtualProviders.length > 0"
         @click="addProvider"
-        class="flex items-center gap-2 px-4 py-2.5 rounded-xl text-sm font-medium text-text-muted hover:text-text-secondary hover:bg-bg transition-all duration-150 mt-2"
+        class="flex items-center gap-2 px-4 py-2.5 rounded-xl text-sm font-medium text-on-surface-raised-muted hover:text-on-surface-raised-secondary hover:bg-bg transition-all duration-150 mt-2"
       >
         <Plus class="w-4 h-4" />
         Add search provider
@@ -221,12 +221,12 @@ async function removeProvider(id: string) {
       >
         <!-- Header -->
         <div class="flex items-center justify-between">
-          <h2 class="text-lg font-semibold text-text-primary">
+          <h2 class="text-lg font-semibold text-on-surface-raised">
             {{ isNew ? 'New Search Provider' : 'Edit Search Provider' }}
           </h2>
           <ActionButton
             @click="closeModal"
-            class="flex items-center justify-center w-7 h-7 rounded-[10px] text-text-muted hover:text-text-secondary bg-bg hover:bg-surface-hover transition-all duration-150"
+            class="flex items-center justify-center w-7 h-7 rounded-[10px] text-on-surface-raised-muted hover:text-on-surface-raised-secondary bg-bg hover:bg-hover-on-surface transition-all duration-150"
           >
             <X class="w-3.5 h-3.5" />
           </ActionButton>
@@ -236,25 +236,25 @@ async function removeProvider(id: string) {
           <!-- Vendor selector (new mode) -->
           <div v-if="isNew" class="relative">
             <label
-              class="block text-[11px] font-medium text-text-muted uppercase tracking-wider mb-1.5"
+              class="block text-[11px] font-medium text-on-surface-raised-muted uppercase tracking-wider mb-1.5"
               >Service</label
             >
             <ActionButton
               @click="vendorOpen = !vendorOpen"
-              class="w-full flex items-center justify-between px-4 py-3 rounded-xl bg-bg hover:bg-surface-hover transition-all duration-150"
+              class="w-full flex items-center justify-between px-4 py-3 rounded-xl bg-bg hover:bg-hover-on-surface transition-all duration-150"
             >
               <div class="text-left">
-                <span class="block text-sm font-medium text-text-primary">{{
+                <span class="block text-sm font-medium text-on-surface-raised">{{
                   vendorLabel(editing.provider_type)
                 }}</span>
-                <span class="block text-xs text-text-muted mt-0.5">
+                <span class="block text-xs text-on-surface-raised-muted mt-0.5">
                   {{
                     SEARCH_VENDORS.find((p) => p.id === editing?.provider_type)?.description
                   }}
                 </span>
               </div>
               <ChevronDown
-                class="w-4 h-4 shrink-0 text-text-muted transition-transform duration-150"
+                class="w-4 h-4 shrink-0 text-on-surface-raised-muted transition-transform duration-150"
                 :class="vendorOpen ? 'rotate-180' : ''"
               />
             </ActionButton>
@@ -274,16 +274,16 @@ async function removeProvider(id: string) {
                   "
                 >
                   <div class="flex-1 min-w-0">
-                    <span class="block text-sm font-medium text-text-primary">{{
+                    <span class="block text-sm font-medium text-on-surface-raised">{{
                       sv.label
                     }}</span>
-                    <span class="block text-xs text-text-muted mt-0.5">{{
+                    <span class="block text-xs text-on-surface-raised-muted mt-0.5">{{
                       sv.description
                     }}</span>
                   </div>
                   <Check
                     v-if="editing.provider_type === sv.id"
-                    class="w-4 h-4 shrink-0 text-ronna-500"
+                    class="w-4 h-4 shrink-0 text-accent"
                   />
                 </ActionButton>
               </div>
@@ -293,11 +293,11 @@ async function removeProvider(id: string) {
           <!-- Vendor badge (edit mode) -->
           <div v-else>
             <label
-              class="block text-[11px] font-medium text-text-muted uppercase tracking-wider mb-1.5"
+              class="block text-[11px] font-medium text-on-surface-raised-muted uppercase tracking-wider mb-1.5"
               >Service</label
             >
             <div class="px-4 py-3 rounded-xl bg-bg">
-              <span class="text-sm font-medium text-text-primary">{{
+              <span class="text-sm font-medium text-on-surface-raised">{{
                 vendorLabel(editing.provider_type)
               }}</span>
             </div>
@@ -306,28 +306,28 @@ async function removeProvider(id: string) {
           <!-- Name -->
           <div>
             <label
-              class="block text-[11px] font-medium text-text-muted uppercase tracking-wider mb-1.5"
+              class="block text-[11px] font-medium text-on-surface-raised-muted uppercase tracking-wider mb-1.5"
               >Name</label
             >
             <input
               v-model="editing.name"
               type="text"
               :placeholder="vendorLabel(editing.provider_type) + ' Search'"
-              class="w-full px-3.5 py-2.5 rounded-xl text-sm bg-bg text-text-primary placeholder-text-muted outline-none focus:ring-2 focus:ring-ronna-500/30 transition-shadow duration-150"
+              class="w-full px-3.5 py-2.5 rounded-xl text-sm bg-bg text-on-surface-raised placeholder-on-surface-raised-muted outline-none focus:ring-2 focus:ring-accent/30 transition-shadow duration-150"
             />
           </div>
 
           <!-- API Key -->
           <div>
             <label
-              class="block text-[11px] font-medium text-text-muted uppercase tracking-wider mb-1.5"
+              class="block text-[11px] font-medium text-on-surface-raised-muted uppercase tracking-wider mb-1.5"
               >API Key</label
             >
             <input
               v-model="editing.api_key"
               type="password"
               placeholder="Enter API key"
-              class="w-full px-3.5 py-2.5 rounded-xl text-sm font-mono bg-bg text-text-primary placeholder-text-muted outline-none focus:ring-2 focus:ring-ronna-500/30 transition-shadow duration-150"
+              class="w-full px-3.5 py-2.5 rounded-xl text-sm font-mono bg-bg text-on-surface-raised placeholder-on-surface-raised-muted outline-none focus:ring-2 focus:ring-accent/30 transition-shadow duration-150"
             />
           </div>
         </div>
@@ -336,14 +336,14 @@ async function removeProvider(id: string) {
         <div class="flex items-center justify-end gap-2 pt-1">
           <ActionButton
             @click="closeModal"
-            class="px-4 py-2 rounded-xl text-sm font-medium text-text-muted hover:text-text-secondary transition-colors duration-150"
+            class="px-4 py-2 rounded-xl text-sm font-medium text-on-surface-raised-muted hover:text-on-surface-raised-secondary transition-colors duration-150"
           >
             Cancel
           </ActionButton>
           <ActionButton
             @click="saveEdit"
             :disabled="!canSave"
-            class="flex items-center gap-2 px-5 py-2 rounded-xl text-sm font-medium bg-ronna-600 text-white hover:bg-ronna-700 disabled:opacity-30 transition-all duration-150"
+            class="flex items-center gap-2 px-5 py-2 rounded-xl text-sm font-medium bg-accent text-white hover:bg-accent-hover disabled:opacity-30 transition-all duration-150"
           >
             <div
               v-if="saving"
