@@ -7,11 +7,15 @@ export interface SearchResult {
   snippet: string;
 }
 
+export type TextKind = 'markdown' | 'plain';
+
 export interface WebPage {
   readonly id: string;
   readonly url: string;
   readonly title: string;
   readonly contentLength: number;
+  readonly contentType: string;
+  readonly kind: TextKind;
   text(): Promise<string>;
   findSnippets(query: string): Promise<string[]>;
 }
@@ -119,6 +123,8 @@ export async function fetch(url: string): Promise<WebPage> {
     url: string;
     title: string;
     contentLength: number;
+    contentType: string;
+    kind: TextKind;
   };
 
   return {
@@ -126,6 +132,8 @@ export async function fetch(url: string): Promise<WebPage> {
     url: meta.url,
     title: meta.title,
     contentLength: meta.contentLength,
+    contentType: meta.contentType,
+    kind: meta.kind,
     async text(): Promise<string> {
       return (await proxyCall("web.pageText", { pageId: meta.id })) as string;
     },

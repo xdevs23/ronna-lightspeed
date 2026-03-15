@@ -340,16 +340,6 @@ struct CachedPage {
 
 type PageCache = std::sync::Mutex<HashMap<String, CachedPage>>;
 
-/// Extract a title from the first markdown heading, or fall back to the URL.
-fn extract_title(markdown: &str) -> String {
-    for line in markdown.lines() {
-        let trimmed = line.trim();
-        if let Some(heading) = trimmed.strip_prefix("# ") {
-            return heading.trim().to_string();
-        }
-    }
-    String::new()
-}
 
 /// Find snippets in markdown content matching `query`, with bidirectional
 /// semantic context expansion to sentence boundaries.
@@ -610,30 +600,43 @@ impl ProxyHandler for AppProxyHandler<'_> {
                     .await
                     .map_err(|e| format!("web.fetch: request failed: {e}"))?;
 
-                let html = response
-                    .text()
+                let content_type = response
+                    .headers()
+                    .get(reqwest::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("text/html")
+                    .to_string();
+
+                let bytes = response
+                    .bytes()
                     .await
                     .map_err(|e| format!("web.fetch: failed to read body: {e}"))?;
 
-                let markdown = html_to_markdown_rs::convert(&html, None)
-                    .map_err(|e| format!("web.fetch: html-to-markdown failed: {e}"))?;
+                let outcome = super::web::route(&bytes, &content_type)
+                    .map_err(|e| format!("web.fetch: {e}"))?;
 
-                info!(markdown = %markdown, "web.fetch: converted markdown");
+                match outcome {
+                    super::web::FetchOutcome::Text { kind, title, content, content_type } => {
+                        let content_length = content.len();
+                        let page_id = uuid::Uuid::new_v4().to_string();
 
-                let title = extract_title(&markdown);
-                let content_length = markdown.len();
-                let page_id = uuid::Uuid::new_v4().to_string();
+                        self.pages.lock().unwrap().insert(page_id.clone(), CachedPage { markdown: content });
 
-                self.pages.lock().unwrap().insert(page_id.clone(), CachedPage { markdown });
+                        info!(page_id, url = %url, title, content_length, %content_type, ?kind, "web.fetch: cached");
 
-                info!(page_id, url = %url, title, content_length, "web.fetch: cached");
-
-                serde_json::json!({
-                    "id": page_id,
-                    "url": url,
-                    "title": title,
-                    "contentLength": content_length,
-                })
+                        serde_json::json!({
+                            "id": page_id,
+                            "url": url,
+                            "title": title,
+                            "contentLength": content_length,
+                            "contentType": content_type,
+                            "kind": kind,
+                        })
+                    }
+                    super::web::FetchOutcome::Attachment { .. } => {
+                        return Err("web.fetch: attachment handling not yet implemented".into());
+                    }
+                }
             }
 
             "web.pageText" => {
