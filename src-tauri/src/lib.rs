@@ -17,6 +17,7 @@ pub mod search;
 pub mod session;
 pub mod skills;
 pub mod store;
+pub mod file_store;
 pub mod ingestion;
 pub mod provider_actor;
 pub mod provider_bus;

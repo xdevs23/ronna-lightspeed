@@ -1,3 +1,4 @@
+pub mod attachments;
 mod agent_kv;
 mod blocks;
 mod code_executions;

@@ -220,6 +220,32 @@ const MIGRATIONS: &[&str] = &[
                AND b.block_type = 'system_prompt'
          );
      END;",
+    // v4: persistent file attachments with sparse download tracking
+    "CREATE TABLE IF NOT EXISTS attachments (
+        id         TEXT PRIMARY KEY,
+        url        TEXT,
+        filename   TEXT NOT NULL,
+        mime       TEXT NOT NULL,
+        total_size INTEGER NOT NULL,
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS attachment_headers (
+        attachment_id TEXT NOT NULL REFERENCES attachments(id) ON DELETE CASCADE,
+        name          TEXT NOT NULL,
+        value         TEXT NOT NULL,
+        PRIMARY KEY (attachment_id, name)
+    );
+
+    CREATE TABLE IF NOT EXISTS attachment_ranges (
+        attachment_id TEXT NOT NULL REFERENCES attachments(id) ON DELETE CASCADE,
+        start         INTEGER NOT NULL,
+        end           INTEGER NOT NULL,
+        PRIMARY KEY (attachment_id, start)
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_attachment_ranges_id
+        ON attachment_ranges(attachment_id);",
 ];
 
 pub fn run(conn: &Connection) -> rusqlite::Result<()> {

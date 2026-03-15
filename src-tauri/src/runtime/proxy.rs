@@ -334,11 +334,81 @@ impl Subscription for SearchSubscription {
 
 // --- Page cache: holds fetched web pages for the lifetime of an execution ---
 
-struct CachedPage {
-    markdown: String,
+enum PageContent {
+    /// Small text content held inline (HTML→markdown, plain text).
+    Inline(String),
+    /// File-backed content stored as a persistent attachment.
+    /// The attachment_id references the attachments table and file on disk.
+    File {
+        attachment_id: String,
+        /// Lazily computed text extraction, cached after first access.
+        text_cache: Option<String>,
+    },
 }
 
-type PageCache = std::sync::Mutex<HashMap<String, CachedPage>>;
+struct CachedPage {
+    url: String,
+    content_type: String,
+    content: PageContent,
+}
+
+type PageCache = Arc<std::sync::Mutex<HashMap<String, CachedPage>>>;
+
+/// Streaming subscription for page text. Reads from FileStream in chunks,
+/// converts based on content type, yields text pieces.
+struct PageTextSubscription {
+    stream: crate::file_store::FileStream,
+    content_type: String,
+    raw: bool,
+    page_id: String,
+    pages: PageCache,
+    done: bool,
+}
+
+const TEXT_CHUNK_SIZE: usize = 32 * 1024; // 32 KB per pull
+
+#[async_trait::async_trait]
+impl Subscription for PageTextSubscription {
+    async fn next_batch(&mut self) -> Result<(Value, bool), String> {
+        if self.done {
+            return Ok((Value::Array(vec![]), true));
+        }
+
+        use tokio::io::AsyncReadExt;
+        let mut buf = vec![0u8; TEXT_CHUNK_SIZE];
+        let n = self.stream.read(&mut buf).await
+            .map_err(|e| format!("stream read: {e}"))?;
+
+        if n == 0 {
+            self.done = true;
+            return Ok((Value::Array(vec![]), true));
+        }
+
+        buf.truncate(n);
+
+        let chunk_text = if self.raw {
+            String::from_utf8_lossy(&buf).into_owned()
+        } else {
+            // For streaming conversion: plain text passes through,
+            // HTML needs accumulation (handled by the converter).
+            // For now, route each chunk — works for plain text.
+            // HTML conversion will be refined per-format.
+            match super::web::route(&buf, &self.content_type) {
+                Ok(super::web::FetchOutcome::Text { content, .. }) => content,
+                Ok(super::web::FetchOutcome::Blob { .. }) => {
+                    self.done = true;
+                    return Err("binary content cannot be converted to text".into());
+                }
+                Err(e) => {
+                    self.done = true;
+                    return Err(e);
+                }
+            }
+        };
+
+        Ok((serde_json::json!([chunk_text]), false))
+    }
+}
 
 
 /// Find snippets in markdown content matching `query`, with bidirectional
@@ -508,10 +578,9 @@ fn expand_to_block(text: &str, pos: usize) -> String {
 pub struct AppProxyHandler<'a> {
     store: &'a Store,
     conversation_id: i64,
+    file_store: Arc<crate::file_store::FileStore>,
     lsp: LspSdkHandler,
     search_registry: &'a SearchRegistry,
-    /// The user-selected search provider key (e.g. "serper:abc123").
-    /// Set from the UI, like the model picker.
     search_provider_key: Option<String>,
     pages: PageCache,
 }
@@ -520,6 +589,7 @@ impl<'a> AppProxyHandler<'a> {
     pub fn new(
         store: &'a Store,
         conversation_id: i64,
+        file_store: Arc<crate::file_store::FileStore>,
         lsp: LspSdkHandler,
         search_registry: &'a SearchRegistry,
         search_provider_key: Option<String>,
@@ -527,10 +597,11 @@ impl<'a> AppProxyHandler<'a> {
         Self {
             store,
             conversation_id,
+            file_store,
             lsp,
             search_registry,
             search_provider_key,
-            pages: std::sync::Mutex::new(HashMap::new()),
+            pages: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
     }
 }
@@ -594,78 +665,107 @@ impl ProxyHandler for AppProxyHandler<'_> {
                     .ok_or("web.fetch: missing 'url' param")?
                     .to_string();
 
-                info!(url = %url, "web.fetch: fetching");
+                let handle = self.file_store.create_from_head(&url).await?;
+                let kind = super::web::classify_mime(&handle.mime);
 
-                let response = reqwest::get(&url)
-                    .await
-                    .map_err(|e| format!("web.fetch: request failed: {e}"))?;
+                self.pages.lock().unwrap().insert(handle.id.clone(), CachedPage {
+                    url: url.clone(),
+                    content_type: handle.mime.clone(),
+                    content: PageContent::File {
+                        attachment_id: handle.id.clone(),
+                        text_cache: None,
+                    },
+                });
 
-                let content_type = response
-                    .headers()
-                    .get(reqwest::header::CONTENT_TYPE)
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or("text/html")
-                    .to_string();
-
-                let bytes = response
-                    .bytes()
-                    .await
-                    .map_err(|e| format!("web.fetch: failed to read body: {e}"))?;
-
-                let outcome = super::web::route(&bytes, &content_type)
-                    .map_err(|e| format!("web.fetch: {e}"))?;
-
-                match outcome {
-                    super::web::FetchOutcome::Text { kind, title, content, content_type } => {
-                        let content_length = content.len();
-                        let page_id = uuid::Uuid::new_v4().to_string();
-
-                        self.pages.lock().unwrap().insert(page_id.clone(), CachedPage { markdown: content });
-
-                        info!(page_id, url = %url, title, content_length, %content_type, ?kind, "web.fetch: cached");
-
-                        serde_json::json!({
-                            "id": page_id,
-                            "url": url,
-                            "title": title,
-                            "contentLength": content_length,
-                            "contentType": content_type,
-                            "kind": kind,
-                        })
-                    }
-                    super::web::FetchOutcome::Attachment { .. } => {
-                        return Err("web.fetch: attachment handling not yet implemented".into());
-                    }
-                }
+                serde_json::json!({
+                    "id": handle.id,
+                    "url": url,
+                    "title": handle.filename,
+                    "contentLength": handle.total_size,
+                    "contentType": handle.mime,
+                    "kind": kind,
+                })
             }
 
             "web.pageText" => {
                 let page_id = params["pageId"]
                     .as_str()
-                    .ok_or("web.pageText: missing 'pageId' param")?;
+                    .ok_or("web.pageText: missing 'pageId' param")?
+                    .to_string();
+                let raw = params.get("raw").and_then(|v| v.as_bool()).unwrap_or(false);
 
-                let pages = self.pages.lock().unwrap();
-                let page = pages.get(page_id)
-                    .ok_or_else(|| format!("web.pageText: page '{page_id}' not found"))?;
+                // Check inline cache first
+                {
+                    let pages = self.pages.lock().unwrap();
+                    if let Some(page) = pages.get(&page_id) {
+                        match &page.content {
+                            PageContent::Inline(text) => {
+                                return Ok(ProxyResponse::Value(Value::String(text.clone())));
+                            }
+                            PageContent::File { text_cache: Some(cached), .. } if !raw => {
+                                return Ok(ProxyResponse::Value(Value::String(cached.clone())));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
 
-                info!(page_id, len = page.markdown.len(), "web.pageText");
+                let content_type = {
+                    let pages = self.pages.lock().unwrap();
+                    pages.get(&page_id)
+                        .ok_or_else(|| format!("page '{page_id}' not found"))?
+                        .content_type.clone()
+                };
 
-                Value::String(page.markdown.clone())
+                let handle = self.file_store.open(&page_id).await?;
+                let stream = handle.stream().await?;
+
+                let pages = Arc::clone(&self.pages);
+                let page_id_clone = page_id.clone();
+                return Ok(ProxyResponse::Stream(Box::new(PageTextSubscription {
+                    stream,
+                    content_type,
+                    raw,
+                    page_id: page_id_clone,
+                    pages,
+                    done: false,
+                })));
             }
 
             "web.findSnippets" => {
                 let page_id = params["pageId"]
                     .as_str()
-                    .ok_or("web.findSnippets: missing 'pageId' param")?;
+                    .ok_or("web.findSnippets: missing 'pageId' param")?
+                    .to_string();
                 let query = params["query"]
                     .as_str()
-                    .ok_or("web.findSnippets: missing 'query' param")?;
+                    .ok_or("web.findSnippets: missing 'query' param")?
+                    .to_string();
 
-                let pages = self.pages.lock().unwrap();
-                let page = pages.get(page_id)
-                    .ok_or_else(|| format!("web.findSnippets: page '{page_id}' not found"))?;
+                // findSnippets needs the full text — read through stream
+                let content_type = {
+                    let pages = self.pages.lock().unwrap();
+                    pages.get(&page_id)
+                        .ok_or_else(|| format!("page '{page_id}' not found"))?
+                        .content_type.clone()
+                };
 
-                let snippets = find_snippets(&page.markdown, query);
+                let handle = self.file_store.open(&page_id).await?;
+                let mut stream = handle.stream().await?;
+
+                use tokio::io::AsyncReadExt;
+                let mut bytes = Vec::new();
+                stream.read_to_end(&mut bytes).await
+                    .map_err(|e| format!("stream read: {e}"))?;
+
+                let text = match super::web::route(&bytes, &content_type)? {
+                    super::web::FetchOutcome::Text { content, .. } => content,
+                    super::web::FetchOutcome::Blob { .. } => {
+                        return Err("binary content — cannot search".into());
+                    }
+                };
+
+                let snippets = find_snippets(&text, &query);
                 info!(page_id, query, count = snippets.len(), "web.findSnippets");
 
                 serde_json::to_value(&snippets).map_err(|e| e.to_string())?

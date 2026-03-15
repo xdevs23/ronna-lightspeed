@@ -24,11 +24,9 @@ pub enum FetchOutcome {
         content_type: String,
     },
 
-    #[allow(dead_code)]
-    Attachment {
+    /// Binary content — cannot be converted to text inline.
+    Blob {
         mime: String,
-        data: Vec<u8>,
-        fallback_text: Option<String>,
     },
 }
 
@@ -62,6 +60,16 @@ impl MimeHandler for HtmlHandler {
 
 // ─── Router ──────────────────────────────────────────────────────────────────
 
+/// Classify a mime type into a TextKind for the SDK.
+pub fn classify_mime(mime: &str) -> TextKind {
+    match mime {
+        "text/html" | "application/xhtml+xml" => TextKind::Markdown,
+        m if m.starts_with("text/") => TextKind::Plain,
+        "application/json" => TextKind::Plain,
+        _ => TextKind::Plain,
+    }
+}
+
 /// Route a response through the appropriate mime handler.
 ///
 /// Known content types go to their handler. Unknown types are checked
@@ -84,7 +92,7 @@ pub fn route(bytes: &[u8], content_type: &str) -> Result<FetchOutcome, String> {
     }
 
     if is_binary(bytes) {
-        return Err(format!("unsupported binary content type: {mime}"));
+        return Ok(FetchOutcome::Blob { mime: mime.to_string() });
     }
 
     let content = String::from_utf8_lossy(bytes).into_owned();

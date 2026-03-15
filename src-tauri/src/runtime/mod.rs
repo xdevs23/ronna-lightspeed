@@ -2,6 +2,7 @@ pub mod lsp;
 pub mod mcp;
 pub mod protocol;
 pub mod proxy;
+pub mod sparse_file;
 pub mod web;
 
 use std::path::{Path, PathBuf};

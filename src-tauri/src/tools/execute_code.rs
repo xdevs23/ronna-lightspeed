@@ -131,7 +131,9 @@ pub(super) async fn run_pending(
             .ok()
             .flatten()
             .and_then(|c| c.search_provider_key);
-        let proxy = AppProxyHandler::new(&store, conv_id, lsp.clone(), search_registry, search_key);
+        let file_store_deferred = app.state::<Deferred<std::sync::Arc<crate::file_store::FileStore>>>();
+        let file_store = std::sync::Arc::clone(file_store_deferred.get().await);
+        let proxy = AppProxyHandler::new(&store, conv_id, file_store, lsp.clone(), search_registry, search_key);
         let exec_id_str = exec.id.to_string();
         let result = rt.execute(&exec_id_str, &exec.code, &proxy).await;
 
