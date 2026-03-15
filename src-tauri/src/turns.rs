@@ -191,6 +191,7 @@ impl ConversationActor {
             }
         }
 
+        self.write_streaming.set(false);
         self.write_latched.set(false);
     }
 
@@ -213,6 +214,7 @@ impl ConversationActor {
             }
         }
 
+        self.write_streaming.set(false);
         self.write_latched.set(false);
     }
 
@@ -229,12 +231,15 @@ impl ConversationActor {
     }
 
     async fn handle_interrupt(&self) {
+        // Latch BEFORE clearing streaming — prevents the scheduler from
+        // seeing the intermediate (!latched, !streaming) state and firing.
+        self.write_latched.set(true);
+        self.write_streaming.set(false);
+
         let provider_bus = self.app.state::<Arc<ProviderBus>>();
         provider_bus.send(ProviderEvent::Interrupt {
             conversation_id: self.id,
         });
-        self.write_streaming.set(false);
-        self.write_latched.set(true);
 
         let store = self.app.state::<Store>();
         let _ = store.insert_status_block(
@@ -271,6 +276,7 @@ impl ConversationActor {
     }
 
     fn handle_unlatch(&mut self) {
+        self.write_streaming.set(false);
         self.write_latched.set(false);
         tracing::info!(conversation_id = self.id, "unlatched");
     }

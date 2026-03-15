@@ -311,6 +311,9 @@ export const useChatStore = defineStore('chat', () => {
           workDue: event.work_due,
           workRunning: event.work_running,
         })
+        if (event.latched) {
+          streamStatuses.delete(event.conversation_id)
+        }
         break
       }
 
