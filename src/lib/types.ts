@@ -196,7 +196,7 @@ export type Role = 'user' | 'assistant' | 'system' | 'tool'
 
 interface BlockBase {
   id: number
-  role: Role
+  role?: Role
   created_at: string
 }
 
@@ -216,7 +216,7 @@ export type Block = BlockBase & (
 
 /** A visual grouping of contiguous blocks sharing the same role. */
 export interface BlockGroup {
-  role: Role
+  role?: Role
   blocks: Block[]
 }
 

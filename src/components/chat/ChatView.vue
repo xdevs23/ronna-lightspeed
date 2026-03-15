@@ -10,7 +10,7 @@ import { fromDraftBlocks } from '@/lib/composerBlocks'
 import * as tauri from '@/lib/tauri'
 import { useFollowScroll } from '@/composables/useFollowScroll'
 import { useTextSelection } from '@/composables/useTextSelection'
-import { AlertCircle, Sparkles, GitBranch, ArrowDown } from 'lucide-vue-next'
+import { AlertCircle, Sparkles, GitBranch, ArrowDown, OctagonX } from 'lucide-vue-next'
 import MessageActions from './MessageActions.vue'
 import InlineEdit from './InlineEdit.vue'
 import ForkMenu from './ForkMenu.vue'
@@ -123,8 +123,12 @@ async function onSearchSelect(key: string | null) {
     pendingSearchProvider.value = key
     return
   }
-  await tauri.setConversationSearchProvider(chat.activeConversationId, key)
-  chat.updateConversation(chat.activeConversationId, { search_provider_key: key })
+
+  // Search provider is frozen once a conversation exists — fork to change it.
+  const current = chat.activeConversation?.search_provider_key ?? null
+  if (key !== current) {
+    await chat.forkSwitchSearchProvider(key)
+  }
 }
 
 async function onSubmit() {
@@ -338,6 +342,16 @@ async function retryToolCallById(toolCallId: string) {
             </div>
           </div>
 
+          <!-- Roleless group (status blocks) -->
+          <div v-else-if="!group.role" class="flex items-center gap-2 text-text-muted text-[11px]">
+            <template v-for="block in group.blocks" :key="block.id">
+              <div v-if="block.type === 'status' && block.status === 'interrupted'" class="flex items-center gap-1.5">
+                <OctagonX class="w-3 h-3" />
+                <span>Interrupted</span>
+              </div>
+            </template>
+          </div>
+
           <!-- Assistant group -->
           <div v-else class="flex flex-col items-start gap-1" data-role="assistant" :data-block-id="groupAnchor(group.blocks)">
             <div class="max-w-[85%] space-y-1">
@@ -422,8 +436,10 @@ async function retryToolCallById(toolCallId: string) {
               :style="{ animationDelay: `${(i - 1) * 200}ms` }"
             />
           </div>
-          <span class="text-xs text-text-muted">{{ statusLabel }}</span>
-          <span v-if="statusSubtitle" class="text-xs text-text-muted/60">{{ statusSubtitle }}</span>
+          <div class="flex flex-col">
+            <span class="text-xs text-text-muted">{{ statusLabel }}</span>
+            <span v-if="statusSubtitle" class="text-[10px] text-text-muted/60">{{ statusSubtitle }}</span>
+          </div>
         </div>
       </div>
     </div>

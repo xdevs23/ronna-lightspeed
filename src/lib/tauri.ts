@@ -176,6 +176,7 @@ export const forkConversation = (
   conversationId: number,
   blockId: number,
   entry?: ModelEntry,
+  searchProviderKey?: string | null,
 ) =>
   invoke<Conversation>('fork_conversation', {
     conversationId,
@@ -184,6 +185,9 @@ export const forkConversation = (
     externalId: entry?.external_id ?? null,
     displayName: entry?.display_name ?? null,
     vendor: entry?.vendor ?? null,
+    searchProviderKey: searchProviderKey !== undefined
+      ? (searchProviderKey ?? '')  // null → empty string = clear
+      : null,                      // undefined → null = inherit from source
   })
 
 export const unlinkConversation = (conversationId: number) =>

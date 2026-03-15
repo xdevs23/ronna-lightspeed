@@ -200,10 +200,12 @@ defineExpose({ insertQuote, setBlocks, saveNow, reset })
       <div class="flex items-center gap-1 min-w-0">
         <ModelPicker
           :selected="activeModel"
+          :locked="!!conversationId"
           @select="emit('model-select', $event)"
         />
         <SearchPicker
           :selected="activeSearchProvider"
+          :locked="!!conversationId"
           @select="emit('search-select', $event)"
         />
       </div>

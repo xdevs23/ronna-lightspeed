@@ -158,7 +158,7 @@ impl ConversationActor {
             BusEvent::ToolCallReceived { tool_call_id, name, input, .. } => {
                 self.handle_tool_call_received(&tool_call_id, &name, &input).await;
             }
-            BusEvent::InterruptRequested { .. } => self.handle_interrupt(),
+            BusEvent::InterruptRequested { .. } => self.handle_interrupt().await,
             BusEvent::UnlatchRequested { .. } | BusEvent::UnlatchAll { .. } => {
                 self.handle_unlatch();
             }
@@ -228,13 +228,19 @@ impl ConversationActor {
         tracing::info!(conversation_id = self.id, tool_call_id = %tool_call_id, name, "tool call block inserted");
     }
 
-    fn handle_interrupt(&self) {
+    async fn handle_interrupt(&self) {
         let provider_bus = self.app.state::<Arc<ProviderBus>>();
         provider_bus.send(ProviderEvent::Interrupt {
             conversation_id: self.id,
         });
         self.write_streaming.set(false);
         self.write_latched.set(true);
+
+        let store = self.app.state::<Store>();
+        let _ = store.insert_status_block(
+            self.id, "interrupted".into(), None,
+        ).await;
+
         tracing::info!(conversation_id = self.id, "interrupted, latched");
     }
 
@@ -357,15 +363,15 @@ impl PerConversationActor for ConversationActor {
             read_streaming.clone(),
             write_streaming.clone(),
         ));
+        let tool_handles = tools::spawn_pipeline(id, app.clone(), read_latched.clone());
+        let ingestion_handle = crate::ingestion::spawn(id, app.clone(), read_latched.clone());
         let state_broadcaster = tokio::spawn(run_state_broadcaster(
             id,
             app.clone(),
             read_latched,
             read_streaming,
         ));
-        let tool_handles = tools::spawn_pipeline(id, app.clone());
         let provider_actor_handle = crate::provider_actor::spawn(id, app.clone());
-        let ingestion_handle = crate::ingestion::spawn(id, app.clone());
 
         let actor = ConversationActor {
             id,
@@ -516,8 +522,9 @@ impl TitleActor {
             if content.is_empty() {
                 continue;
             }
+            let Some(role) = block.role else { continue };
             let truncated: String = content.chars().take(500).collect();
-            summary.push_str(block.role.as_str());
+            summary.push_str(role.as_str());
             summary.push_str(": ");
             summary.push_str(&truncated);
             summary.push_str("\n\n");
@@ -525,7 +532,7 @@ impl TitleActor {
 
         let title_blocks = vec![chat::Block {
             id: 0,
-            role: chat::Role::User,
+            role: Some(chat::Role::User),
             block_type: "text".into(),
             created_at: String::new(),
             fields: {

@@ -4,7 +4,7 @@ import type { ModelEntry } from '@/lib/types'
 import { recentModels, frequentModels } from '@/lib/tauri'
 import { useModelCatalog } from '@/stores/models'
 import { useDismiss } from '@/composables/useDismiss'
-import { ChevronDown, Search, Loader2, Clock, TrendingUp, Layers, AlertTriangle } from 'lucide-vue-next'
+import { ChevronDown, Search, Loader2, Clock, TrendingUp, Layers, AlertTriangle, Lock } from 'lucide-vue-next'
 import type { ModelPhase } from '@/stores/models'
 import ModelRow from './ModelRow.vue'
 import VirtualList from '@/components/shared/VirtualList.vue'
@@ -13,6 +13,7 @@ import PopoverTransition from '@/components/shared/PopoverTransition.vue'
 const props = defineProps<{
   selected?: ModelEntry | null
   inline?: boolean
+  locked?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -109,6 +110,7 @@ async function loadData() {
 }
 
 function toggle() {
+  if (props.locked) return
   open.value = !open.value
   if (open.value) {
     search.value = ''
@@ -142,11 +144,13 @@ onMounted(() => {
       v-if="!inline"
       ref="triggerEl"
       @click="toggle"
-      class="flex items-center gap-1.5 px-3 py-1.5 rounded-xl cursor-pointer transition-all duration-150 group max-w-full"
+      class="flex items-center gap-1.5 px-3 py-1.5 rounded-xl transition-all duration-150 group max-w-full"
       :class="[
-        open
-          ? 'bg-surface-hover ring-1 ring-border'
-          : 'hover:bg-surface-hover',
+        locked
+          ? 'cursor-default'
+          : open
+            ? 'bg-surface-hover ring-1 ring-border cursor-pointer'
+            : 'hover:bg-surface-hover cursor-pointer',
         phase === 'model_missing' && 'opacity-50',
       ]"
     >
@@ -160,7 +164,8 @@ onMounted(() => {
       <template v-else>
         <span
           v-if="triggerLabel.vendor"
-          class="shrink-0 inline-flex items-center px-1.5 py-0.5 rounded-md text-[9px] font-semibold tracking-tight leading-none bg-ronna-500/10 text-ronna-600 uppercase"
+          class="shrink-0 inline-flex items-center px-1.5 py-0.5 rounded-md text-[9px] font-semibold tracking-tight leading-none uppercase"
+          :class="locked ? 'bg-text-muted/10 text-text-muted' : 'bg-ronna-500/10 text-ronna-600'"
         >{{ triggerLabel.vendor }}</span>
 
         <span class="text-[12px] font-medium text-text-primary truncate">
@@ -180,6 +185,7 @@ onMounted(() => {
           v-else-if="phase === 'pending'"
           class="w-3 h-3 text-text-muted animate-spin ml-0.5 shrink-0"
         />
+        <Lock v-else-if="locked && !open" class="w-2.5 h-2.5 text-text-muted/50 ml-0.5 shrink-0" />
         <ChevronDown
           v-else
           class="w-3 h-3 text-text-muted transition-transform duration-200 ml-0.5 shrink-0"

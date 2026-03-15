@@ -277,7 +277,7 @@ impl ClaudeCodeModule {
         // new turn that will be sent via stdin.
         let last_assistant_idx = blocks
             .iter()
-            .rposition(|b| b.role == ChatRole::Assistant);
+            .rposition(|b| b.role == Some(ChatRole::Assistant));
 
         let history_end = match last_assistant_idx {
             Some(idx) => idx + 1,
@@ -295,15 +295,18 @@ impl ClaudeCodeModule {
         // Group contiguous same-role blocks into single JSONL entries.
         let mut i = 0;
         while i < history.len() {
-            let role = history[i].role;
+            let role = match history[i].role {
+                Some(r) => r,
+                None => { i += 1; continue; }
+            };
 
             match role {
                 ChatRole::User | ChatRole::Tool => {
                     // Collect contiguous user/tool blocks into one user message.
                     let mut parts: Vec<String> = Vec::new();
                     while i < history.len()
-                        && (history[i].role == ChatRole::User
-                            || history[i].role == ChatRole::Tool)
+                        && (history[i].role == Some(ChatRole::User)
+                            || history[i].role == Some(ChatRole::Tool))
                     {
                         let block = &history[i];
                         let content = block
@@ -343,7 +346,7 @@ impl ClaudeCodeModule {
                     // Collect contiguous assistant blocks into one assistant
                     // message with array-format content.
                     let mut content_blocks: Vec<Value> = Vec::new();
-                    while i < history.len() && history[i].role == ChatRole::Assistant {
+                    while i < history.len() && history[i].role == Some(ChatRole::Assistant) {
                         let block = &history[i];
                         let text = block
                             .fields

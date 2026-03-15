@@ -105,6 +105,7 @@ impl Store {
         override_external_id: Option<String>,
         override_display_name: Option<String>,
         override_vendor: Option<String>,
+        override_search_provider_key: Option<String>,
     ) -> Result<i64, StoreError> {
         self.run(move |conn| {
             let fork_model_id = match (&override_provider_id, &override_external_id) {
@@ -124,11 +125,16 @@ impl Store {
 
             let tx = conn.transaction()?;
 
-            let search_key: Option<String> = tx.query_row(
-                "SELECT search_provider_key FROM conversations WHERE id = ?1",
-                [source_id],
-                |row| row.get(0),
-            )?;
+            // None = inherit from source. Empty string = clear. Non-empty = set.
+            let search_key: Option<String> = match &override_search_provider_key {
+                Some(k) if k.is_empty() => None,
+                Some(k) => Some(k.clone()),
+                None => tx.query_row(
+                    "SELECT search_provider_key FROM conversations WHERE id = ?1",
+                    [source_id],
+                    |row| row.get(0),
+                )?,
+            };
 
             tx.execute(
                 "INSERT INTO conversations (parent_id, model_id, search_provider_key) VALUES (?1, ?2, ?3)",

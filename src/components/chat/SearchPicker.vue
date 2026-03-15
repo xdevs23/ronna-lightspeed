@@ -3,12 +3,13 @@ import { ref, computed, onMounted } from 'vue'
 import type { SearchProviderEntry } from '@/lib/types'
 import { listSearchProviders } from '@/lib/tauri'
 import { useDismiss } from '@/composables/useDismiss'
-import { Globe, ChevronDown, Check } from 'lucide-vue-next'
+import { Globe, ChevronDown, Check, Lock } from 'lucide-vue-next'
 import ActionButton from '@/components/shared/ActionButton.vue'
 import PopoverTransition from '@/components/shared/PopoverTransition.vue'
 
 const props = defineProps<{
   selected?: string | null
+  locked?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -35,6 +36,7 @@ async function load() {
 }
 
 function toggle() {
+  if (props.locked) return
   open.value = !open.value
   if (open.value) load()
 }
@@ -56,21 +58,25 @@ onMounted(load)
     <button
       ref="triggerEl"
       @click="toggle"
-      class="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl cursor-pointer transition-all duration-150 group"
+      class="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl transition-all duration-150 group"
       :class="[
-        open
-          ? 'bg-surface-hover ring-1 ring-border'
-          : 'hover:bg-surface-hover',
+        locked
+          ? 'cursor-default'
+          : open
+            ? 'bg-surface-hover ring-1 ring-border cursor-pointer'
+            : 'hover:bg-surface-hover cursor-pointer',
       ]"
     >
       <Globe
         class="w-3 h-3 shrink-0 transition-colors duration-150"
-        :class="selectedProvider ? 'text-ronna-600' : 'text-text-muted'"
+        :class="selectedProvider && !locked ? 'text-ronna-600' : 'text-text-muted'"
       />
       <span class="text-[12px] font-medium text-text-primary truncate max-w-[10rem]">
         {{ triggerLabel }}
       </span>
+      <Lock v-if="locked && !open" class="w-2.5 h-2.5 text-text-muted/50 shrink-0" />
       <ChevronDown
+        v-else
         class="w-3 h-3 text-text-muted transition-transform duration-200 shrink-0"
         :class="open && 'rotate-180'"
       />

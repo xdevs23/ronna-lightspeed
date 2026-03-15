@@ -9,6 +9,7 @@ use tracing::{info, warn};
 
 use crate::llm::types::ToolDefinition;
 use crate::reactive;
+use crate::reactivity::ReadSignal;
 use crate::store::Store;
 
 /// The outcome of a tool handler invocation.
@@ -43,7 +44,7 @@ pub trait ToolHandler: Send + Sync {
 
     /// Spawn a per-conversation reactive loop for this handler.
     /// Default: no loop needed.
-    fn spawn_reactor(&self, _conv_id: i64, _app: tauri::AppHandle) -> Option<JoinHandle<()>> {
+    fn spawn_reactor(&self, _conv_id: i64, _app: tauri::AppHandle, _latched: ReadSignal<bool>) -> Option<JoinHandle<()>> {
         None
     }
 }
@@ -184,26 +185,28 @@ for tool_call in pending {
 
 /// Spawn the independent reactive loops that drive the tool pipeline for a
 /// single conversation. Returns handles so the caller can abort on shutdown.
-pub fn spawn_pipeline(conv_id: i64, app: tauri::AppHandle) -> Vec<JoinHandle<()>> {
+pub fn spawn_pipeline(conv_id: i64, app: tauri::AppHandle, latched: ReadSignal<bool>) -> Vec<JoinHandle<()>> {
     let registry = app.state::<ToolRegistry>();
     let mut handles = vec![
-        tokio::spawn(run_executor(conv_id, app.clone())),
+        tokio::spawn(run_executor(conv_id, app.clone(), latched.clone())),
     ];
     for handler in registry.handlers.values() {
-        if let Some(h) = handler.spawn_reactor(conv_id, app.clone()) {
+        if let Some(h) = handler.spawn_reactor(conv_id, app.clone(), latched.clone()) {
             handles.push(h);
         }
     }
     handles
 }
 
-async fn run_executor(conv_id: i64, app: tauri::AppHandle) {
+async fn run_executor(conv_id: i64, app: tauri::AppHandle, latched: ReadSignal<bool>) {
     let store = app.state::<Store>();
     let registry = app.state::<ToolRegistry>();
     let db_changes = store.changes.clone();
 
     reactive! {
         db_changes.react();
-        execute_tool_calls(conv_id, &app, &registry).await;
+        if !latched.get() {
+            execute_tool_calls(conv_id, &app, &registry).await;
+        }
     }
 }

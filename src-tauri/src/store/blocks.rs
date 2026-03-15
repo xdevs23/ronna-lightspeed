@@ -4,15 +4,15 @@ use serde_json::Value;
 use crate::chat::{Block, Role};
 
 use super::StoreError;
-const BLOCKS_QUERY: &str = "SELECT b.id, b.role, b.block_type, b.created_at,
-            bt.content,
-            bq.start_block_id, bq.start_pos, bq.end_block_id, bq.end_pos,
-            bc.language, bc.content,
-            btc.tool_call_id, btc.name, btc.input,
-            bstc.tool_call_id, bstc.name, bstc.input,
+const BLOCKS_QUERY: &str = "SELECT b.id, b.block_type, b.created_at,
+            bt.role, bt.content,
+            bq.role, bq.start_block_id, bq.start_pos, bq.end_block_id, bq.end_pos,
+            bc.role, bc.language, bc.content,
+            btc.role, btc.tool_call_id, btc.name, btc.input,
+            bstc.role, bstc.tool_call_id, bstc.name, bstc.input,
             btr.tool_call_id, btr.content,
             bte.tool_call_id, bte.error,
-            bth.content, bth.title,
+            bth.role, bth.content, bth.title,
             bs.status, bs.subtitle
      FROM blocks b
      LEFT JOIN block_text bt ON bt.block_id = b.id
@@ -51,70 +51,63 @@ pub(super) fn load_single_block(
     Ok(block.map(|b| resolve_quotes(conn, vec![b]).into_iter().next().unwrap()))
 }
 
+fn parse_role(s: Option<String>) -> Option<Role> {
+    match s.as_deref() {
+        Some("assistant") => Some(Role::Assistant),
+        Some("system") => Some(Role::System),
+        Some("tool") => Some(Role::Tool),
+        Some("user") => Some(Role::User),
+        _ => None,
+    }
+}
+
 fn row_to_block(row: &rusqlite::Row<'_>) -> rusqlite::Result<Block> {
     let id: i64 = row.get(0)?;
-    let role_str: String = row.get(1)?;
-    let block_type: String = row.get(2)?;
-    let created_at: String = row.get(3)?;
-
-    let role = match role_str.as_str() {
-        "assistant" => Role::Assistant,
-        "system" => Role::System,
-        "tool" => Role::Tool,
-        _ => Role::User,
-    };
+    let block_type: String = row.get(1)?;
+    let created_at: String = row.get(2)?;
 
     let mut fields = serde_json::Map::new();
+    let mut role: Option<Role> = None;
 
     match block_type.as_str() {
         "text" | "streaming" | "system_prompt" => {
+            role = parse_role(row.get(3)?);
             fields.insert(
                 "content".into(),
                 Value::String(row.get::<_, Option<String>>(4)?.unwrap_or_default()),
             );
         }
         "quote" => {
+            role = parse_role(row.get(5)?);
             fields.insert(
                 "start_block_id".into(),
-                Value::Number(row.get::<_, i64>(5)?.into()),
-            );
-            fields.insert(
-                "start_pos".into(),
                 Value::Number(row.get::<_, i64>(6)?.into()),
             );
             fields.insert(
-                "end_block_id".into(),
+                "start_pos".into(),
                 Value::Number(row.get::<_, i64>(7)?.into()),
             );
             fields.insert(
-                "end_pos".into(),
+                "end_block_id".into(),
                 Value::Number(row.get::<_, i64>(8)?.into()),
+            );
+            fields.insert(
+                "end_pos".into(),
+                Value::Number(row.get::<_, i64>(9)?.into()),
             );
             fields.insert("text".into(), Value::String(String::new()));
         }
         "code" => {
-            let lang: Option<String> = row.get(9)?;
+            role = parse_role(row.get(10)?);
+            let lang: Option<String> = row.get(11)?;
             fields.insert("language".into(), lang.map_or(Value::Null, Value::String));
             fields.insert(
                 "content".into(),
-                Value::String(row.get::<_, Option<String>>(10)?.unwrap_or_default()),
+                Value::String(row.get::<_, Option<String>>(12)?.unwrap_or_default()),
             );
         }
         "tool_call" => {
-            fields.insert(
-                "tool_call_id".into(),
-                Value::String(row.get::<_, Option<String>>(11)?.unwrap_or_default()),
-            );
-            fields.insert(
-                "name".into(),
-                Value::String(row.get::<_, Option<String>>(12)?.unwrap_or_default()),
-            );
-            fields.insert(
-                "input".into(),
-                Value::String(row.get::<_, Option<String>>(13)?.unwrap_or_default()),
-            );
-        }
-        "streaming_tool_call" => {
+            role = parse_role(row.get(13)?);
             fields.insert(
                 "tool_call_id".into(),
                 Value::String(row.get::<_, Option<String>>(14)?.unwrap_or_default()),
@@ -128,38 +121,54 @@ fn row_to_block(row: &rusqlite::Row<'_>) -> rusqlite::Result<Block> {
                 Value::String(row.get::<_, Option<String>>(16)?.unwrap_or_default()),
             );
         }
+        "streaming_tool_call" => {
+            role = parse_role(row.get(17)?);
+            fields.insert(
+                "tool_call_id".into(),
+                Value::String(row.get::<_, Option<String>>(18)?.unwrap_or_default()),
+            );
+            fields.insert(
+                "name".into(),
+                Value::String(row.get::<_, Option<String>>(19)?.unwrap_or_default()),
+            );
+            fields.insert(
+                "input".into(),
+                Value::String(row.get::<_, Option<String>>(20)?.unwrap_or_default()),
+            );
+        }
         "tool_result" => {
             fields.insert(
                 "tool_call_id".into(),
-                Value::String(row.get::<_, Option<String>>(17)?.unwrap_or_default()),
+                Value::String(row.get::<_, Option<String>>(21)?.unwrap_or_default()),
             );
             fields.insert(
                 "content".into(),
-                Value::String(row.get::<_, Option<String>>(18)?.unwrap_or_default()),
+                Value::String(row.get::<_, Option<String>>(22)?.unwrap_or_default()),
             );
         }
         "tool_error" => {
             fields.insert(
                 "tool_call_id".into(),
-                Value::String(row.get::<_, Option<String>>(19)?.unwrap_or_default()),
+                Value::String(row.get::<_, Option<String>>(23)?.unwrap_or_default()),
             );
             fields.insert(
                 "error".into(),
-                Value::String(row.get::<_, Option<String>>(20)?.unwrap_or_default()),
+                Value::String(row.get::<_, Option<String>>(24)?.unwrap_or_default()),
             );
         }
         "thinking" | "streaming_thinking" => {
+            role = parse_role(row.get(25)?);
             fields.insert(
                 "content".into(),
-                Value::String(row.get::<_, Option<String>>(21)?.unwrap_or_default()),
+                Value::String(row.get::<_, Option<String>>(26)?.unwrap_or_default()),
             );
         }
         "status" => {
             fields.insert(
                 "status".into(),
-                Value::String(row.get::<_, Option<String>>(23)?.unwrap_or_default()),
+                Value::String(row.get::<_, Option<String>>(28)?.unwrap_or_default()),
             );
-            let subtitle: Option<String> = row.get(24)?;
+            let subtitle: Option<String> = row.get(29)?;
             fields.insert(
                 "subtitle".into(),
                 subtitle.map_or(Value::Null, Value::String),

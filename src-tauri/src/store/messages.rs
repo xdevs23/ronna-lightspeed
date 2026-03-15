@@ -9,13 +9,12 @@ use super::{Store, StoreError, now_iso8601};
 pub(super) fn insert_block(
     conn: &Connection,
     conversation_id: i64,
-    role: &str,
     block_type: &str,
 ) -> Result<i64, StoreError> {
     let now = now_iso8601();
     conn.execute(
-        "INSERT INTO blocks (role, block_type, created_at) VALUES (?1, ?2, ?3)",
-        params![role, block_type, now],
+        "INSERT INTO blocks (block_type, created_at) VALUES (?1, ?2)",
+        params![block_type, now],
     )?;
     let block_id = conn.last_insert_rowid();
     conn.execute(
@@ -56,10 +55,10 @@ impl Store {
         content: String,
     ) -> Result<i64, StoreError> {
         self.run(move |conn| {
-            let block_id = insert_block(conn, conversation_id, role.as_str(), "text")?;
+            let block_id = insert_block(conn, conversation_id, "text")?;
             conn.execute(
-                "INSERT INTO block_text (block_id, content) VALUES (?1, ?2)",
-                params![block_id, content],
+                "INSERT INTO block_text (block_id, role, content) VALUES (?1, ?2, ?3)",
+                params![block_id, role.as_str(), content],
             )?;
             Ok(block_id)
         }).await
@@ -71,9 +70,9 @@ impl Store {
         content: String,
     ) -> Result<i64, StoreError> {
         self.run(move |conn| {
-            let block_id = insert_block(conn, conversation_id, "system", "system_prompt")?;
+            let block_id = insert_block(conn, conversation_id, "system_prompt")?;
             conn.execute(
-                "INSERT INTO block_text (block_id, content) VALUES (?1, ?2)",
+                "INSERT INTO block_text (block_id, role, content) VALUES (?1, 'system', ?2)",
                 params![block_id, content],
             )?;
             Ok(block_id)
@@ -86,10 +85,10 @@ impl Store {
         role: Role,
     ) -> Result<i64, StoreError> {
         self.run(move |conn| {
-            let block_id = insert_block(conn, conversation_id, role.as_str(), "streaming")?;
+            let block_id = insert_block(conn, conversation_id, "streaming")?;
             conn.execute(
-                "INSERT INTO block_text (block_id, content) VALUES (?1, '')",
-                [block_id],
+                "INSERT INTO block_text (block_id, role, content) VALUES (?1, ?2, '')",
+                params![block_id, role.as_str()],
             )?;
             Ok(block_id)
         }).await
@@ -101,10 +100,10 @@ impl Store {
         role: Role,
     ) -> Result<i64, StoreError> {
         self.run(move |conn| {
-            let block_id = insert_block(conn, conversation_id, role.as_str(), "thinking")?;
+            let block_id = insert_block(conn, conversation_id, "thinking")?;
             conn.execute(
-                "INSERT INTO block_thinking (block_id, content) VALUES (?1, '')",
-                [block_id],
+                "INSERT INTO block_thinking (block_id, role, content) VALUES (?1, ?2, '')",
+                params![block_id, role.as_str()],
             )?;
             Ok(block_id)
         }).await
@@ -116,10 +115,10 @@ impl Store {
         role: Role,
     ) -> Result<i64, StoreError> {
         self.run(move |conn| {
-            let block_id = insert_block(conn, conversation_id, role.as_str(), "streaming_thinking")?;
+            let block_id = insert_block(conn, conversation_id, "streaming_thinking")?;
             conn.execute(
-                "INSERT INTO block_thinking (block_id, content) VALUES (?1, '')",
-                [block_id],
+                "INSERT INTO block_thinking (block_id, role, content) VALUES (?1, ?2, '')",
+                params![block_id, role.as_str()],
             )?;
             Ok(block_id)
         }).await
@@ -134,10 +133,10 @@ impl Store {
         input: String,
     ) -> Result<i64, StoreError> {
         self.run(move |conn| {
-            let block_id = insert_block(conn, conversation_id, role.as_str(), "tool_call")?;
+            let block_id = insert_block(conn, conversation_id, "tool_call")?;
             conn.execute(
-                "INSERT INTO block_tool_call (block_id, tool_call_id, name, input) VALUES (?1, ?2, ?3, ?4)",
-                params![block_id, tool_call_id, name, input],
+                "INSERT INTO block_tool_call (block_id, role, tool_call_id, name, input) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![block_id, role.as_str(), tool_call_id, name, input],
             )?;
             Ok(block_id)
         }).await
@@ -151,10 +150,10 @@ impl Store {
         name: String,
     ) -> Result<i64, StoreError> {
         self.run(move |conn| {
-            let block_id = insert_block(conn, conversation_id, role.as_str(), "streaming_tool_call")?;
+            let block_id = insert_block(conn, conversation_id, "streaming_tool_call")?;
             conn.execute(
-                "INSERT INTO block_streaming_tool_call (block_id, tool_call_id, name, input) VALUES (?1, ?2, ?3, '')",
-                params![block_id, tool_call_id, name],
+                "INSERT INTO block_streaming_tool_call (block_id, role, tool_call_id, name, input) VALUES (?1, ?2, ?3, ?4, '')",
+                params![block_id, role.as_str(), tool_call_id, name],
             )?;
             Ok(block_id)
         }).await
@@ -199,12 +198,11 @@ impl Store {
     pub async fn insert_tool_result_block(
         &self,
         conversation_id: i64,
-        role: Role,
         tool_call_id: String,
         content: String,
     ) -> Result<i64, StoreError> {
         self.run(move |conn| {
-            let block_id = insert_block(conn, conversation_id, role.as_str(), "tool_result")?;
+            let block_id = insert_block(conn, conversation_id, "tool_result")?;
             conn.execute(
                 "INSERT INTO block_tool_result (block_id, tool_call_id, content) VALUES (?1, ?2, ?3)",
                 params![block_id, tool_call_id, content],
@@ -216,12 +214,11 @@ impl Store {
     pub async fn insert_tool_error_block(
         &self,
         conversation_id: i64,
-        role: Role,
         tool_call_id: String,
         error: String,
     ) -> Result<i64, StoreError> {
         self.run(move |conn| {
-            let block_id = insert_block(conn, conversation_id, role.as_str(), "tool_error")?;
+            let block_id = insert_block(conn, conversation_id, "tool_error")?;
             conn.execute(
                 "INSERT INTO block_tool_error (block_id, tool_call_id, error) VALUES (?1, ?2, ?3)",
                 params![block_id, tool_call_id, error],
@@ -233,12 +230,11 @@ impl Store {
     pub async fn insert_status_block(
         &self,
         conversation_id: i64,
-        role: Role,
         status: String,
         subtitle: Option<String>,
     ) -> Result<i64, StoreError> {
         self.run(move |conn| {
-            let block_id = insert_block(conn, conversation_id, role.as_str(), "status")?;
+            let block_id = insert_block(conn, conversation_id, "status")?;
             conn.execute(
                 "INSERT INTO block_status (block_id, status, subtitle) VALUES (?1, ?2, ?3)",
                 params![block_id, status, subtitle],
@@ -278,9 +274,9 @@ impl Store {
             for block in &blocks {
                 match block {
                     InputBlock::Text { content } => {
-                        let block_id = insert_block(conn, conversation_id, "user", "text")?;
+                        let block_id = insert_block(conn, conversation_id, "text")?;
                         conn.execute(
-                            "INSERT INTO block_text (block_id, content) VALUES (?1, ?2)",
+                            "INSERT INTO block_text (block_id, role, content) VALUES (?1, 'user', ?2)",
                             params![block_id, content],
                         )?;
                         ids.push(block_id);
@@ -291,10 +287,10 @@ impl Store {
                         end_block_id,
                         end_pos,
                     } => {
-                        let block_id = insert_block(conn, conversation_id, "user", "quote")?;
+                        let block_id = insert_block(conn, conversation_id, "quote")?;
                         conn.execute(
-                            "INSERT INTO block_quote (block_id, start_block_id, start_pos, end_block_id, end_pos)
-                             VALUES (?1, ?2, ?3, ?4, ?5)",
+                            "INSERT INTO block_quote (block_id, role, start_block_id, start_pos, end_block_id, end_pos)
+                             VALUES (?1, 'user', ?2, ?3, ?4, ?5)",
                             params![block_id, start_block_id, start_pos, end_block_id, end_pos],
                         )?;
                         ids.push(block_id);
@@ -324,7 +320,8 @@ impl Store {
                      WHERE block_id = (
                          SELECT b.id FROM blocks b
                          JOIN conversation_blocks cb ON cb.block_id = b.id
-                         WHERE cb.conversation_id = ?2 AND b.role = ?3 AND b.block_type = ?4
+                         JOIN {table} ct ON ct.block_id = b.id
+                         WHERE cb.conversation_id = ?2 AND ct.role = ?3 AND b.block_type = ?4
                          ORDER BY b.created_at DESC, b.id DESC LIMIT 1
                      )"
                 ),
@@ -332,13 +329,16 @@ impl Store {
             )?;
             if rows > 0 {
                 conn.execute(
-                    "UPDATE blocks SET updated_at = ?1
-                     WHERE id = (
-                         SELECT b.id FROM blocks b
-                         JOIN conversation_blocks cb ON cb.block_id = b.id
-                         WHERE cb.conversation_id = ?2 AND b.role = ?3 AND b.block_type = ?4
-                         ORDER BY b.created_at DESC, b.id DESC LIMIT 1
-                     )",
+                    &format!(
+                        "UPDATE blocks SET updated_at = ?1
+                         WHERE id = (
+                             SELECT b.id FROM blocks b
+                             JOIN conversation_blocks cb ON cb.block_id = b.id
+                             JOIN {table} ct ON ct.block_id = b.id
+                             WHERE cb.conversation_id = ?2 AND ct.role = ?3 AND b.block_type = ?4
+                             ORDER BY b.created_at DESC, b.id DESC LIMIT 1
+                         )"
+                    ),
                     params![updated_at, conversation_id, role.as_str(), block_type],
                 )?;
             }
@@ -417,7 +417,8 @@ impl Store {
                  WHERE block_id = (
                      SELECT b.id FROM blocks b
                      JOIN conversation_blocks cb ON cb.block_id = b.id
-                     WHERE cb.conversation_id = ?2 AND b.role = ?3 AND b.block_type = ?4
+                     JOIN {table} ct ON ct.block_id = b.id
+                     WHERE cb.conversation_id = ?2 AND ct.role = ?3 AND b.block_type = ?4
                        {ts_filter}
                      ORDER BY b.created_at DESC, b.id DESC LIMIT 1
                  )"
@@ -438,7 +439,8 @@ impl Store {
                      WHERE id = (
                          SELECT b.id FROM blocks b
                          JOIN conversation_blocks cb ON cb.block_id = b.id
-                         WHERE cb.conversation_id = ?2 AND b.role = ?3 AND b.block_type = ?4
+                         JOIN {table} ct ON ct.block_id = b.id
+                         WHERE cb.conversation_id = ?2 AND ct.role = ?3 AND b.block_type = ?4
                          ORDER BY b.created_at DESC, b.id DESC LIMIT 1
                      )"
                 ),
@@ -483,12 +485,17 @@ impl Store {
                 "SELECT b.id FROM blocks b
                  JOIN conversation_blocks cb ON cb.block_id = b.id
                  WHERE cb.conversation_id = ?1
-                   AND b.role IN ('user', 'tool')
+                   AND (
+                       EXISTS (SELECT 1 FROM block_text bt WHERE bt.block_id = b.id AND bt.role = 'user')
+                       OR EXISTS (SELECT 1 FROM block_quote bq WHERE bq.block_id = b.id AND bq.role = 'user')
+                       OR b.block_type IN ('tool_result', 'tool_error')
+                   )
                    AND NOT EXISTS (
                        SELECT 1 FROM blocks b2
                        JOIN conversation_blocks cb2 ON cb2.block_id = b2.id
+                       JOIN block_text bt2 ON bt2.block_id = b2.id
                        WHERE cb2.conversation_id = ?1
-                         AND b2.role = 'assistant'
+                         AND bt2.role = 'assistant'
                          AND b2.id > b.id
                    )
                  ORDER BY b.id ASC"

@@ -228,6 +228,20 @@ export const useChatStore = defineStore('chat', () => {
     return forkAndSend({ blockId, model: entry, opts })
   }
 
+  async function forkSwitchSearchProvider(searchProviderKey: string | null) {
+    const convId = activeConversationId.value
+    if (!convId) return
+
+    const blocks = blockCache.get(convId) ?? []
+    const lastBlock = blocks[blocks.length - 1]
+    if (!lastBlock) return
+
+    const forked = await tauri.forkConversation(convId, lastBlock.id, undefined, searchProviderKey)
+    conversations.value = [forked, ...conversations.value]
+    activeConversationId.value = forked.id
+    blockCache.set(forked.id, await tauri.listBlocks(forked.id))
+  }
+
   async function forkNewThread(blockId: number, opts: ForkOpts = {}) {
     return forkAndSend({ blockId, newThread: true, opts })
   }
@@ -328,6 +342,7 @@ export const useChatStore = defineStore('chat', () => {
     editAndFork,
     forkDuplicate,
     forkSwitchModel,
+    forkSwitchSearchProvider,
     forkNewThread,
     unlinkFromParent,
     updateConversation,

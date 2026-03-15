@@ -3,6 +3,7 @@ use tauri::Manager;
 use crate::chat::{BusEvent, Role, StreamUsage};
 use crate::llm::types::{ProviderEvent, StreamEvent};
 use crate::provider_bus::ProviderBus;
+use crate::reactivity::ReadSignal;
 use crate::store::Store;
 use crate::turns::EventBus;
 
@@ -10,11 +11,12 @@ use crate::turns::EventBus;
 ///
 /// Listens for `Stream`/`StreamError` events, persists them as blocks
 /// in the DB, and bridges status/completion signals to the main EventBus.
-pub(crate) fn spawn(conv_id: i64, app: tauri::AppHandle) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(run(conv_id, app))
+/// When latched, all incoming events are silently discarded.
+pub(crate) fn spawn(conv_id: i64, app: tauri::AppHandle, latched: ReadSignal<bool>) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(run(conv_id, app, latched))
 }
 
-async fn run(conv_id: i64, app: tauri::AppHandle) {
+async fn run(conv_id: i64, app: tauri::AppHandle, latched: ReadSignal<bool>) {
     let provider_bus = app.state::<std::sync::Arc<ProviderBus>>();
     let mut rx = provider_bus.subscribe();
 
@@ -36,6 +38,11 @@ async fn run(conv_id: i64, app: tauri::AppHandle) {
             }
             Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
         };
+
+        if latched.get() {
+            tracing::debug!(conversation_id = conv_id, "latched — discarding provider event");
+            continue;
+        }
 
         match event {
             ProviderEvent::Stream { event: stream_event, .. } => {
@@ -208,7 +215,7 @@ async fn handle_stream_event(
 
             if stop_reason == crate::llm::types::StopReason::MaxTokens {
                 let _ = store.insert_status_block(
-                    conv_id, Role::Assistant, "error".into(), Some("Context window limit reached".into())
+                    conv_id, "error".into(), Some("Context window limit reached".into())
                 ).await;
                 bus.send(BusEvent::StreamError {
                     conversation_id: conv_id,

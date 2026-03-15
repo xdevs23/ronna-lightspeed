@@ -161,7 +161,7 @@ impl Store {
 
             for (draft_block_id, block_type) in &draft_blocks {
                 tx.execute(
-                    "INSERT INTO blocks (role, block_type, created_at) VALUES ('user', ?1, ?2)",
+                    "INSERT INTO blocks (block_type, created_at) VALUES (?1, ?2)",
                     params![block_type, now],
                 )?;
                 let block_id = tx.last_insert_rowid();
@@ -173,15 +173,15 @@ impl Store {
                 match block_type.as_str() {
                     "text" => {
                         tx.execute(
-                            "INSERT INTO block_text (block_id, content)
-                             SELECT ?1, content FROM draft_block_text WHERE block_id = ?2",
+                            "INSERT INTO block_text (block_id, role, content)
+                             SELECT ?1, 'user', content FROM draft_block_text WHERE block_id = ?2",
                             params![block_id, draft_block_id],
                         )?;
                     }
                     "quote" => {
                         tx.execute(
-                            "INSERT INTO block_quote (block_id, start_block_id, start_pos, end_block_id, end_pos)
-                             SELECT ?1, start_block_id, start_pos, end_block_id, end_pos
+                            "INSERT INTO block_quote (block_id, role, start_block_id, start_pos, end_block_id, end_pos)
+                             SELECT ?1, 'user', start_block_id, start_pos, end_block_id, end_pos
                              FROM draft_block_quote WHERE block_id = ?2",
                             params![block_id, draft_block_id],
                         )?;

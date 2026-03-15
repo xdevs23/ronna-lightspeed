@@ -398,12 +398,12 @@ mod tests {
         let b2 = s.insert_text_block(c1, Role::Assistant, "hi there".into()).await.unwrap();
 
         let block = s.find_block(b1).await.unwrap().unwrap();
-        assert_eq!(block.role, Role::User);
+        assert_eq!(block.role, Some(Role::User));
         assert_eq!(block.block_type, "text");
         assert_eq!(block.fields["content"].as_str().unwrap(), "hello");
 
         let block2 = s.find_block(b2).await.unwrap().unwrap();
-        assert_eq!(block2.role, Role::Assistant);
+        assert_eq!(block2.role, Some(Role::Assistant));
 
         let blocks = s.list_blocks(c1).await.unwrap();
         assert_eq!(blocks.len(), 2);
@@ -462,7 +462,7 @@ mod tests {
         let b2 = s.insert_text_block(c1, Role::Assistant, "hi".into()).await.unwrap();
         s.insert_text_block(c1, Role::User, "how are you".into()).await.unwrap();
 
-        let c2 = s.fork_conversation(c1, b2, None, None, None, None).await.unwrap();
+        let c2 = s.fork_conversation(c1, b2, None, None, None, None, None).await.unwrap();
         let fork = s.find_conversation(c2).await.unwrap().unwrap();
         assert_eq!(fork.parent_id, Some(c1));
 
@@ -483,9 +483,9 @@ mod tests {
         let b2 = s.insert_text_block(c1, Role::Assistant, "hi".into()).await.unwrap();
         let b3 = s.insert_text_block(c1, Role::User, "how are you".into()).await.unwrap();
 
-        s.fork_conversation(c1, b2, None, None, None, None).await.unwrap();
-        s.fork_conversation(c1, b2, None, None, None, None).await.unwrap();
-        s.fork_conversation(c1, b3, None, None, None, None).await.unwrap();
+        s.fork_conversation(c1, b2, None, None, None, None, None).await.unwrap();
+        s.fork_conversation(c1, b2, None, None, None, None, None).await.unwrap();
+        s.fork_conversation(c1, b3, None, None, None, None, None).await.unwrap();
 
         let mut bps = s.branch_points(c1).await.unwrap();
         assert_eq!(bps.len(), 2);
@@ -586,11 +586,11 @@ mod tests {
 
         let blocks = s.list_blocks(c1).await.unwrap();
         assert_eq!(blocks.len(), 3);
-        assert_eq!(blocks[0].role, Role::Assistant);
-        assert_eq!(blocks[1].role, Role::User);
+        assert_eq!(blocks[0].role, Some(Role::Assistant));
+        assert_eq!(blocks[1].role, Some(Role::User));
         assert_eq!(blocks[1].block_type, "text");
         assert_eq!(blocks[1].fields["content"].as_str().unwrap(), "promoted text");
-        assert_eq!(blocks[2].role, Role::User);
+        assert_eq!(blocks[2].role, Some(Role::User));
         assert_eq!(blocks[2].block_type, "quote");
         assert_eq!(blocks[2].fields["text"].as_str().unwrap(), "some text");
 

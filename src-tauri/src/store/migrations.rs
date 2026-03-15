@@ -67,7 +67,6 @@ const MIGRATIONS: &[&str] = &[
     -- Blocks: the primary conversational unit
     CREATE TABLE IF NOT EXISTS blocks (
         id         INTEGER PRIMARY KEY,
-        role       TEXT NOT NULL,
         block_type TEXT NOT NULL,
         created_at TEXT NOT NULL DEFAULT (datetime('now')),
         updated_at TEXT
@@ -86,11 +85,13 @@ const MIGRATIONS: &[&str] = &[
     -- Block content tables (one per block type, FK → blocks)
     CREATE TABLE IF NOT EXISTS block_text (
         block_id INTEGER PRIMARY KEY REFERENCES blocks(id) ON DELETE CASCADE,
+        role     TEXT NOT NULL,
         content  TEXT NOT NULL
     );
 
     CREATE TABLE IF NOT EXISTS block_quote (
         block_id       INTEGER PRIMARY KEY REFERENCES blocks(id) ON DELETE CASCADE,
+        role           TEXT NOT NULL,
         start_block_id INTEGER NOT NULL REFERENCES blocks(id),
         start_pos      INTEGER NOT NULL,
         end_block_id   INTEGER NOT NULL REFERENCES blocks(id),
@@ -99,12 +100,14 @@ const MIGRATIONS: &[&str] = &[
 
     CREATE TABLE IF NOT EXISTS block_code (
         block_id INTEGER PRIMARY KEY REFERENCES blocks(id) ON DELETE CASCADE,
+        role     TEXT NOT NULL,
         language TEXT,
         content  TEXT NOT NULL
     );
 
     CREATE TABLE IF NOT EXISTS block_tool_call (
         block_id     INTEGER PRIMARY KEY REFERENCES blocks(id) ON DELETE CASCADE,
+        role         TEXT NOT NULL,
         tool_call_id TEXT NOT NULL,
         name         TEXT NOT NULL,
         input        TEXT NOT NULL
@@ -112,6 +115,7 @@ const MIGRATIONS: &[&str] = &[
 
     CREATE TABLE IF NOT EXISTS block_streaming_tool_call (
         block_id     INTEGER PRIMARY KEY REFERENCES blocks(id) ON DELETE CASCADE,
+        role         TEXT NOT NULL,
         tool_call_id TEXT NOT NULL,
         name         TEXT NOT NULL,
         input        TEXT NOT NULL
@@ -131,6 +135,7 @@ const MIGRATIONS: &[&str] = &[
 
     CREATE TABLE IF NOT EXISTS block_thinking (
         block_id INTEGER PRIMARY KEY REFERENCES blocks(id) ON DELETE CASCADE,
+        role     TEXT NOT NULL,
         title    TEXT,
         content  TEXT NOT NULL
     );

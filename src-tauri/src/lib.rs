@@ -121,6 +121,25 @@ async fn get_provider_config(
     config.ok_or_else(|| "provider config not found".to_string())
 }
 
+/// Rebuild virtual search providers from current model provider instances.
+async fn refresh_virtual_search(store: &Store, registry: &ProviderRegistry, search_registry: &search::SearchRegistry) {
+    let instances = match store.list_provider_instances().await {
+        Ok(i) => i,
+        Err(_) => return,
+    };
+    let mut virtual_providers = Vec::new();
+    for inst in &instances {
+        if let Some(module) = registry.get(&inst.provider_type) {
+            if let Ok(Some(config)) = module.get_config(inst.id.clone()).await {
+                if let Some(sp) = module.search_provider(&inst.id, &config) {
+                    virtual_providers.push(sp);
+                }
+            }
+        }
+    }
+    search_registry.refresh_virtual(virtual_providers);
+}
+
 #[tauri::command]
 async fn save_provider_instance(
     id: String,
@@ -129,6 +148,7 @@ async fn save_provider_instance(
     config: serde_json::Value,
     store: tauri::State<'_, Store>,
     registry: tauri::State<'_, Deferred<ProviderRegistry>>,
+    search_registry: tauri::State<'_, Deferred<search::SearchRegistry>>,
 ) -> Result<(), String> {
     tracing::info!(id, type_id, name, "save_provider_instance: awaiting registry");
     let registry = registry.get().await;
@@ -156,6 +176,8 @@ async fn save_provider_instance(
             e.to_string()
         })?;
     tracing::info!("save_provider_instance: config saved");
+
+    refresh_virtual_search(&store, &registry, search_registry.get().await).await;
     Ok(())
 }
 
@@ -164,6 +186,7 @@ async fn delete_provider_instance(
     provider_id: String,
     store: tauri::State<'_, Store>,
     registry: tauri::State<'_, Deferred<ProviderRegistry>>,
+    search_registry: tauri::State<'_, Deferred<search::SearchRegistry>>,
 ) -> Result<(), String> {
     let registry = registry.get().await;
     let instance = store
@@ -179,7 +202,10 @@ async fn delete_provider_instance(
     store
         .delete_provider_instance(provider_id)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+
+    refresh_virtual_search(&store, &registry, search_registry.get().await).await;
+    Ok(())
 }
 
 #[tauri::command]
@@ -622,6 +648,7 @@ async fn fork_conversation(
     external_id: Option<String>,
     display_name: Option<String>,
     vendor: Option<String>,
+    search_provider_key: Option<String>,
     store: tauri::State<'_, Store>,
 ) -> Result<Conversation, String> {
     let fork_id = store
@@ -632,6 +659,7 @@ async fn fork_conversation(
             external_id,
             display_name,
             vendor,
+            search_provider_key,
         )
         .await
         .map_err(|e| e.to_string())?;

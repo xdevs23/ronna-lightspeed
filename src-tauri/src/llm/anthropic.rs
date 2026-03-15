@@ -24,9 +24,12 @@ fn blocks_to_messages(blocks: &[Block]) -> Vec<Message> {
     let mut messages = Vec::new();
     let mut i = 0;
     while i < blocks.len() {
-        let role = blocks[i].role;
+        let role = match blocks[i].role {
+            Some(r) => r,
+            None => { i += 1; continue; }
+        };
         let start = i;
-        while i < blocks.len() && blocks[i].role == role {
+        while i < blocks.len() && blocks[i].role == Some(role) {
             i += 1;
         }
         let group = &blocks[start..i];

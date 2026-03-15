@@ -5,6 +5,7 @@ use tracing::info;
 use crate::deferred::Deferred;
 use crate::llm::types::ToolDefinition;
 use crate::reactive;
+use crate::reactivity::ReadSignal;
 use crate::runtime::{self, DenoRuntime, proxy::{AppProxyHandler, LspSdkHandler}};
 use crate::search::SearchRegistry;
 use crate::store::Store;
@@ -58,14 +59,14 @@ impl ToolHandler for ExecuteCodeHandler {
         }
     }
 
-    fn spawn_reactor(&self, conv_id: i64, app: tauri::AppHandle) -> Option<JoinHandle<()>> {
-        Some(tokio::spawn(run_executor(conv_id, app)))
+    fn spawn_reactor(&self, conv_id: i64, app: tauri::AppHandle, latched: ReadSignal<bool>) -> Option<JoinHandle<()>> {
+        Some(tokio::spawn(run_executor(conv_id, app, latched)))
     }
 }
 
 /// Watches `code_executions` for pending rows, runs them in Deno, and
 /// writes results back as tool_result/tool_error blocks.
-async fn run_executor(conv_id: i64, app: tauri::AppHandle) {
+async fn run_executor(conv_id: i64, app: tauri::AppHandle, latched: ReadSignal<bool>) {
     let store = app.state::<Store>();
     let db_changes = store.changes.clone();
     let harness = runtime::harness_path(&app);
@@ -74,7 +75,9 @@ async fn run_executor(conv_id: i64, app: tauri::AppHandle) {
 
     reactive! {
         db_changes.react();
-        run_pending(conv_id, &app, &mut deno, &lsp).await;
+        if !latched.get() {
+            run_pending(conv_id, &app, &mut deno, &lsp).await;
+        }
     }
 }
 

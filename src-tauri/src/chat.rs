@@ -57,7 +57,7 @@ impl Role {
 #[derive(Debug, Clone)]
 pub struct Block {
     pub id: i64,
-    pub role: Role,
+    pub role: Option<Role>,
     pub block_type: String,
     pub created_at: String,
     pub fields: serde_json::Map<String, Value>,
@@ -68,7 +68,9 @@ impl Serialize for Block {
         use serde::ser::SerializeMap;
         let mut map = serializer.serialize_map(None)?;
         map.serialize_entry("id", &self.id)?;
-        map.serialize_entry("role", &self.role)?;
+        if let Some(role) = &self.role {
+            map.serialize_entry("role", role)?;
+        }
         map.serialize_entry("type", &self.block_type)?;
         map.serialize_entry("created_at", &self.created_at)?;
         for (k, v) in &self.fields {

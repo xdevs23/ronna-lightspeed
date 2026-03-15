@@ -30,7 +30,6 @@ use super::parse::NdjsonParser;
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(super) enum StdinMessage {
     User { message: StdinUserContent },
-    ControlCancelRequest {},
 }
 
 #[derive(serde::Serialize)]
@@ -126,12 +125,11 @@ async fn run_actor(
             event = bus_rx.recv() => {
                 match event {
                     Ok(ProviderEvent::Interrupt { conversation_id: cid, .. }) if cid == conversation_id => {
-                        if let Some(ps) = &process {
-                            let msg = StdinMessage::ControlCancelRequest {};
-                            if let Ok(json) = serde_json::to_string(&msg) {
-                                let _ = ps.stdin_tx.send(format!("{json}\n"));
-                                info!(conversation_id, "sent cancel to claude subprocess");
-                            }
+                        // Kill the process entirely. The Child has kill_on_drop(true),
+                        // so dropping it terminates the subprocess. Next turn will
+                        // spawn a fresh process with a new JSONL session.
+                        if process.take().is_some() {
+                            info!(conversation_id, "killed claude subprocess (interrupt)");
                         }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
@@ -287,7 +285,7 @@ async fn spawn_process(
     args.push(ctx.model.clone());
 
     let mut system_prompt = ctx.blocks.iter()
-        .find(|b| b.role == ChatRole::System && b.block_type == "system_prompt")
+        .find(|b| b.role == Some(ChatRole::System) && b.block_type == "system_prompt")
         .and_then(|b| b.fields.get("content").and_then(|v| v.as_str()).map(String::from))
         .unwrap_or_default();
     system_prompt.push_str(super::TOOL_INSTRUCTIONS);
@@ -403,7 +401,7 @@ async fn spawn_process(
 
 fn build_stdin_messages(blocks: &[Block], sent_block_id: i64) -> Vec<String> {
     let new_blocks: Vec<_> = blocks.iter()
-        .filter(|b| b.id > sent_block_id && b.role != ChatRole::System && b.role != ChatRole::Assistant)
+        .filter(|b| b.id > sent_block_id && b.role != Some(ChatRole::System) && b.role != Some(ChatRole::Assistant))
         .collect();
 
     if new_blocks.is_empty() {

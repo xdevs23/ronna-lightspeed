@@ -1,6 +1,6 @@
 use rusqlite::{params, OptionalExtension};
 
-use crate::chat::{Role, ToolCallResult};
+use crate::chat::ToolCallResult;
 
 use super::messages::insert_block;
 use super::{Store, StoreError};
@@ -54,7 +54,7 @@ impl Store {
         result: String,
     ) -> Result<i64, StoreError> {
         self.run(move |conn| {
-            let block_id = insert_block(conn, conversation_id, Role::Tool.as_str(), "tool_result")?;
+            let block_id = insert_block(conn, conversation_id, "tool_result")?;
             conn.execute(
                 "INSERT INTO block_tool_result (block_id, tool_call_id, content) VALUES (?1, ?2, ?3)",
                 params![block_id, tool_call_id, result],
@@ -105,7 +105,7 @@ impl Store {
         error: String,
     ) -> Result<i64, StoreError> {
         self.run(move |conn| {
-            let block_id = insert_block(conn, conversation_id, Role::Tool.as_str(), "tool_error")?;
+            let block_id = insert_block(conn, conversation_id, "tool_error")?;
             conn.execute(
                 "INSERT INTO block_tool_error (block_id, tool_call_id, error) VALUES (?1, ?2, ?3)",
                 params![block_id, tool_call_id, error],
