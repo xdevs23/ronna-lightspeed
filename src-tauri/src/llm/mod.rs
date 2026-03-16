@@ -26,3 +26,19 @@ pub(crate) trait LlmProvider: Send + Sync {
         async { Ok(vec![]) }
     }
 }
+
+/// Build the provider registry with all available provider modules.
+/// This is the only place that imports concrete provider types —
+/// callers (lib.rs) use only the ProviderRegistry abstraction.
+pub async fn build_registry(
+    mcp: std::sync::Arc<crate::runtime::mcp::McpServer>,
+    provider_bus: std::sync::Arc<crate::provider_bus::ProviderBus>,
+    tx: crate::store::StoreTx,
+) -> ProviderRegistry {
+    let mut registry = ProviderRegistry::new();
+    registry.register(Box::new(anthropic::AnthropicModule::new(tx.clone()).await));
+    registry.register(Box::new(openai::OpenAiModule::new(tx.clone()).await));
+    registry.register(Box::new(openai::OpenRouterModule::new(tx.clone()).await));
+    registry.register(Box::new(claude_code::ClaudeCodeModule::new(mcp, provider_bus, tx).await));
+    registry
+}
