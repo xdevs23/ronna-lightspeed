@@ -9,6 +9,10 @@ export interface SearchResult {
 
 export type TextKind = 'markdown' | 'plain';
 
+export interface TextOptions {
+  raw?: boolean;
+}
+
 export interface WebPage {
   readonly id: string;
   readonly url: string;
@@ -16,7 +20,10 @@ export interface WebPage {
   readonly contentLength: number;
   readonly contentType: string;
   readonly kind: TextKind;
-  text(): Promise<string>;
+  /** First 32KB of converted content. Truncated with notice if larger. */
+  text(opts?: TextOptions): Promise<string>;
+  /** Streaming async iterator over converted text chunks. */
+  lines(opts?: TextOptions): AsyncIterable<string>;
   findSnippets(query: string): Promise<string[]>;
 }
 
@@ -127,6 +134,63 @@ export async function fetch(url: string): Promise<WebPage> {
     kind: TextKind;
   };
 
+  const TEXT_LIMIT = 32 * 1024;
+
+  function makeLines(opts?: TextOptions): AsyncIterable<string> {
+    let subscription: number | null = null;
+    let done = false;
+    let buffer: string[] = [];
+    let initialized = false;
+
+    async function init(): Promise<void> {
+      if (initialized) return;
+      initialized = true;
+      const resp = (await proxyCall("web.pageText", {
+        pageId: meta.id,
+        raw: opts?.raw ?? false,
+      })) as { subscription: number };
+      subscription = resp.subscription;
+    }
+
+    async function pullBatch(): Promise<void> {
+      if (done || subscription === null) return;
+      const resp = (await proxyCall("stream.pull", {
+        subscription,
+      })) as { results: string[]; done: boolean };
+      buffer.push(...resp.results);
+      if (resp.done) done = true;
+    }
+
+    function cancel(): void {
+      if (subscription !== null && !done) {
+        const encoder = new TextEncoder();
+        const msg = makeNotification("stream.cancel", { subscription });
+        Deno.stdout.writeSync(encoder.encode(JSON.stringify(msg) + "\n"));
+        done = true;
+      }
+    }
+
+    return {
+      [Symbol.asyncIterator](): AsyncIterator<string> {
+        return {
+          async next(): Promise<IteratorResult<string>> {
+            await init();
+            if (buffer.length > 0) return { value: buffer.shift()!, done: false };
+            if (!done) {
+              await pullBatch();
+              if (buffer.length > 0) return { value: buffer.shift()!, done: false };
+            }
+            return { value: undefined as unknown as string, done: true };
+          },
+          async return(): Promise<IteratorResult<string>> {
+            cancel();
+            return { value: undefined as unknown as string, done: true };
+          },
+        };
+      },
+    };
+  }
+
   return {
     id: meta.id,
     url: meta.url,
@@ -134,9 +198,23 @@ export async function fetch(url: string): Promise<WebPage> {
     contentLength: meta.contentLength,
     contentType: meta.contentType,
     kind: meta.kind,
-    async text(): Promise<string> {
-      return (await proxyCall("web.pageText", { pageId: meta.id })) as string;
+
+    async text(opts?: TextOptions): Promise<string> {
+      let result = '';
+      for await (const chunk of makeLines(opts)) {
+        result += chunk;
+        if (result.length > TEXT_LIMIT) {
+          return result.slice(0, TEXT_LIMIT) +
+            '\n\n... truncated at 32KB, use page.lines() for full content';
+        }
+      }
+      return result;
     },
+
+    lines(opts?: TextOptions): AsyncIterable<string> {
+      return makeLines(opts);
+    },
+
     async findSnippets(query: string): Promise<string[]> {
       return (await proxyCall("web.findSnippets", {
         pageId: meta.id,

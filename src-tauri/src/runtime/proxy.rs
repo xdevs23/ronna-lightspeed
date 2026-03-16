@@ -336,18 +336,22 @@ impl Subscription for SearchSubscription {
 
 type PageCache = Arc<std::sync::Mutex<HashMap<String, String>>>;
 
-/// Streaming text subscription. Plain text streams chunk by chunk.
-/// HTML accumulates up to TEXT_LIMIT then converts to markdown.
-/// Files exceeding TEXT_LIMIT are rejected — use the file stream instead.
-struct PageTextSubscription {
-    stream: crate::file_store::FileStream,
-    content_type: String,
-    raw: bool,
-    done: bool,
+const RAW_CHUNK: usize = 32 * 1024;
+
+/// Streaming text subscription. Each pull yields one chunk from the
+/// mime handler's content stream. For raw mode, reads raw bytes from
+/// the FileStream directly.
+enum PageTextSource {
+    /// Converted content — pulls from the mime handler's iterator.
+    Converted(super::web::ContentStream),
+    /// Raw bytes — reads chunks from the file stream.
+    Raw(crate::file_store::FileStream),
 }
 
-const STREAM_CHUNK: usize = 32 * 1024;
-const TEXT_LIMIT: usize = 32 * 1024;
+struct PageTextSubscription {
+    source: PageTextSource,
+    done: bool,
+}
 
 #[async_trait::async_trait]
 impl Subscription for PageTextSubscription {
@@ -356,53 +360,33 @@ impl Subscription for PageTextSubscription {
             return Ok((Value::Array(vec![]), true));
         }
 
-        use tokio::io::AsyncReadExt;
-
-        let mime = self.content_type.split(';').next()
-            .unwrap_or(&self.content_type).trim();
-        let needs_conversion = !self.raw && matches!(mime, "text/html" | "application/xhtml+xml");
-
-        if needs_conversion {
-            let mut acc = Vec::new();
-            let mut buf = vec![0u8; STREAM_CHUNK];
-            loop {
-                let n = self.stream.read(&mut buf).await
+        match &mut self.source {
+            PageTextSource::Converted(iter) => {
+                match iter.next() {
+                    Some(Ok(chunk)) => Ok((serde_json::json!([chunk]), false)),
+                    Some(Err(e)) => {
+                        self.done = true;
+                        Err(e)
+                    }
+                    None => {
+                        self.done = true;
+                        Ok((Value::Array(vec![]), true))
+                    }
+                }
+            }
+            PageTextSource::Raw(stream) => {
+                use tokio::io::AsyncReadExt;
+                let mut buf = vec![0u8; RAW_CHUNK];
+                let n = stream.read(&mut buf).await
                     .map_err(|e| format!("stream read: {e}"))?;
-                if n == 0 { break; }
-                acc.extend_from_slice(&buf[..n]);
-                if acc.len() > TEXT_LIMIT {
+                if n == 0 {
                     self.done = true;
-                    return Err("file too large for text() — use streaming reads".into());
+                    return Ok((Value::Array(vec![]), true));
                 }
+                buf.truncate(n);
+                let text = String::from_utf8_lossy(&buf).into_owned();
+                Ok((serde_json::json!([text]), false))
             }
-
-            self.done = true;
-            if acc.is_empty() {
-                return Ok((Value::Array(vec![]), true));
-            }
-
-            let text = match super::web::route(&acc, &self.content_type) {
-                Ok(super::web::FetchOutcome::Text { content, .. }) => content,
-                Ok(super::web::FetchOutcome::Blob { .. }) => {
-                    return Err("binary content — use streaming reads".into());
-                }
-                Err(e) => return Err(e),
-            };
-
-            Ok((serde_json::json!([text]), true))
-        } else {
-            let mut buf = vec![0u8; STREAM_CHUNK];
-            let n = self.stream.read(&mut buf).await
-                .map_err(|e| format!("stream read: {e}"))?;
-
-            if n == 0 {
-                self.done = true;
-                return Ok((Value::Array(vec![]), true));
-            }
-
-            buf.truncate(n);
-            let text = String::from_utf8_lossy(&buf).into_owned();
-            Ok((serde_json::json!([text]), false))
         }
     }
 }
@@ -690,12 +674,18 @@ impl ProxyHandler for AppProxyHandler<'_> {
                     .clone();
 
                 let handle = self.file_store.open(&page_id).await?;
-                let stream = handle.stream().await?;
+
+                let source = if raw {
+                    PageTextSource::Raw(handle.stream().await?)
+                } else {
+                    let handler = super::web::handler_for(&content_type)
+                        .ok_or_else(|| format!("no handler for content type: {content_type}"))?;
+                    let content_stream = handler.stream(&handle.path())?;
+                    PageTextSource::Converted(content_stream)
+                };
 
                 return Ok(ProxyResponse::Stream(Box::new(PageTextSubscription {
-                    stream,
-                    content_type,
-                    raw,
+                    source,
                     done: false,
                 })));
             }
@@ -716,28 +706,20 @@ impl ProxyHandler for AppProxyHandler<'_> {
                     .clone();
 
                 let handle = self.file_store.open(&page_id).await?;
-                let mut stream = handle.stream().await?;
+                let handler = super::web::handler_for(&content_type)
+                    .ok_or_else(|| format!("no handler for content type: {content_type}"))?;
+                let content_stream = handler.stream(&handle.path())?;
 
-                // Read up to TEXT_LIMIT — reject larger files
-                use tokio::io::AsyncReadExt;
-                let mut bytes = Vec::new();
-                let mut buf = [0u8; STREAM_CHUNK];
-                loop {
-                    let n = stream.read(&mut buf).await
-                        .map_err(|e| format!("stream read: {e}"))?;
-                    if n == 0 { break; }
-                    bytes.extend_from_slice(&buf[..n]);
-                    if bytes.len() > TEXT_LIMIT {
-                        return Err("file too large for findSnippets — use streaming reads".into());
+                // Collect converted chunks up to 32KB for searching
+                let mut text = String::new();
+                for chunk in content_stream {
+                    let chunk = chunk?;
+                    text.push_str(&chunk);
+                    if text.len() > 32 * 1024 {
+                        text.truncate(32 * 1024);
+                        break;
                     }
                 }
-
-                let text = match super::web::route(&bytes, &content_type)? {
-                    super::web::FetchOutcome::Text { content, .. } => content,
-                    super::web::FetchOutcome::Blob { .. } => {
-                        return Err("binary content — cannot search".into());
-                    }
-                };
 
                 let snippets = find_snippets(&text, &query);
                 info!(page_id, query, count = snippets.len(), "web.findSnippets");

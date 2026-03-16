@@ -128,6 +128,11 @@ pub struct FileHandle {
 }
 
 impl FileHandle {
+    /// Get the filesystem path for this file.
+    pub fn path(&self) -> std::path::PathBuf {
+        self.store.file_path(&self.id, &self.filename)
+    }
+
     pub async fn stream(&self) -> Result<FileStream, String> {
         self.stream_from(0).await
     }
