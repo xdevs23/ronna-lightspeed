@@ -354,18 +354,22 @@ struct CachedPage {
 
 type PageCache = Arc<std::sync::Mutex<HashMap<String, CachedPage>>>;
 
-/// Streaming subscription for page text. Reads from FileStream in chunks,
-/// converts based on content type, yields text pieces.
+/// Streaming text subscription. Plain text streams chunk by chunk.
+/// HTML accumulates up to TEXT_LIMIT then converts to markdown.
+/// Files exceeding TEXT_LIMIT are rejected — use the file stream instead.
 struct PageTextSubscription {
     stream: crate::file_store::FileStream,
     content_type: String,
     raw: bool,
+    #[allow(dead_code)]
     page_id: String,
+    #[allow(dead_code)]
     pages: PageCache,
     done: bool,
 }
 
-const TEXT_CHUNK_SIZE: usize = 32 * 1024; // 32 KB per pull
+const STREAM_CHUNK: usize = 32 * 1024;
+const TEXT_LIMIT: usize = 32 * 1024;
 
 #[async_trait::async_trait]
 impl Subscription for PageTextSubscription {
@@ -375,38 +379,53 @@ impl Subscription for PageTextSubscription {
         }
 
         use tokio::io::AsyncReadExt;
-        let mut buf = vec![0u8; TEXT_CHUNK_SIZE];
-        let n = self.stream.read(&mut buf).await
-            .map_err(|e| format!("stream read: {e}"))?;
 
-        if n == 0 {
-            self.done = true;
-            return Ok((Value::Array(vec![]), true));
-        }
+        let mime = self.content_type.split(';').next()
+            .unwrap_or(&self.content_type).trim();
+        let needs_conversion = !self.raw && matches!(mime, "text/html" | "application/xhtml+xml");
 
-        buf.truncate(n);
-
-        let chunk_text = if self.raw {
-            String::from_utf8_lossy(&buf).into_owned()
-        } else {
-            // For streaming conversion: plain text passes through,
-            // HTML needs accumulation (handled by the converter).
-            // For now, route each chunk — works for plain text.
-            // HTML conversion will be refined per-format.
-            match super::web::route(&buf, &self.content_type) {
-                Ok(super::web::FetchOutcome::Text { content, .. }) => content,
-                Ok(super::web::FetchOutcome::Blob { .. }) => {
+        if needs_conversion {
+            let mut acc = Vec::new();
+            let mut buf = vec![0u8; STREAM_CHUNK];
+            loop {
+                let n = self.stream.read(&mut buf).await
+                    .map_err(|e| format!("stream read: {e}"))?;
+                if n == 0 { break; }
+                acc.extend_from_slice(&buf[..n]);
+                if acc.len() > TEXT_LIMIT {
                     self.done = true;
-                    return Err("binary content cannot be converted to text".into());
-                }
-                Err(e) => {
-                    self.done = true;
-                    return Err(e);
+                    return Err("file too large for text() — use streaming reads".into());
                 }
             }
-        };
 
-        Ok((serde_json::json!([chunk_text]), false))
+            self.done = true;
+            if acc.is_empty() {
+                return Ok((Value::Array(vec![]), true));
+            }
+
+            let text = match super::web::route(&acc, &self.content_type) {
+                Ok(super::web::FetchOutcome::Text { content, .. }) => content,
+                Ok(super::web::FetchOutcome::Blob { .. }) => {
+                    return Err("binary content — use streaming reads".into());
+                }
+                Err(e) => return Err(e),
+            };
+
+            Ok((serde_json::json!([text]), true))
+        } else {
+            let mut buf = vec![0u8; STREAM_CHUNK];
+            let n = self.stream.read(&mut buf).await
+                .map_err(|e| format!("stream read: {e}"))?;
+
+            if n == 0 {
+                self.done = true;
+                return Ok((Value::Array(vec![]), true));
+            }
+
+            buf.truncate(n);
+            let text = String::from_utf8_lossy(&buf).into_owned();
+            Ok((serde_json::json!([text]), false))
+        }
     }
 }
 

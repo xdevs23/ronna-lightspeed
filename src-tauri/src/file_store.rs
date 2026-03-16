@@ -137,10 +137,11 @@ impl FileHandle {
         let file = tokio::fs::File::open(&path).await
             .map_err(|e| format!("open: {e}"))?;
 
+        let known_size = if self.total_size > 0 { Some(self.total_size) } else { None };
         Ok(FileStream {
             file,
             cursor: offset,
-            total_size: self.total_size,
+            total_size: known_size,
             id: self.id.clone(),
             url: self.url.clone(),
             filename: self.filename.clone(),
@@ -148,47 +149,6 @@ impl FileHandle {
             chunks: Arc::clone(&self.chunks),
             pending_watch: None,
         })
-    }
-
-    /// Ensure a chunk is downloaded (or being downloaded).
-    /// Returns a watch receiver the caller can await.
-    fn ensure_chunk(&self, chunk_idx: u64) -> watch::Receiver<ChunkState> {
-        // Fast path: chunk already tracked
-        if let Some(entry) = self.chunks.get(&chunk_idx) {
-            return entry.value().clone();
-        }
-
-        // Check if already on disk (from a previous session)
-        let start = chunk_idx * CHUNK_SIZE;
-        let end = ((chunk_idx + 1) * CHUNK_SIZE).min(self.total_size);
-        if end <= start {
-            let (tx, rx) = watch::channel(ChunkState::Ready);
-            self.chunks.insert(chunk_idx, rx.clone());
-            drop(tx);
-            return rx;
-        }
-
-        let (tx, rx) = watch::channel(ChunkState::Downloading);
-        self.chunks.insert(chunk_idx, rx.clone());
-
-        // Spawn download task
-        let store = Arc::clone(&self.store);
-        let id = self.id.clone();
-        let url = self.url.clone();
-        let filename = self.filename.clone();
-
-        tokio::spawn(async move {
-            let result = download_chunk(
-                &store, &id, &filename, url.as_deref(), start as i64, end as i64,
-            ).await;
-
-            match result {
-                Ok(()) => { let _ = tx.send(ChunkState::Ready); }
-                Err(e) => { let _ = tx.send(ChunkState::Failed(e)); }
-            }
-        });
-
-        rx
     }
 }
 
@@ -256,7 +216,8 @@ async fn download_chunk(
 pub struct FileStream {
     file: tokio::fs::File,
     cursor: u64,
-    total_size: u64,
+    /// Known file size from Content-Length, or None if unknown.
+    total_size: Option<u64>,
     id: String,
     url: Option<String>,
     filename: String,
@@ -272,13 +233,13 @@ impl FileStream {
     }
 
     fn ensure_chunk(&self, chunk_idx: u64) -> watch::Receiver<ChunkState> {
-        // Reuse FileHandle's logic via the shared chunk map
         if let Some(entry) = self.chunks.get(&chunk_idx) {
             return entry.value().clone();
         }
 
+        let file_size = self.total_size.unwrap_or(u64::MAX);
         let start = chunk_idx * CHUNK_SIZE;
-        let end = ((chunk_idx + 1) * CHUNK_SIZE).min(self.total_size);
+        let end = ((chunk_idx + 1) * CHUNK_SIZE).min(file_size);
 
         let (tx, rx) = watch::channel(ChunkState::Downloading);
         self.chunks.insert(chunk_idx, rx.clone());
@@ -298,27 +259,10 @@ impl FileStream {
             }
         });
 
-        // Speculatively prefetch next chunk
-        let next = chunk_idx + 1;
-        if next * CHUNK_SIZE < self.total_size && !self.chunks.contains_key(&next) {
-            let (tx2, rx2) = watch::channel(ChunkState::Downloading);
-            self.chunks.insert(next, rx2);
-            let store = Arc::clone(&self.file_store);
-            let id = self.id.clone();
-            let url = self.url.clone();
-            let filename = self.filename.clone();
-            let next_start = next * CHUNK_SIZE;
-            let next_end = ((next + 1) * CHUNK_SIZE).min(self.total_size);
-            tokio::spawn(async move {
-                let result = download_chunk(
-                    &store, &id, &filename, url.as_deref(),
-                    next_start as i64, next_end as i64,
-                ).await;
-                match result {
-                    Ok(()) => { let _ = tx2.send(ChunkState::Ready); }
-                    Err(e) => { let _ = tx2.send(ChunkState::Failed(e)); }
-                }
-            });
+        // Speculatively prefetch next chunk — same code path, just discard the receiver
+        let prefetch_ok = self.total_size.map_or(false, |s| (chunk_idx + 1) * CHUNK_SIZE < s);
+        if prefetch_ok {
+            let _ = self.ensure_chunk(chunk_idx + 1);
         }
 
         rx
@@ -331,10 +275,6 @@ impl AsyncRead for FileStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
-        if self.cursor >= self.total_size {
-            return Poll::Ready(Ok(()));
-        }
-
         let chunk_idx = self.chunk_index();
 
         // Are we waiting on a chunk download?
@@ -415,7 +355,10 @@ impl AsyncSeek for FileStream {
         match position {
             std::io::SeekFrom::Start(pos) => self.cursor = pos,
             std::io::SeekFrom::End(offset) => {
-                self.cursor = (self.total_size as i64 + offset).max(0) as u64;
+                let size = self.total_size.ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::Unsupported, "cannot seek from end: unknown file size")
+                })?;
+                self.cursor = (size as i64 + offset).max(0) as u64;
             }
             std::io::SeekFrom::Current(offset) => {
                 self.cursor = (self.cursor as i64 + offset).max(0) as u64;

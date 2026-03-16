@@ -789,15 +789,18 @@ pub fn run() {
             let deferred_registry = Deferred::<ProviderRegistry>::new();
             let deferred_manager = Deferred::<SessionManager>::new();
             let deferred_search = Deferred::<search::SearchRegistry>::new();
+            let deferred_file_store = Deferred::<std::sync::Arc<file_store::FileStore>>::new();
 
             let registry_handle = deferred_registry.handle();
             let manager_handle = deferred_manager.handle();
             let search_handle = deferred_search.handle();
+            let file_store_handle = deferred_file_store.handle();
 
             app.manage(store);
             app.manage(deferred_registry);
             app.manage(deferred_manager);
             app.manage(deferred_search);
+            app.manage(deferred_file_store);
             app.manage(bus);
             app.manage(provider_bus);
             app.manage(tool_registry);
@@ -868,9 +871,14 @@ pub fn run() {
 
                 tracing::info!("deferred init: search registry built");
 
+                let data_dir = platform::current().data_dir();
+                let fs = file_store::FileStore::new(store.inner().clone(), &data_dir)
+                    .expect("failed to create file store");
+
                 registry_handle.set(registry);
                 manager_handle.set(manager);
                 search_handle.set(search_reg);
+                file_store_handle.set(std::sync::Arc::new(fs));
                 tracing::info!("deferred init: state published");
 
                 let registry = handle.state::<Deferred<ProviderRegistry>>();
