@@ -58,12 +58,40 @@ impl MimeHandler for HtmlHandler {
     }
 }
 
+struct PdfHandler;
+
+impl MimeHandler for PdfHandler {
+    fn accepts(&self) -> &[&str] {
+        &["application/pdf"]
+    }
+
+    fn handle(&self, bytes: &[u8], content_type: &str) -> Result<FetchOutcome, String> {
+        let doc = unpdf::parse_bytes(bytes)
+            .map_err(|e| format!("pdf parse failed: {e}"))?;
+
+        let options = unpdf::render::RenderOptions::default();
+        let content = unpdf::render::to_markdown(&doc, &options)
+            .map_err(|e| format!("pdf render failed: {e}"))?;
+
+        let title = doc.metadata.title.clone()
+            .unwrap_or_default();
+
+        Ok(FetchOutcome::Text {
+            kind: TextKind::Markdown,
+            title,
+            content,
+            content_type: content_type.into(),
+        })
+    }
+}
+
 // ─── Router ──────────────────────────────────────────────────────────────────
 
 /// Classify a mime type into a TextKind for the SDK.
 pub fn classify_mime(mime: &str) -> TextKind {
     match mime {
         "text/html" | "application/xhtml+xml" => TextKind::Markdown,
+        "application/pdf" => TextKind::Markdown,
         m if m.starts_with("text/") => TextKind::Plain,
         "application/json" => TextKind::Plain,
         _ => TextKind::Plain,
@@ -83,6 +111,7 @@ pub fn route(bytes: &[u8], content_type: &str) -> Result<FetchOutcome, String> {
 
     let handlers: &[&dyn MimeHandler] = &[
         &HtmlHandler,
+        &PdfHandler,
     ];
 
     for handler in handlers {
