@@ -20,7 +20,7 @@ impl SerperProvider {
             display_name: "Serper (Google)".into(),
             provider_key: format!("serper:{instance_id}"),
             api_key,
-            client: Client::new(),
+            client: crate::http::client(),
         })
     }
 }

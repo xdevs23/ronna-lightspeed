@@ -318,7 +318,7 @@ mod tests {
     }
 
     async fn mcp_post(port: u16, token: &str, body: Value) -> reqwest::Response {
-        reqwest::Client::new()
+        crate::http::client()
             .post(format!("http://127.0.0.1:{port}/mcp"))
             .header("Authorization", format!("Bearer {token}"))
             .json(&body)

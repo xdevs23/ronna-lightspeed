@@ -29,7 +29,7 @@ impl OpenRouterSearchProvider {
             provider_key: format!("openrouter:{provider_id}"),
             api_key,
             model,
-            client: Client::new(),
+            client: crate::http::client(),
         })
     }
 }

@@ -20,7 +20,7 @@ impl LangSearchProvider {
             display_name: "LangSearch".into(),
             provider_key: format!("langsearch:{instance_id}"),
             api_key,
-            client: Client::new(),
+            client: crate::http::client(),
         })
     }
 }

@@ -18,6 +18,7 @@ pub mod session;
 pub mod skills;
 pub mod store;
 pub mod file_store;
+pub mod http;
 pub mod ingestion;
 pub mod provider_actor;
 pub mod provider_bus;
@@ -872,7 +873,7 @@ pub fn run() {
                 tracing::info!("deferred init: search registry built");
 
                 let data_dir = platform::current().data_dir();
-                let fs = file_store::FileStore::new(store.inner().clone(), &data_dir, reqwest::Client::new())
+                let fs = file_store::FileStore::new(store.inner().clone(), &data_dir, http::client())
                     .expect("failed to create file store");
 
                 registry_handle.set(registry);

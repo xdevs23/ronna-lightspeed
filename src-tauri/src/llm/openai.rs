@@ -33,7 +33,7 @@ impl OpenAiProvider {
 
     pub fn openrouter(api_key: String, base_url: Option<String>) -> Self {
         let mut headers = HeaderMap::new();
-        headers.insert("HTTP-Referer", HeaderValue::from_static("https://ronna.dev"));
+        headers.insert("HTTP-Referer", HeaderValue::from_static("https://ronna-lightspeed.dev"));
         headers.insert("X-Title", HeaderValue::from_static("Ronna Lightspeed"));
         Self::with_headers(api_key, base_url, OPENROUTER_BASE_URL, headers)
     }
@@ -45,7 +45,7 @@ impl OpenAiProvider {
         extra_headers: HeaderMap,
     ) -> Self {
         Self {
-            client: Client::new(),
+            client: crate::http::client(),
             api_key,
             base_url: base_url.unwrap_or_else(|| default_base.to_string()),
             extra_headers,
