@@ -4,6 +4,7 @@ import type { Conversation, Block, BlockGroup, StreamStatus, BranchPoint, ForkOp
 import { textContent, groupBlocks } from '@/lib/types'
 import * as tauri from '@/lib/tauri'
 import { useLazyLoad } from '@/composables/useLazyLoad'
+import { useModelCatalog } from '@/stores/models'
 
 export const useChatStore = defineStore('chat', () => {
   const conversations = ref<Conversation[]>([])
@@ -15,6 +16,9 @@ export const useChatStore = defineStore('chat', () => {
 
   interface ConversationState { latched: boolean; workDue: boolean; workRunning: boolean }
   const conversationStates = shallowReactive(new Map<number, ConversationState>())
+
+  /** Bumped on each SearchProvidersChanged event. Components watch this to reload. */
+  const searchProvidersVersion = ref(0)
 
   const activeConversation = computed(() =>
     activeConversationId.value
@@ -317,6 +321,18 @@ export const useChatStore = defineStore('chat', () => {
         break
       }
 
+      case 'providers_changed': {
+        const catalog = useModelCatalog()
+        catalog.invalidate()
+        catalog.load()
+        break
+      }
+
+      case 'search_providers_changed': {
+        searchProvidersVersion.value++
+        break
+      }
+
     }
   }
 
@@ -349,6 +365,7 @@ export const useChatStore = defineStore('chat', () => {
     forkNewThread,
     unlinkFromParent,
     updateConversation,
+    searchProvidersVersion,
     handleBusEvent,
   }
 })

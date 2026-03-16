@@ -643,7 +643,83 @@ pub(crate) fn spawn_reactor(app: tauri::AppHandle) {
         }
     });
 
-    spawn_block_watcher(watcher_app);
+    spawn_block_watcher(watcher_app.clone());
+    spawn_settings_reactor(watcher_app);
+}
+
+/// Settings reactor — rebuilds virtual search providers when model providers change.
+/// Listens for `ProvidersChanged`, rebuilds from current DB state, emits `SearchProvidersChanged`.
+fn spawn_settings_reactor(app: tauri::AppHandle) {
+    use tauri::Manager;
+
+    let bus = app.state::<std::sync::Arc<EventBus>>();
+    let mut rx = bus.subscribe_internal();
+
+    tauri::async_runtime::spawn(async move {
+        loop {
+            match rx.recv().await {
+                Ok(BusEvent::ProvidersChanged { .. }) => {
+                    let store = app.state::<Store>();
+                    let registry = app.state::<crate::deferred::Deferred<crate::llm::ProviderRegistry>>();
+                    let search_registry = app.state::<crate::deferred::Deferred<crate::search::SearchRegistry>>();
+                    let bus = app.state::<std::sync::Arc<EventBus>>();
+
+                    let registry = registry.get().await;
+                    let search_reg = search_registry.get().await;
+
+                    let instances = store.list_provider_instances().await.unwrap_or_default();
+                    let mut virtual_providers = Vec::new();
+                    for inst in &instances {
+                        if let Some(module) = registry.get(&inst.provider_type) {
+                            if let Ok(Some(config)) = module.get_config(inst.id.clone()).await {
+                                if let Some(sp) = module.search_provider(&inst.id, &config) {
+                                    virtual_providers.push(sp);
+                                }
+                            }
+                        }
+                    }
+                    search_reg.refresh_virtual(virtual_providers);
+                    bus.send(BusEvent::SearchProvidersChanged {});
+                    tracing::info!("settings reactor: virtual search providers rebuilt");
+                }
+                Ok(BusEvent::SearchProvidersChanged { .. }) => {
+                    let store = app.state::<Store>();
+                    let search_registry = app.state::<crate::deferred::Deferred<crate::search::SearchRegistry>>();
+                    let search_reg = search_registry.get().await;
+
+                    if let Ok(search_store) = crate::search::store::SearchStore::new(store.tx()).await {
+                        if let Ok(rows) = search_store.list().await {
+                            // Rebuild all dedicated providers from DB
+                            search_reg.clear_dedicated();
+                            for row in rows {
+                                if let Some(ref key) = row.api_key {
+                                    match row.provider_type.as_str() {
+                                        "serper" => {
+                                            search_reg.register_dedicated(
+                                                crate::search::serper::SerperProvider::new(&row.id, key.clone()),
+                                            );
+                                        }
+                                        "langsearch" => {
+                                            search_reg.register_dedicated(
+                                                crate::search::langsearch::LangSearchProvider::new(&row.id, key.clone()),
+                                            );
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            tracing::info!("settings reactor: dedicated search providers rebuilt");
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                    tracing::warn!(skipped = n, "settings reactor lagged");
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
 }
 
 /// Block watcher — emits `BlocksChanged` when block-related tables change.

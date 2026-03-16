@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, onMounted, watch } from 'vue'
 import type { SearchProviderEntry } from '@/lib/types'
 import { listSearchProviders } from '@/lib/tauri'
+import { useChatStore } from '@/stores/chat'
 import { useDismiss } from '@/composables/useDismiss'
 import { Globe, ChevronDown, Check, Lock } from 'lucide-vue-next'
 import ActionButton from '@/components/shared/ActionButton.vue'
@@ -49,6 +50,9 @@ function select(key: string | null) {
 useDismiss([triggerEl, popoverEl], () => {
   open.value = false
 })
+
+const chat = useChatStore()
+watch(() => chat.searchProvidersVersion, load)
 
 onMounted(load)
 </script>

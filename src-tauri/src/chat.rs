@@ -196,6 +196,18 @@ pub enum BusEvent {
         work_due: bool,
         work_running: bool,
     },
+
+    // ─── Settings plane (global notifications) ───────────────────
+
+    /// Model provider instances changed (saved/deleted).
+    /// Frontend reloads provider list. Backend reactors rebuild
+    /// virtual search providers.
+    ProvidersChanged {},
+
+    /// Search provider list changed (dedicated saved/deleted, or
+    /// virtual providers rebuilt after ProvidersChanged).
+    /// Frontend reloads search provider list.
+    SearchProvidersChanged {},
 }
 
 /// The outcome of a tool call, as stored in the DB.
@@ -223,7 +235,9 @@ impl BusEvent {
             | Self::UnlatchRequested { conversation_id, .. }
             | Self::ConversationState { conversation_id, .. } => Some(*conversation_id),
 
-            Self::UnlatchAll { .. } => None,
+            Self::UnlatchAll { .. }
+            | Self::ProvidersChanged { .. }
+            | Self::SearchProvidersChanged { .. } => None,
         }
     }
 }

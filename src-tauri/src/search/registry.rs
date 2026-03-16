@@ -34,6 +34,11 @@ impl SearchRegistry {
         self.dedicated.write().unwrap().remove(key);
     }
 
+    /// Clear all dedicated providers. Used before a full rebuild.
+    pub fn clear_dedicated(&self) {
+        self.dedicated.write().unwrap().clear();
+    }
+
     /// Replace all virtual providers. Called when model provider instances
     /// are created, updated, or deleted.
     pub fn refresh_virtual(&self, providers: Vec<Arc<dyn SearchProvider>>) {

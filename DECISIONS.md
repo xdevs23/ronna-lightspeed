@@ -667,3 +667,48 @@ This replaces the 300+ line imperative `run_chat_stream_inner` with a reactive e
 - `BusEvent` variants — untouched
 - Block persistence operations — same, just driven by events instead of imperative loop
 - CC actor's internal subprocess management — same lifecycle, different input channel
+
+## IPC Command Pattern
+
+### Principle
+
+Tauri commands are **thin IPC boundaries**. They perform the critical write (DB save), return success/failure to the caller, then emit a bus event. All side effects are reactive — driven by listeners, never inline in the command.
+
+### Command Categories
+
+1. **Mutations** — write to DB, return `Result<(), String>`, emit notification
+2. **Queries** — read from DB/registry, return data. Triggered by bus events or on mount.
+3. **Intents** — emit a bus event, return immediately (e.g. `interrupt_conversation`)
+
+### Rules
+
+- **Commands never return data from mutations.** The caller gets Ok/Err. Data is fetched separately via query commands, triggered by the bus notification.
+- **Side effects are reactive.** If saving a provider should rebuild virtual search providers, the rebuild is a reactor that listens for `ProvidersChanged` — not code inline in the save command.
+- **Notifications chain.** `ProvidersChanged` → virtual search rebuild reactor → `SearchProvidersChanged` → frontend reloads search list. Each concern reacts to what it cares about.
+
+### Flow
+
+```
+Frontend                    Backend                     Bus
+   │                           │                          │
+   ├─ save_provider(data) ────►│                          │
+   │                           ├─ save to DB              │
+   │                           ├─ save config             │
+   │◄─ Ok(()) ─────────────────┤                          │
+   │                           ├─ emit ProvidersChanged ─►│
+   │                           │                          │
+   │  (reactor)                │  rebuild virtual search  │
+   │                           ├─ emit SearchChanged ────►│
+   │                           │                          │
+   │◄─ ProvidersChanged ───────────────────────────────────┤
+   ├─ reload provider list     │                          │
+   │◄─ SearchChanged ─────────────────────────────────────┤
+   ├─ reload search list       │                          │
+```
+
+### Why
+
+- No stale data — the bus is the single notification path
+- No manual refresh — components react to events, not lifecycle hooks
+- No coupling between concerns — the provider command doesn't know search exists
+- Consistent with the chat architecture (blocks → events → UI updates)
