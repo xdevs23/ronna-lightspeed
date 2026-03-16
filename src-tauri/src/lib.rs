@@ -872,7 +872,7 @@ pub fn run() {
                 tracing::info!("deferred init: search registry built");
 
                 let data_dir = platform::current().data_dir();
-                let fs = file_store::FileStore::new(store.inner().clone(), &data_dir)
+                let fs = file_store::FileStore::new(store.inner().clone(), &data_dir, reqwest::Client::new())
                     .expect("failed to create file store");
 
                 registry_handle.set(registry);

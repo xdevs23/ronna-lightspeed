@@ -42,10 +42,10 @@ pub struct FileStore {
 }
 
 impl FileStore {
-    pub fn new(store: Store, data_dir: &Path) -> std::io::Result<Self> {
+    pub fn new(store: Store, data_dir: &Path, client: Client) -> std::io::Result<Self> {
         let files_dir = data_dir.join("files");
         std::fs::create_dir_all(&files_dir)?;
-        Ok(Self { store, files_dir, client: Client::new() })
+        Ok(Self { store, files_dir, client })
     }
 
     pub async fn create_from_head(
@@ -191,19 +191,29 @@ async fn download_chunk(
             id.into(), start, start + bytes.len() as i64 - 1,
         ).await.map_err(|e| e.to_string())?;
     } else {
-        // No range support — download everything
-        let bytes = store.client.get(url)
+        // No range support — stream full body to disk
+        let response = store.client.get(url)
             .send().await
-            .map_err(|e| format!("download: {e}"))?
-            .bytes().await
-            .map_err(|e| format!("read body: {e}"))?;
+            .map_err(|e| format!("download: {e}"))?;
 
-        std::fs::write(&path, &bytes)
-            .map_err(|e| format!("write: {e}"))?;
+        let file = tokio::fs::File::create(&path).await
+            .map_err(|e| format!("create file: {e}"))?;
+        let mut writer = tokio::io::BufWriter::new(file);
+        let mut stream = response.bytes_stream();
 
-        let size = bytes.len() as i64;
-        if size > 0 {
-            store.store.add_attachment_range(id.into(), 0, size - 1)
+        use futures::StreamExt;
+        use tokio::io::AsyncWriteExt;
+        let mut written: i64 = 0;
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|e| format!("stream read: {e}"))?;
+            writer.write_all(&chunk).await
+                .map_err(|e| format!("write: {e}"))?;
+            written += chunk.len() as i64;
+        }
+        writer.flush().await.map_err(|e| format!("flush: {e}"))?;
+
+        if written > 0 {
+            store.store.add_attachment_range(id.into(), 0, written - 1)
                 .await.map_err(|e| e.to_string())?;
         }
     }

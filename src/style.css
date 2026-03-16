@@ -107,8 +107,8 @@
   --color-border-subtle: var(--_a-170);
   --color-outline:       var(--_a-400);
 
-  --color-hover-on-bg:      var(--_a-170);
-  --color-hover-on-surface: var(--_a-130);
+  --color-hover-on-bg:      var(--_a-230);
+  --color-hover-on-surface: var(--_a-100);
 
   --color-error:         oklch(0.65 0.20 25);
   --color-error-hover:   oklch(0.55 0.20 25);

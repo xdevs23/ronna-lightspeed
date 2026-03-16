@@ -1,5 +1,4 @@
 use std::ops::Range;
-use std::path::{Path, PathBuf};
 
 use rusqlite::params;
 
@@ -227,16 +226,6 @@ impl Store {
             Ok(())
         }).await
     }
-}
-
-/// Resolve the filesystem path for an attachment.
-pub fn attachment_path(data_dir: &Path, attachment_id: &str, filename: &str) -> PathBuf {
-    data_dir.join("files").join(format!("{attachment_id}_{filename}"))
-}
-
-/// Ensure the files directory exists.
-pub fn ensure_files_dir(data_dir: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(data_dir.join("files"))
 }
 
 use rusqlite::OptionalExtension;

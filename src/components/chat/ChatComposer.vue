@@ -224,7 +224,7 @@ defineExpose({ insertQuote, setBlocks, saveNow, reset })
           class="shrink-0 flex items-center justify-center w-7 h-7 rounded-lg transition-all duration-150"
           :class="[
             canSubmit
-              ? 'bg-accent text-white hover:bg-accent-hover'
+              ? 'bg-accent text-on-accent hover:bg-accent-hover'
               : 'text-on-surface-muted opacity-30'
           ]"
         >

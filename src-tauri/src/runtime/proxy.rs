@@ -334,25 +334,15 @@ impl Subscription for SearchSubscription {
 
 // --- Page cache: holds fetched web pages for the lifetime of an execution ---
 
-enum PageContent {
-    /// Small text content held inline (HTML→markdown, plain text).
-    Inline(String),
-    /// File-backed content stored as a persistent attachment.
-    /// The attachment_id references the attachments table and file on disk.
-    File {
-        attachment_id: String,
-        /// Lazily computed text extraction, cached after first access.
-        text_cache: Option<String>,
-    },
-}
-
-struct CachedPage {
-    url: String,
+/// Per-page state cached for the lifetime of an execution.
+/// Only holds the content type (for conversion routing) and
+/// an optional text cache. All other metadata lives in the FileHandle.
+struct PageState {
     content_type: String,
-    content: PageContent,
+    text_cache: Option<String>,
 }
 
-type PageCache = Arc<std::sync::Mutex<HashMap<String, CachedPage>>>;
+type PageCache = Arc<std::sync::Mutex<HashMap<String, PageState>>>;
 
 /// Streaming text subscription. Plain text streams chunk by chunk.
 /// HTML accumulates up to TEXT_LIMIT then converts to markdown.
@@ -687,13 +677,9 @@ impl ProxyHandler for AppProxyHandler<'_> {
                 let handle = self.file_store.create_from_head(&url).await?;
                 let kind = super::web::classify_mime(&handle.mime);
 
-                self.pages.lock().unwrap().insert(handle.id.clone(), CachedPage {
-                    url: url.clone(),
+                self.pages.lock().unwrap().insert(handle.id.clone(), PageState {
                     content_type: handle.mime.clone(),
-                    content: PageContent::File {
-                        attachment_id: handle.id.clone(),
-                        text_cache: None,
-                    },
+                    text_cache: None,
                 });
 
                 serde_json::json!({
@@ -714,17 +700,11 @@ impl ProxyHandler for AppProxyHandler<'_> {
                 let raw = params.get("raw").and_then(|v| v.as_bool()).unwrap_or(false);
 
                 // Check inline cache first
-                {
+                if !raw {
                     let pages = self.pages.lock().unwrap();
-                    if let Some(page) = pages.get(&page_id) {
-                        match &page.content {
-                            PageContent::Inline(text) => {
-                                return Ok(ProxyResponse::Value(Value::String(text.clone())));
-                            }
-                            PageContent::File { text_cache: Some(cached), .. } if !raw => {
-                                return Ok(ProxyResponse::Value(Value::String(cached.clone())));
-                            }
-                            _ => {}
+                    if let Some(state) = pages.get(&page_id) {
+                        if let Some(cached) = &state.text_cache {
+                            return Ok(ProxyResponse::Value(Value::String(cached.clone())));
                         }
                     }
                 }
@@ -761,7 +741,6 @@ impl ProxyHandler for AppProxyHandler<'_> {
                     .ok_or("web.findSnippets: missing 'query' param")?
                     .to_string();
 
-                // findSnippets needs the full text — read through stream
                 let content_type = {
                     let pages = self.pages.lock().unwrap();
                     pages.get(&page_id)
@@ -772,10 +751,19 @@ impl ProxyHandler for AppProxyHandler<'_> {
                 let handle = self.file_store.open(&page_id).await?;
                 let mut stream = handle.stream().await?;
 
+                // Read up to TEXT_LIMIT — reject larger files
                 use tokio::io::AsyncReadExt;
                 let mut bytes = Vec::new();
-                stream.read_to_end(&mut bytes).await
-                    .map_err(|e| format!("stream read: {e}"))?;
+                let mut buf = [0u8; STREAM_CHUNK];
+                loop {
+                    let n = stream.read(&mut buf).await
+                        .map_err(|e| format!("stream read: {e}"))?;
+                    if n == 0 { break; }
+                    bytes.extend_from_slice(&buf[..n]);
+                    if bytes.len() > TEXT_LIMIT {
+                        return Err("file too large for findSnippets — use streaming reads".into());
+                    }
+                }
 
                 let text = match super::web::route(&bytes, &content_type)? {
                     super::web::FetchOutcome::Text { content, .. } => content,

@@ -195,7 +195,7 @@ async function removeProvider(id: string) {
         </p>
         <ActionButton
           @click="addProvider"
-          class="flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-medium bg-accent text-white hover:bg-accent-hover transition-colors duration-150"
+          class="flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-medium bg-accent text-on-accent hover:bg-accent-hover transition-colors duration-150"
         >
           <Plus class="w-4 h-4" />
           Add search provider
@@ -343,11 +343,11 @@ async function removeProvider(id: string) {
           <ActionButton
             @click="saveEdit"
             :disabled="!canSave"
-            class="flex items-center gap-2 px-5 py-2 rounded-xl text-sm font-medium bg-accent text-white hover:bg-accent-hover disabled:opacity-30 transition-all duration-150"
+            class="flex items-center gap-2 px-5 py-2 rounded-xl text-sm font-medium bg-accent text-on-accent hover:bg-accent-hover disabled:opacity-30 transition-all duration-150"
           >
             <div
               v-if="saving"
-              class="w-3.5 h-3.5 border-2 border-white border-t-transparent rounded-full animate-spin"
+              class="w-3.5 h-3.5 border-2 border-on-accent border-t-transparent rounded-full animate-spin"
             />
             {{ saving ? 'Saving...' : isNew ? 'Add' : 'Save' }}
           </ActionButton>
