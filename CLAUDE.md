@@ -42,6 +42,6 @@ If a Tauri command needs provider-specific behavior, it **MUST** route through t
 ## Documentation
 
 - **`DECISIONS.md`** — All product and architecture decisions
-- **`PHASE2.md`** — Agent runtime, Lattice, action schema (not yet implemented)
-- **`PHASE4.md`** — Worktree manager, bubblewrap sandbox (not yet implemented)
-- **`PHASE5.md`** — Project context, roles, skills system (not yet implemented)
+- **`PHASE2.md`** — Agent runtime, Lattice, action schema (incomplete)
+- **`PHASE4.md`** — Worktree manager, bubblewrap sandbox (incomplete)
+- **`PHASE5.md`** — Project context, roles, skills system (incomplete)
