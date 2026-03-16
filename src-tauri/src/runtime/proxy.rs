@@ -332,17 +332,9 @@ impl Subscription for SearchSubscription {
     }
 }
 
-// --- Page cache: holds fetched web pages for the lifetime of an execution ---
+// --- Page state: content type per page, for conversion routing ---
 
-/// Per-page state cached for the lifetime of an execution.
-/// Only holds the content type (for conversion routing) and
-/// an optional text cache. All other metadata lives in the FileHandle.
-struct PageState {
-    content_type: String,
-    text_cache: Option<String>,
-}
-
-type PageCache = Arc<std::sync::Mutex<HashMap<String, PageState>>>;
+type PageCache = Arc<std::sync::Mutex<HashMap<String, String>>>;
 
 /// Streaming text subscription. Plain text streams chunk by chunk.
 /// HTML accumulates up to TEXT_LIMIT then converts to markdown.
@@ -351,10 +343,6 @@ struct PageTextSubscription {
     stream: crate::file_store::FileStream,
     content_type: String,
     raw: bool,
-    #[allow(dead_code)]
-    page_id: String,
-    #[allow(dead_code)]
-    pages: PageCache,
     done: bool,
 }
 
@@ -677,10 +665,7 @@ impl ProxyHandler for AppProxyHandler<'_> {
                 let handle = self.file_store.create_from_head(&url).await?;
                 let kind = super::web::classify_mime(&handle.mime);
 
-                self.pages.lock().unwrap().insert(handle.id.clone(), PageState {
-                    content_type: handle.mime.clone(),
-                    text_cache: None,
-                });
+                self.pages.lock().unwrap().insert(handle.id.clone(), handle.mime.clone());
 
                 serde_json::json!({
                     "id": handle.id,
@@ -699,34 +684,18 @@ impl ProxyHandler for AppProxyHandler<'_> {
                     .to_string();
                 let raw = params.get("raw").and_then(|v| v.as_bool()).unwrap_or(false);
 
-                // Check inline cache first
-                if !raw {
-                    let pages = self.pages.lock().unwrap();
-                    if let Some(state) = pages.get(&page_id) {
-                        if let Some(cached) = &state.text_cache {
-                            return Ok(ProxyResponse::Value(Value::String(cached.clone())));
-                        }
-                    }
-                }
-
-                let content_type = {
-                    let pages = self.pages.lock().unwrap();
-                    pages.get(&page_id)
-                        .ok_or_else(|| format!("page '{page_id}' not found"))?
-                        .content_type.clone()
-                };
+                let content_type = self.pages.lock().unwrap()
+                    .get(&page_id)
+                    .ok_or_else(|| format!("page '{page_id}' not found"))?
+                    .clone();
 
                 let handle = self.file_store.open(&page_id).await?;
                 let stream = handle.stream().await?;
 
-                let pages = Arc::clone(&self.pages);
-                let page_id_clone = page_id.clone();
                 return Ok(ProxyResponse::Stream(Box::new(PageTextSubscription {
                     stream,
                     content_type,
                     raw,
-                    page_id: page_id_clone,
-                    pages,
                     done: false,
                 })));
             }
@@ -741,12 +710,10 @@ impl ProxyHandler for AppProxyHandler<'_> {
                     .ok_or("web.findSnippets: missing 'query' param")?
                     .to_string();
 
-                let content_type = {
-                    let pages = self.pages.lock().unwrap();
-                    pages.get(&page_id)
-                        .ok_or_else(|| format!("page '{page_id}' not found"))?
-                        .content_type.clone()
-                };
+                let content_type = self.pages.lock().unwrap()
+                    .get(&page_id)
+                    .ok_or_else(|| format!("page '{page_id}' not found"))?
+                    .clone();
 
                 let handle = self.file_store.open(&page_id).await?;
                 let mut stream = handle.stream().await?;
