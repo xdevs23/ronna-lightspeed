@@ -1,12 +1,11 @@
 //! Mime-aware web content handlers.
 //!
 //! Each handler declares which content types it supports and produces
-//! a streaming iterator of text chunks from a file on disk. Rust never
-//! holds the full converted content — chunks flow through the subscription
-//! to Deno, where the agent decides how much to accumulate.
+//! a streaming iterator of text chunks from a reader. The reader is
+//! backed by the FileStore — reads transparently trigger lazy downloads.
+//! Rust never holds the full converted content.
 
-use std::io::{BufRead, BufReader, Read};
-use std::path::Path;
+use std::io::{BufRead, BufReader, Read, Seek};
 
 /// How the text content was derived.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -19,12 +18,40 @@ pub enum TextKind {
 /// A streaming iterator of text chunks produced by a mime handler.
 pub type ContentStream = Box<dyn Iterator<Item = Result<String, String>> + Send>;
 
+/// A sync reader backed by the FileStore's async FileStream.
+/// Uses `Handle::block_on` from a blocking thread to bridge async reads.
+pub struct SyncFileReader {
+    stream: crate::file_store::FileStream,
+    rt: tokio::runtime::Handle,
+}
+
+impl SyncFileReader {
+    pub fn new(stream: crate::file_store::FileStream, rt: tokio::runtime::Handle) -> Self {
+        Self { stream, rt }
+    }
+}
+
+impl Read for SyncFileReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        use tokio::io::AsyncReadExt;
+        self.rt.block_on(self.stream.read(buf))
+    }
+}
+
+impl Seek for SyncFileReader {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        use tokio::io::AsyncSeekExt;
+        self.rt.block_on(self.stream.seek(pos))
+    }
+}
+
+/// A seekable reader that can be sent across threads.
+pub trait ReadSeek: Read + Seek + Send {}
+impl<T: Read + Seek + Send> ReadSeek for T {}
+
 pub trait MimeHandler: Send + Sync {
     fn accepts(&self) -> &[&str];
-
-    /// Produce a streaming iterator of text chunks from a file on disk.
-    /// Each item is one logical chunk (a paragraph, a page, a line).
-    fn stream(&self, path: &Path) -> Result<ContentStream, String>;
+    fn stream(&self, reader: Box<dyn ReadSeek>) -> Result<ContentStream, String>;
 }
 
 // ─── Handlers ────────────────────────────────────────────────────────────────
@@ -36,11 +63,9 @@ impl MimeHandler for HtmlHandler {
         &["text/html"]
     }
 
-    fn stream(&self, path: &Path) -> Result<ContentStream, String> {
-        let mut file = std::fs::File::open(path)
-            .map_err(|e| format!("open: {e}"))?;
+    fn stream(&self, mut reader: Box<dyn ReadSeek>) -> Result<ContentStream, String> {
         let mut html = String::new();
-        file.read_to_string(&mut html)
+        reader.read_to_string(&mut html)
             .map_err(|e| format!("read: {e}"))?;
         let content = html_to_markdown_rs::convert(&html, None)
             .map_err(|e| format!("html-to-markdown: {e}"))?;
@@ -55,8 +80,8 @@ impl MimeHandler for PdfHandler {
         &["application/pdf"]
     }
 
-    fn stream(&self, path: &Path) -> Result<ContentStream, String> {
-        let doc = unpdf::parse_file(path)
+    fn stream(&self, reader: Box<dyn ReadSeek>) -> Result<ContentStream, String> {
+        let doc = unpdf::parse_reader(reader)
             .map_err(|e| format!("pdf parse: {e}"))?;
 
         let renderer = unpdf::render::StreamingRenderer::new(&doc, Default::default());
@@ -75,12 +100,9 @@ impl MimeHandler for PlainTextHandler {
         &["text/"]
     }
 
-    fn stream(&self, path: &Path) -> Result<ContentStream, String> {
-        let file = std::fs::File::open(path)
-            .map_err(|e| format!("open: {e}"))?;
-        let reader = BufReader::new(file);
-        let lines = reader.lines();
-        Ok(Box::new(lines.map(|r| r.map_err(|e| format!("read: {e}")))))
+    fn stream(&self, reader: Box<dyn ReadSeek>) -> Result<ContentStream, String> {
+        let buf: BufReader<Box<dyn ReadSeek>> = BufReader::new(reader);
+        Ok(Box::new(buf.lines().map(|r: Result<String, _>| r.map_err(|e| format!("read: {e}")))))
     }
 }
 
@@ -97,7 +119,7 @@ pub fn classify_mime(mime: &str) -> TextKind {
     }
 }
 
-/// Get a streaming handler for the given content type.
+/// Get a handler for the given content type.
 /// Returns None for binary content that can't be converted to text.
 pub fn handler_for(content_type: &str) -> Option<&'static dyn MimeHandler> {
     let mime = content_type

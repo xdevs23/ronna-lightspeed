@@ -338,57 +338,91 @@ type PageCache = Arc<std::sync::Mutex<HashMap<String, String>>>;
 
 const RAW_CHUNK: usize = 32 * 1024;
 
-/// Streaming text subscription. Each pull yields one chunk from the
-/// mime handler's content stream. For raw mode, reads raw bytes from
-/// the FileStream directly.
-enum PageTextSource {
-    /// Converted content — pulls from the mime handler's iterator.
-    Converted(super::web::ContentStream),
-    /// Raw bytes — reads chunks from the file stream.
-    Raw(crate::file_store::FileStream),
-}
-
+/// Streaming text subscription. Receives chunks from a blocking producer
+/// task via an mpsc channel. The producer either drives a MimeHandler
+/// iterator (converted mode) or reads raw bytes from the FileStream.
 struct PageTextSubscription {
-    source: PageTextSource,
-    done: bool,
+    rx: tokio::sync::mpsc::Receiver<Result<String, String>>,
 }
 
 #[async_trait::async_trait]
 impl Subscription for PageTextSubscription {
     async fn next_batch(&mut self) -> Result<(Value, bool), String> {
-        if self.done {
-            return Ok((Value::Array(vec![]), true));
-        }
-
-        match &mut self.source {
-            PageTextSource::Converted(iter) => {
-                match iter.next() {
-                    Some(Ok(chunk)) => Ok((serde_json::json!([chunk]), false)),
-                    Some(Err(e)) => {
-                        self.done = true;
-                        Err(e)
-                    }
-                    None => {
-                        self.done = true;
-                        Ok((Value::Array(vec![]), true))
-                    }
-                }
-            }
-            PageTextSource::Raw(stream) => {
-                use tokio::io::AsyncReadExt;
-                let mut buf = vec![0u8; RAW_CHUNK];
-                let n = stream.read(&mut buf).await
-                    .map_err(|e| format!("stream read: {e}"))?;
-                if n == 0 {
-                    self.done = true;
-                    return Ok((Value::Array(vec![]), true));
-                }
-                buf.truncate(n);
-                let text = String::from_utf8_lossy(&buf).into_owned();
-                Ok((serde_json::json!([text]), false))
-            }
+        match self.rx.recv().await {
+            Some(Ok(chunk)) => Ok((serde_json::json!([chunk]), false)),
+            Some(Err(e)) => Err(e),
+            None => Ok((Value::Array(vec![]), true)),
         }
     }
+}
+
+/// Spawn a blocking producer that drives a MimeHandler iterator,
+/// sending chunks through a channel. The handler reads through a
+/// SyncFileReader backed by our FileStream.
+fn spawn_converted_producer(
+    file_stream: crate::file_store::FileStream,
+    content_type: String,
+) -> tokio::sync::mpsc::Receiver<Result<String, String>> {
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    let rt = tokio::runtime::Handle::current();
+
+    tokio::task::spawn_blocking(move || {
+        let reader = super::web::SyncFileReader::new(file_stream, rt);
+        let handler = match super::web::handler_for(&content_type) {
+            Some(h) => h,
+            None => {
+                let _ = tx.blocking_send(Err(format!("no handler for: {content_type}")));
+                return;
+            }
+        };
+
+        let iter = match handler.stream(Box::new(reader)) {
+            Ok(iter) => iter,
+            Err(e) => {
+                let _ = tx.blocking_send(Err(e));
+                return;
+            }
+        };
+
+        for chunk in iter {
+            if tx.blocking_send(chunk).is_err() {
+                break; // receiver dropped (agent stopped reading)
+            }
+        }
+    });
+
+    rx
+}
+
+/// Spawn a blocking producer for raw byte streaming.
+fn spawn_raw_producer(
+    file_stream: crate::file_store::FileStream,
+) -> tokio::sync::mpsc::Receiver<Result<String, String>> {
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    let rt = tokio::runtime::Handle::current();
+
+    tokio::task::spawn_blocking(move || {
+        use std::io::Read;
+        let mut reader = super::web::SyncFileReader::new(file_stream, rt);
+        let mut buf = vec![0u8; RAW_CHUNK];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let text = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    if tx.blocking_send(Ok(text)).is_err() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.blocking_send(Err(format!("read: {e}")));
+                    break;
+                }
+            }
+        }
+    });
+
+    rx
 }
 
 
@@ -674,20 +708,15 @@ impl ProxyHandler for AppProxyHandler<'_> {
                     .clone();
 
                 let handle = self.file_store.open(&page_id).await?;
+                let file_stream = handle.stream().await?;
 
-                let source = if raw {
-                    PageTextSource::Raw(handle.stream().await?)
+                let rx = if raw {
+                    spawn_raw_producer(file_stream)
                 } else {
-                    let handler = super::web::handler_for(&content_type)
-                        .ok_or_else(|| format!("no handler for content type: {content_type}"))?;
-                    let content_stream = handler.stream(&handle.path())?;
-                    PageTextSource::Converted(content_stream)
+                    spawn_converted_producer(file_stream, content_type)
                 };
 
-                return Ok(ProxyResponse::Stream(Box::new(PageTextSubscription {
-                    source,
-                    done: false,
-                })));
+                return Ok(ProxyResponse::Stream(Box::new(PageTextSubscription { rx })));
             }
 
             "web.findSnippets" => {
@@ -706,20 +735,26 @@ impl ProxyHandler for AppProxyHandler<'_> {
                     .clone();
 
                 let handle = self.file_store.open(&page_id).await?;
-                let handler = super::web::handler_for(&content_type)
-                    .ok_or_else(|| format!("no handler for content type: {content_type}"))?;
-                let content_stream = handler.stream(&handle.path())?;
+                let file_stream = handle.stream().await?;
 
-                // Collect converted chunks up to 32KB for searching
-                let mut text = String::new();
-                for chunk in content_stream {
-                    let chunk = chunk?;
-                    text.push_str(&chunk);
-                    if text.len() > 32 * 1024 {
-                        text.truncate(32 * 1024);
-                        break;
+                // Run conversion on blocking thread, collect up to 32KB
+                let text = tokio::task::spawn_blocking(move || {
+                    let rt = tokio::runtime::Handle::current();
+                    let reader = super::web::SyncFileReader::new(file_stream, rt);
+                    let handler = super::web::handler_for(&content_type)
+                        .ok_or_else(|| format!("no handler for: {content_type}"))?;
+                    let iter = handler.stream(Box::new(reader))?;
+
+                    let mut text = String::new();
+                    for chunk in iter {
+                        text.push_str(&chunk?);
+                        if text.len() > 32 * 1024 {
+                            text.truncate(32 * 1024);
+                            break;
+                        }
                     }
-                }
+                    Ok::<_, String>(text)
+                }).await.map_err(|e| format!("spawn_blocking: {e}"))??;
 
                 let snippets = find_snippets(&text, &query);
                 info!(page_id, query, count = snippets.len(), "web.findSnippets");
