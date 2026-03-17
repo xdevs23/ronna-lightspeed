@@ -12,7 +12,6 @@ import type { InboundMessage } from "./sdk/jsonrpc.ts";
 const originalConsole = { ...console };
 for (const level of ["log", "warn", "error", "info", "debug"] as const) {
   console[level] = (...args: unknown[]) => {
-    originalConsole[level](...args);
     writeLine(makeNotification("console", { level, args }));
   };
 }
