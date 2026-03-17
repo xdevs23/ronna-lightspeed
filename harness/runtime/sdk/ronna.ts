@@ -1,6 +1,9 @@
 type JsonObject = { [key: string]: JsonValue };
 type JsonValue = string | number | boolean | null | JsonValue[] | JsonObject;
 
+/** Diagnostics collected during execution, surfaced in the tool result. */
+export const diagnostics: string[] = [];
+
 interface SubmitEntry {
   value: JsonObject;
   priority: number;
@@ -60,6 +63,14 @@ export function createRonna(): RonnaGlobal {
     submit(value: JsonValue, priority = 0): void {
       if (value !== null && typeof value === "object" && !Array.isArray(value)) {
         rejectUndefined(value as Record<string, unknown>, "Ronna.submit()");
+        for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
+          if (val instanceof Promise) {
+            diagnostics.push(
+              `Ronna.submit() contains an unresolved Promise for '${key}' — use await before submitting`
+            );
+            (value as Record<string, unknown>)[key] = null;
+          }
+        }
       }
       submits.push({ value: toObject(value), priority, order: callOrder++ });
     },

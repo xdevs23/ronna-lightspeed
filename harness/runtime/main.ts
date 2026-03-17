@@ -4,12 +4,11 @@ import {
   resolveResponse, sendResponse, sendErrorResponse,
   writeLine, parseMessage, makeNotification,
 } from "./sdk/mod.ts";
-import { createRonna } from "./sdk/ronna.ts";
+import { createRonna, diagnostics } from "./sdk/ronna.ts";
 import { EXECUTION_ERROR } from "./sdk/jsonrpc.ts";
 import type { InboundMessage } from "./sdk/jsonrpc.ts";
 
 // Override console methods — capture as diagnostics + forward as notifications
-const diagnostics: string[] = [];
 let consoleCaptureActive = false;
 
 for (const level of ["log", "warn", "error", "info", "debug"] as const) {
