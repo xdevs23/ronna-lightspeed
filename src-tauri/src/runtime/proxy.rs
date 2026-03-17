@@ -433,15 +433,37 @@ fn spawn_raw_producer(
 /// structural context (full list items, headings, etc.).
 fn find_snippets(markdown: &str, query: &str) -> Vec<String> {
     let query_lower = query.to_lowercase();
-    let md_lower = markdown.to_lowercase();
+    let query_chars: Vec<char> = query_lower.chars().collect();
     let mut snippets = Vec::new();
-    let mut search_from = 0;
 
-    while let Some(pos) = md_lower[search_from..].find(&query_lower) {
-        let abs_pos = search_from + pos;
-        let snippet = expand_to_context(markdown, abs_pos, query.len());
-        snippets.push(snippet);
-        search_from = abs_pos + query.len();
+    if query_chars.is_empty() { return snippets; }
+
+    // Search case-insensitively on the original string, tracking byte
+    // positions that are valid in the original (not in a lowercased copy,
+    // which can have different byte lengths for Unicode characters).
+    let chars: Vec<(usize, char)> = markdown.char_indices().collect();
+    let lower_chars: Vec<char> = chars.iter().map(|(_, c)| {
+        let mut buf = [0u8; 4];
+        let s = c.encode_utf8(&mut buf);
+        s.to_lowercase().chars().next().unwrap_or(*c)
+    }).collect();
+
+    let mut i = 0;
+    while i + query_chars.len() <= lower_chars.len() {
+        if lower_chars[i..i + query_chars.len()] == query_chars[..] {
+            let byte_pos = chars[i].0;
+            let match_end = if i + query_chars.len() < chars.len() {
+                chars[i + query_chars.len()].0
+            } else {
+                markdown.len()
+            };
+            let match_len = match_end - byte_pos;
+            let snippet = expand_to_context(markdown, byte_pos, match_len);
+            snippets.push(snippet);
+            i += query_chars.len();
+        } else {
+            i += 1;
+        }
     }
 
     snippets
