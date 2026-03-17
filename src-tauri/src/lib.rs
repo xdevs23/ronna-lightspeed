@@ -691,8 +691,11 @@ fn list_branches(project_path: String) -> Result<Vec<String>, String> {
 
 
 pub fn run() {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_|
+        EnvFilter::new("info,lopdf=warn,reqwest=warn,hyper=warn,hyper_util=warn")
+    );
     fmt()
-        .with_env_filter(EnvFilter::from_default_env())
+        .with_env_filter(filter)
         .json()
         .init();
 
