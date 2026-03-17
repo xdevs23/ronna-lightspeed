@@ -495,6 +495,8 @@ fn next_paragraph(text: &str, block_end: usize) -> Option<std::ops::Range<usize>
         }
         end += 1;
     }
+    let start = snap_to_char_boundary(text, start, true);
+    let end = snap_to_char_boundary(text, end, false);
     Some(start..end)
 }
 
@@ -522,30 +524,36 @@ fn expand_to_context(text: &str, pos: usize, match_len: usize) -> String {
     }
 }
 
+/// Snap a byte offset to the nearest valid UTF-8 character boundary.
+fn snap_to_char_boundary(text: &str, pos: usize, forward: bool) -> usize {
+    if text.is_char_boundary(pos) { return pos; }
+    if forward {
+        let mut p = pos;
+        while p < text.len() && !text.is_char_boundary(p) { p += 1; }
+        p
+    } else {
+        let mut p = pos;
+        while p > 0 && !text.is_char_boundary(p) { p -= 1; }
+        p
+    }
+}
+
 /// Expand to sentence boundaries (`. `, `! `, `? `, or newlines).
 fn expand_to_sentences(text: &str, pos: usize, match_len: usize) -> String {
     let bytes = text.as_bytes();
 
-    // Scan backward for sentence start
     let mut start = pos;
     while start > 0 {
         let b = bytes[start - 1];
-        if b == b'\n' {
-            break;
-        }
-        if start >= 2 && matches!(bytes[start - 2], b'.' | b'!' | b'?') && b == b' ' {
-            break;
-        }
+        if b == b'\n' { break; }
+        if start >= 2 && matches!(bytes[start - 2], b'.' | b'!' | b'?') && b == b' ' { break; }
         start -= 1;
     }
 
-    // Scan forward for sentence end
     let mut end = pos + match_len;
     while end < bytes.len() {
         let b = bytes[end];
-        if b == b'\n' {
-            break;
-        }
+        if b == b'\n' { break; }
         if matches!(b, b'.' | b'!' | b'?') && end + 1 < bytes.len() && bytes[end + 1] == b' ' {
             end += 1;
             break;
@@ -553,6 +561,8 @@ fn expand_to_sentences(text: &str, pos: usize, match_len: usize) -> String {
         end += 1;
     }
 
+    let start = snap_to_char_boundary(text, start, true);
+    let end = snap_to_char_boundary(text, end, false);
     text[start..end].trim().to_string()
 }
 
@@ -561,30 +571,22 @@ fn expand_to_sentences(text: &str, pos: usize, match_len: usize) -> String {
 fn expand_to_block(text: &str, pos: usize) -> String {
     let bytes = text.as_bytes();
 
-    // Scan backward for block start (blank line or heading)
     let mut start = pos;
     while start > 0 {
-        if start >= 2 && bytes[start - 1] == b'\n' && bytes[start - 2] == b'\n' {
-            break;
-        }
-        if bytes[start] == b'#' && (start == 0 || bytes[start - 1] == b'\n') {
-            break;
-        }
+        if start >= 2 && bytes[start - 1] == b'\n' && bytes[start - 2] == b'\n' { break; }
+        if bytes[start] == b'#' && (start == 0 || bytes[start - 1] == b'\n') { break; }
         start -= 1;
     }
 
-    // Scan forward for block end
     let mut end = pos;
     while end < bytes.len() {
-        if end + 1 < bytes.len() && bytes[end] == b'\n' && bytes[end + 1] == b'\n' {
-            break;
-        }
-        if end + 1 < bytes.len() && bytes[end] == b'\n' && bytes[end + 1] == b'#' {
-            break;
-        }
+        if end + 1 < bytes.len() && bytes[end] == b'\n' && bytes[end + 1] == b'\n' { break; }
+        if end + 1 < bytes.len() && bytes[end] == b'\n' && bytes[end + 1] == b'#' { break; }
         end += 1;
     }
 
+    let start = snap_to_char_boundary(text, start, true);
+    let end = snap_to_char_boundary(text, end, false);
     text[start..end].trim().to_string()
 }
 
