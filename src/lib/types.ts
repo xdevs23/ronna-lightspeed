@@ -282,7 +282,7 @@ export type BusEvent = { seq: number; ts: number } & (
   | { type: 'unlatch_requested'; conversation_id: number }
   | { type: 'unlatch_all' }
   // State plane (backend state → frontend)
-  | { type: 'conversation_state'; conversation_id: number; latched: boolean; work_due: boolean; work_running: boolean }
+  | { type: 'conversation_state'; conversation_id: number; latched: boolean; work_due: boolean }
   // Settings plane (global notifications)
   | { type: 'providers_changed' }
   | { type: 'search_providers_changed' }

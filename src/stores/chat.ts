@@ -14,7 +14,7 @@ export const useChatStore = defineStore('chat', () => {
   const streamErrors = shallowReactive(new Map<number, string>())
   const branchPoints = shallowReactive(new Map<number, BranchPoint[]>())
 
-  interface ConversationState { latched: boolean; workDue: boolean; workRunning: boolean }
+  interface ConversationState { latched: boolean; workDue: boolean }
   const conversationStates = shallowReactive(new Map<number, ConversationState>())
 
   /** Bumped on each SearchProvidersChanged event. Components watch this to reload. */
@@ -86,12 +86,12 @@ export const useChatStore = defineStore('chat', () => {
     if (!activeConversationId.value) return false
     const state = conversationStates.get(activeConversationId.value)
     if (!state) return false
-    return (state.workDue || state.workRunning) && !state.latched
+    return state.workDue && !state.latched
   })
   const streamingConversations = computed(() => {
     const set = new Set<number>()
     for (const [id, state] of conversationStates) {
-      if ((state.workDue || state.workRunning) && !state.latched) set.add(id)
+      if (state.workDue && !state.latched) set.add(id)
     }
     return set
   })
@@ -313,7 +313,6 @@ export const useChatStore = defineStore('chat', () => {
         conversationStates.set(event.conversation_id, {
           latched: event.latched,
           workDue: event.work_due,
-          workRunning: event.work_running,
         })
         if (event.latched) {
           streamStatuses.delete(event.conversation_id)

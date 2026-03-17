@@ -194,7 +194,6 @@ pub enum BusEvent {
         conversation_id: i64,
         latched: bool,
         work_due: bool,
-        work_running: bool,
     },
 
     // ─── Settings plane (global notifications) ───────────────────

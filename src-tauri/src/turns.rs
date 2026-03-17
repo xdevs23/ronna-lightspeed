@@ -137,7 +137,6 @@ struct ConversationActor {
     app: tauri::AppHandle,
     mailbox: tokio::sync::mpsc::UnboundedReceiver<BusEvent>,
     write_latched: WriteSignal<bool>,
-    write_streaming: WriteSignal<bool>,
 }
 
 impl ConversationActor {
@@ -191,7 +190,6 @@ impl ConversationActor {
             }
         }
 
-        self.write_streaming.set(false);
         self.write_latched.set(false);
     }
 
@@ -214,7 +212,6 @@ impl ConversationActor {
             }
         }
 
-        self.write_streaming.set(false);
         self.write_latched.set(false);
     }
 
@@ -231,10 +228,7 @@ impl ConversationActor {
     }
 
     async fn handle_interrupt(&self) {
-        // Latch BEFORE clearing streaming — prevents the scheduler from
-        // seeing the intermediate (!latched, !streaming) state and firing.
         self.write_latched.set(true);
-        self.write_streaming.set(false);
 
         let provider_bus = self.app.state::<Arc<ProviderBus>>();
         provider_bus.send(ProviderEvent::Interrupt {
@@ -265,18 +259,15 @@ impl ConversationActor {
     }
 
     fn handle_stream_error(&self) {
-        self.write_streaming.set(false);
         self.write_latched.set(true);
         tracing::info!(conversation_id = self.id, "stream error, latched");
     }
 
     fn handle_stream_closed(&self) {
-        self.write_streaming.set(false);
         tracing::info!(conversation_id = self.id, "stream closed");
     }
 
     fn handle_unlatch(&mut self) {
-        self.write_streaming.set(false);
         self.write_latched.set(false);
         tracing::info!(conversation_id = self.id, "unlatched");
     }
@@ -285,14 +276,12 @@ impl ConversationActor {
 // ─── Reactive scheduler ─────────────────────────────────────────────────────
 
 /// Turn scheduler — watches for unanswered blocks and signals the provider.
-/// Only fires when the conversation is not latched and not already streaming.
-/// Emits `ProviderEvent::BlocksReady` on the provider bus, sets streaming=true.
+/// Only fires when the conversation is not latched. The provider actor is
+/// idempotent — it ignores BlocksReady if already streaming.
 async fn run_scheduler(
     conv_id: i64,
     app: tauri::AppHandle,
     read_latched: ReadSignal<bool>,
-    read_streaming: ReadSignal<bool>,
-    write_streaming: WriteSignal<bool>,
 ) {
     let store = app.state::<Store>();
     let provider_bus = app.state::<Arc<ProviderBus>>();
@@ -300,12 +289,11 @@ async fn run_scheduler(
 
     reactive! {
         let latched = read_latched.get();
-        let streaming = read_streaming.get();
         db_changes.react();
 
-        tracing::debug!(conversation_id = conv_id, latched, streaming, "scheduler tick");
+        tracing::debug!(conversation_id = conv_id, latched, "scheduler tick");
 
-        if !latched && !streaming {
+        if !latched {
             let unanswered = store
                 .get_unanswered_blocks(conv_id)
                 .await
@@ -313,7 +301,6 @@ async fn run_scheduler(
 
             if !unanswered.is_empty() {
                 tracing::info!(conversation_id = conv_id, count = unanswered.len(), "scheduler: blocks ready");
-                write_streaming.set(true);
                 provider_bus.send(ProviderEvent::BlocksReady {
                     conversation_id: conv_id,
                 });
@@ -330,7 +317,6 @@ async fn run_state_broadcaster(
     conv_id: i64,
     app: tauri::AppHandle,
     read_latched: ReadSignal<bool>,
-    read_streaming: ReadSignal<bool>,
 ) {
     let store = app.state::<Store>();
     let bus = app.state::<std::sync::Arc<EventBus>>();
@@ -338,7 +324,6 @@ async fn run_state_broadcaster(
 
     reactive! {
         let latched = read_latched.get();
-        let streaming = read_streaming.get();
         db_changes.react();
 
         let work_due = !store
@@ -351,7 +336,6 @@ async fn run_state_broadcaster(
             conversation_id: conv_id,
             latched,
             work_due,
-            work_running: streaming,
         });
     }
 }
@@ -360,14 +344,11 @@ impl PerConversationActor for ConversationActor {
     fn spawn(id: i64, app: tauri::AppHandle) -> tokio::sync::mpsc::UnboundedSender<BusEvent> {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let (read_latched, write_latched) = create_signal(true);
-        let (read_streaming, write_streaming) = create_signal(false);
 
         let scheduler = tokio::spawn(run_scheduler(
             id,
             app.clone(),
             read_latched.clone(),
-            read_streaming.clone(),
-            write_streaming.clone(),
         ));
         let tool_handles = tools::spawn_pipeline(id, app.clone(), read_latched.clone());
         let ingestion_handle = crate::ingestion::spawn(id, app.clone(), read_latched.clone());
@@ -375,7 +356,6 @@ impl PerConversationActor for ConversationActor {
             id,
             app.clone(),
             read_latched,
-            read_streaming,
         ));
         let provider_actor_handle = crate::provider_actor::spawn(id, app.clone());
 
@@ -384,7 +364,6 @@ impl PerConversationActor for ConversationActor {
             app,
             mailbox: rx,
             write_latched,
-            write_streaming,
         };
         tokio::spawn(async move {
             actor.run().await;

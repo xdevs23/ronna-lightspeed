@@ -21,9 +21,16 @@ pub(crate) fn spawn(conv_id: i64, app: tauri::AppHandle) -> tokio::task::JoinHan
 async fn run(conv_id: i64, app: tauri::AppHandle) {
     let provider_bus = app.state::<std::sync::Arc<ProviderBus>>();
     let mut rx = provider_bus.subscribe();
-    let mut cancel: Option<CancellationToken> = None;
+    let mut active: Option<(CancellationToken, tokio::task::JoinHandle<()>)> = None;
 
     loop {
+        // Clean up finished streams before processing events
+        if let Some((_, ref handle)) = active {
+            if handle.is_finished() {
+                active = None;
+            }
+        }
+
         let event = match rx.recv().await {
             Ok(e) if e.conversation_id() == conv_id => e,
             Ok(_) => continue,
@@ -36,19 +43,19 @@ async fn run(conv_id: i64, app: tauri::AppHandle) {
 
         match event {
             ProviderEvent::BlocksReady { .. } => {
-                // Cancel any lingering stream (shouldn't happen, but defensive)
-                if let Some(tok) = cancel.take() {
-                    tok.cancel();
+                // Ignore if already streaming — the scheduler fires
+                // redundantly on DB changes while we're working.
+                if active.is_some() {
+                    tracing::debug!(conversation_id = conv_id, "provider actor: already streaming, ignoring BlocksReady");
+                    continue;
                 }
 
                 let tok = CancellationToken::new();
-                cancel = Some(tok.clone());
-
-                let app = app.clone();
-                tokio::spawn(run_stream(conv_id, app, tok));
+                let handle = tokio::spawn(run_stream(conv_id, app.clone(), tok.clone()));
+                active = Some((tok, handle));
             }
             ProviderEvent::Interrupt { .. } => {
-                if let Some(tok) = cancel.take() {
+                if let Some((tok, _)) = active.take() {
                     tok.cancel();
                     tracing::info!(conversation_id = conv_id, "provider actor: stream cancelled");
                 }
