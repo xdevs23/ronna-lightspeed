@@ -8,11 +8,18 @@ import { createRonna } from "./sdk/ronna.ts";
 import { EXECUTION_ERROR } from "./sdk/jsonrpc.ts";
 import type { InboundMessage } from "./sdk/jsonrpc.ts";
 
-// Override console methods to forward output as JSON-RPC notifications
-const originalConsole = { ...console };
+// Override console methods — capture as diagnostics + forward as notifications
+const diagnostics: string[] = [];
+let consoleCaptureActive = false;
+
 for (const level of ["log", "warn", "error", "info", "debug"] as const) {
   console[level] = (...args: unknown[]) => {
     writeLine(makeNotification("console", { level, args }));
+    if (consoleCaptureActive) {
+      diagnostics.push(
+        "console." + level + "() is not visible to the user — use export default or Ronna.submit() to return data"
+      );
+    }
   };
 }
 
@@ -92,10 +99,15 @@ Error.prepareStackTrace = (err: Error, sites: CallSite[]) => {
   return _originalPrepare?.(err, sites as never);
 };
 
+consoleCaptureActive = true;
+
 try {
   const mod = await import(toDataUrl(code));
   const result = ronna._collect(mod.default);
-  sendResponse(execId, result);
+  const response = diagnostics.length > 0
+    ? { ...result, diagnostics: [...new Set(diagnostics)] }
+    : result;
+  sendResponse(execId, response);
 } catch (e) {
   const data: Record<string, unknown> = {
     name: e instanceof Error ? e.name : "Error",
