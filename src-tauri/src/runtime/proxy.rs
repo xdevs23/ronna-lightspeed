@@ -431,6 +431,54 @@ fn spawn_raw_producer(
 ///
 /// If a snippet is short (< 8 words), expands further to include surrounding
 /// structural context (full list items, headings, etc.).
+const WINDOW_SIZE: usize = 32 * 1024;
+
+/// Search a content stream using a sliding window. Never holds more than
+/// WINDOW_SIZE + one chunk in memory, regardless of document size.
+fn streaming_find_snippets(
+    iter: super::web::ContentStream,
+    query: &str,
+) -> Result<Vec<String>, String> {
+    let mut window = String::new();
+    let mut search_from: usize = 0;
+    let mut snippets = Vec::new();
+    let mut stream_done = false;
+    let mut iter = iter.peekable();
+
+    loop {
+        // Fill window from stream until we have enough or stream is done
+        while window.len() < WINDOW_SIZE && !stream_done {
+            match iter.next() {
+                Some(Ok(chunk)) => window.push_str(&chunk),
+                Some(Err(e)) => return Err(e),
+                None => { stream_done = true; }
+            }
+        }
+
+        // Search within the window from search_from
+        let found = find_snippets(&window[search_from..], query);
+        for snippet in &found {
+            if !snippets.contains(snippet) {
+                snippets.push(snippet.clone());
+            }
+        }
+
+        if stream_done {
+            break;
+        }
+
+        // Slide: keep the last half of the window for context overlap
+        let drain_to = window.len() / 2;
+        if drain_to > 0 {
+            let drain_to = snap_to_char_boundary(&window, drain_to, true);
+            window.drain(..drain_to);
+            search_from = if search_from > drain_to { search_from - drain_to } else { 0 };
+        }
+    }
+
+    Ok(snippets)
+}
+
 fn find_snippets(markdown: &str, query: &str) -> Vec<String> {
     let query_lower = query.to_lowercase();
     let query_chars: Vec<char> = query_lower.chars().collect();
@@ -761,28 +809,20 @@ impl ProxyHandler for AppProxyHandler<'_> {
                 let handle = self.file_store.open(&page_id).await?;
                 let file_stream = handle.stream().await?;
 
-                // Run conversion on blocking thread, collect up to 32KB
-                let text = tokio::task::spawn_blocking(move || {
+                // Stream through with a sliding window — never hold the full document.
+                // The window (32KB) gives enough context for expand_to_context.
+                let query_clone = query.clone();
+                let snippets = tokio::task::spawn_blocking(move || {
                     let rt = tokio::runtime::Handle::current();
                     let reader = super::web::SyncFileReader::new(file_stream, rt);
                     let handler = super::web::handler_for(&content_type)
                         .ok_or_else(|| format!("no handler for: {content_type}"))?;
                     let iter = handler.stream(Box::new(reader))?;
 
-                    let mut text = String::new();
-                    for chunk in iter {
-                        text.push_str(&chunk?);
-                        if text.len() > 32 * 1024 {
-                            text.truncate(32 * 1024);
-                            break;
-                        }
-                    }
-                    Ok::<_, String>(text)
+                    streaming_find_snippets(iter, &query_clone)
                 }).await.map_err(|e| format!("spawn_blocking: {e}"))??;
 
-                let snippets = find_snippets(&text, &query);
                 info!(page_id, query, count = snippets.len(), "web.findSnippets");
-
                 serde_json::to_value(&snippets).map_err(|e| e.to_string())?
             }
 
