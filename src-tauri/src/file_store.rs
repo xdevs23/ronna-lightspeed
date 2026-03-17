@@ -146,6 +146,7 @@ impl FileHandle {
         Ok(FileStream {
             file,
             cursor: offset,
+            file_pos: 0,
             total_size: known_size,
             id: self.id.clone(),
             url: self.url.clone(),
@@ -153,6 +154,7 @@ impl FileHandle {
             file_store: Arc::clone(&self.store),
             chunks: Arc::clone(&self.chunks),
             pending_watch: None,
+            seek_pending: offset > 0, // need initial seek if starting from offset
         })
     }
 }
@@ -231,6 +233,8 @@ async fn download_chunk(
 pub struct FileStream {
     file: tokio::fs::File,
     cursor: u64,
+    /// The file's actual position — tracks whether we need to seek.
+    file_pos: u64,
     /// Known file size from Content-Length, or None if unknown.
     total_size: Option<u64>,
     id: String,
@@ -240,6 +244,8 @@ pub struct FileStream {
     chunks: ChunkMap,
     /// Watch receiver we're currently waiting on.
     pending_watch: Option<(u64, watch::Receiver<ChunkState>)>,
+    /// True when we've called start_seek and need poll_complete before anything else.
+    seek_pending: bool,
 }
 
 impl FileStream {
@@ -326,23 +332,41 @@ impl AsyncRead for FileStream {
         let state = rx.borrow().clone();
         match state {
             ChunkState::Ready => {
-                let cursor = self.cursor;
-                let mut file = Pin::new(&mut self.file);
-
-                if let Err(e) = file.as_mut().start_seek(std::io::SeekFrom::Start(cursor)) {
-                    return Poll::Ready(Err(e));
+                // Complete any pending seek first
+                if self.seek_pending {
+                    match Pin::new(&mut self.file).poll_complete(cx) {
+                        Poll::Ready(Ok(pos)) => {
+                            self.file_pos = pos;
+                            self.seek_pending = false;
+                        }
+                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                        Poll::Pending => return Poll::Pending,
+                    }
                 }
-                match file.as_mut().poll_complete(cx) {
-                    Poll::Ready(Ok(_)) => {}
-                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                    Poll::Pending => return Poll::Pending,
+
+                // Seek only when file position doesn't match cursor
+                if self.file_pos != self.cursor {
+                    let target = self.cursor;
+                    if let Err(e) = Pin::new(&mut self.file).start_seek(std::io::SeekFrom::Start(target)) {
+                        return Poll::Ready(Err(e));
+                    }
+                    self.seek_pending = true;
+                    match Pin::new(&mut self.file).poll_complete(cx) {
+                        Poll::Ready(Ok(pos)) => {
+                            self.file_pos = pos;
+                            self.seek_pending = false;
+                        }
+                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                        Poll::Pending => return Poll::Pending,
+                    }
                 }
 
                 let before = buf.filled().len();
-                match file.poll_read(cx, buf) {
+                match Pin::new(&mut self.file).poll_read(cx, buf) {
                     Poll::Ready(Ok(())) => {
                         let read = buf.filled().len() - before;
                         self.cursor += read as u64;
+                        self.file_pos += read as u64;
                         Poll::Ready(Ok(()))
                     }
                     other => other,
@@ -380,6 +404,8 @@ impl AsyncSeek for FileStream {
             }
         }
         self.pending_watch = None;
+        // Don't start the actual file seek here — poll_read will handle
+        // it when it detects cursor != file_pos.
         Ok(())
     }
 
