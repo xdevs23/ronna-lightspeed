@@ -8,12 +8,13 @@ impl Store {
         conversation_id: i64,
         code: String,
         tool_call_id: Option<String>,
+        source_block_id: Option<i64>,
     ) -> Result<i64, StoreError> {
         self.run(move |conn| {
             conn.execute(
-                "INSERT INTO code_executions (conversation_id, code, tool_call_id, created_at)
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![conversation_id, code, tool_call_id, now_iso8601()],
+                "INSERT INTO code_executions (conversation_id, code, tool_call_id, source_block_id, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![conversation_id, code, tool_call_id, source_block_id, now_iso8601()],
             )?;
             Ok(conn.last_insert_rowid())
         }).await
@@ -42,7 +43,7 @@ impl Store {
         self.run(move |conn| {
             conn.prepare(
                 "SELECT id, conversation_id, code, exit_code, result_json, stderr,
-                        created_at, completed_at, tool_call_id
+                        created_at, completed_at, tool_call_id, source_block_id
                    FROM code_executions WHERE id = ?1",
             )?
             .query_row(params![id], row_to_code_execution)
@@ -58,7 +59,7 @@ impl Store {
         self.run(move |conn| {
             let mut stmt = conn.prepare(
                 "SELECT id, conversation_id, code, exit_code, result_json, stderr,
-                        created_at, completed_at, tool_call_id
+                        created_at, completed_at, tool_call_id, source_block_id
                    FROM code_executions
                   WHERE conversation_id = ?1 AND exit_code IS NULL
                   ORDER BY id",
@@ -80,5 +81,6 @@ fn row_to_code_execution(row: &rusqlite::Row<'_>) -> rusqlite::Result<CodeExecut
         created_at: row.get(6)?,
         completed_at: row.get(7)?,
         tool_call_id: row.get(8)?,
+        source_block_id: row.get(9)?,
     })
 }

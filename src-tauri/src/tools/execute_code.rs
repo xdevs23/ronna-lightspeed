@@ -53,7 +53,7 @@ impl ToolHandler for ExecuteCodeHandler {
         };
 
         let store = ctx.app.state::<Store>();
-        match store.insert_code_execution(ctx.conversation_id, code, Some(ctx.tool_call_id.to_string())).await {
+        match store.insert_code_execution(ctx.conversation_id, code, Some(ctx.tool_call_id.to_string()), Some(ctx.block_id)).await {
             Ok(_) => ToolOutcome::Pending,
             Err(e) => ToolOutcome::Error(format!("failed to enqueue: {e}")),
         }
@@ -108,7 +108,7 @@ pub(super) async fn run_pending(
                 for exec in &pending {
                     let _ = store.complete_code_execution(exec.id, 1, None, Some(e.to_string())).await;
                     if let Some(tool_call_id) = &exec.tool_call_id {
-                        let _ = store.fail_tool_call_block(conv_id, tool_call_id.clone(), error_msg.clone()).await;
+                        let _ = store.fail_tool_call_block(conv_id, tool_call_id.clone(), error_msg.clone(), exec.source_block_id.unwrap_or(0)).await;
                         super::clear_in_flight(conv_id, tool_call_id);
                     }
                 }
@@ -154,6 +154,7 @@ pub(super) async fn run_pending(
                             conv_id,
                             tool_call_id.clone(),
                             r.value.to_string(),
+                            exec.source_block_id.unwrap_or(0),
                         ).await;
                     } else {
                         tracing::warn!(
@@ -184,6 +185,7 @@ pub(super) async fn run_pending(
                             conv_id,
                             tool_call_id.clone(),
                             error_msg,
+                            exec.source_block_id.unwrap_or(0),
                         ).await;
                     }
                     super::clear_in_flight(conv_id, tool_call_id);
@@ -197,6 +199,7 @@ pub(super) async fn run_pending(
                         conv_id,
                         tool_call_id.clone(),
                         error_msg,
+                        exec.source_block_id.unwrap_or(0),
                     ).await;
                     super::clear_in_flight(conv_id, tool_call_id);
                 }

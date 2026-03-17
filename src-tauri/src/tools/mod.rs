@@ -27,6 +27,7 @@ pub enum ToolOutcome {
 pub struct ToolContext<'a> {
     pub conversation_id: i64,
     pub tool_call_id: &'a str,
+    pub block_id: i64,
     pub app: &'a tauri::AppHandle,
 }
 
@@ -144,6 +145,7 @@ for tool_call in pending {
                     tool_call.conversation_id,
                     tool_call.tool_call_id.clone(),
                     format!("unknown tool: {}", tool_call.name),
+                    tool_call.block_id,
                 ).await;
                 clear_in_flight(conv_id, &tool_call.tool_call_id);
                 continue;
@@ -153,6 +155,7 @@ for tool_call in pending {
         let ctx = ToolContext {
             conversation_id: tool_call.conversation_id,
             tool_call_id: &tool_call.tool_call_id,
+            block_id: tool_call.block_id,
             app,
         };
 
@@ -165,6 +168,7 @@ for tool_call in pending {
                     tool_call.conversation_id,
                     tool_call.tool_call_id.clone(),
                     result,
+                    tool_call.block_id,
                 ).await;
                 clear_in_flight(conv_id, &tool_call.tool_call_id);
             }
@@ -173,6 +177,7 @@ for tool_call in pending {
                     tool_call.conversation_id,
                     tool_call.tool_call_id.clone(),
                     error,
+                    tool_call.block_id,
                 ).await;
                 clear_in_flight(conv_id, &tool_call.tool_call_id);
             }

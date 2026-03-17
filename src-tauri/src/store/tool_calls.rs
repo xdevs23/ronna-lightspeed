@@ -26,11 +26,11 @@ impl Store {
                  WHERE cb.conversation_id = ?1
                    AND NOT EXISTS (
                        SELECT 1 FROM block_tool_result btr
-                       WHERE btr.tool_call_id = btc.tool_call_id
+                       WHERE btr.source_block_id = btc.block_id
                    )
                    AND NOT EXISTS (
                        SELECT 1 FROM block_tool_error bte
-                       WHERE bte.tool_call_id = btc.tool_call_id
+                       WHERE bte.source_block_id = btc.block_id
                    )"
             )?;
             let rows = stmt.query_map(params![conversation_id], |row| {
@@ -47,17 +47,19 @@ impl Store {
     }
 
     /// Insert a tool_result block for a completed tool call.
+    /// `source_block_id` is the block_id of the tool_call block this answers.
     pub async fn complete_tool_call_block(
         &self,
         conversation_id: i64,
         tool_call_id: String,
         result: String,
+        source_block_id: i64,
     ) -> Result<i64, StoreError> {
         self.run(move |conn| {
             let block_id = insert_block(conn, conversation_id, "tool_result")?;
             conn.execute(
-                "INSERT INTO block_tool_result (block_id, tool_call_id, content) VALUES (?1, ?2, ?3)",
-                params![block_id, tool_call_id, result],
+                "INSERT INTO block_tool_result (block_id, tool_call_id, content, source_block_id) VALUES (?1, ?2, ?3, ?4)",
+                params![block_id, tool_call_id, result, source_block_id],
             )?;
             Ok(block_id)
         }).await
@@ -98,17 +100,19 @@ impl Store {
     }
 
     /// Insert a tool_error block for a failed tool call.
+    /// `source_block_id` is the block_id of the tool_call block this answers.
     pub async fn fail_tool_call_block(
         &self,
         conversation_id: i64,
         tool_call_id: String,
         error: String,
+        source_block_id: i64,
     ) -> Result<i64, StoreError> {
         self.run(move |conn| {
             let block_id = insert_block(conn, conversation_id, "tool_error")?;
             conn.execute(
-                "INSERT INTO block_tool_error (block_id, tool_call_id, error) VALUES (?1, ?2, ?3)",
-                params![block_id, tool_call_id, error],
+                "INSERT INTO block_tool_error (block_id, tool_call_id, error, source_block_id) VALUES (?1, ?2, ?3, ?4)",
+                params![block_id, tool_call_id, error, source_block_id],
             )?;
             Ok(block_id)
         }).await

@@ -246,6 +246,11 @@ const MIGRATIONS: &[&str] = &[
 
     CREATE INDEX IF NOT EXISTS idx_attachment_ranges_id
         ON attachment_ranges(attachment_id);",
+    // v5: tool result/error blocks reference the tool_call block_id for
+    // unambiguous matching (model tool_call_ids can be duplicated)
+    "ALTER TABLE block_tool_result ADD COLUMN source_block_id INTEGER REFERENCES blocks(id);
+     ALTER TABLE block_tool_error ADD COLUMN source_block_id INTEGER REFERENCES blocks(id);
+     ALTER TABLE code_executions ADD COLUMN source_block_id INTEGER REFERENCES blocks(id);",
 ];
 
 pub fn run(conn: &Connection) -> rusqlite::Result<()> {
