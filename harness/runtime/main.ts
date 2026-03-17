@@ -103,6 +103,19 @@ consoleCaptureActive = true;
 
 try {
   const mod = await import(toDataUrl(code));
+
+  // Detect unresolved Promises in the default export
+  if (mod.default !== undefined && mod.default !== null && typeof mod.default === "object") {
+    for (const [key, val] of Object.entries(mod.default)) {
+      if (val instanceof Promise) {
+        diagnostics.push(
+          `export default contains an unresolved Promise for '${key}' — use await before exporting`
+        );
+        mod.default[key] = null;
+      }
+    }
+  }
+
   const result = ronna._collect(mod.default);
   const response = diagnostics.length > 0
     ? { ...result, diagnostics: [...new Set(diagnostics)] }
