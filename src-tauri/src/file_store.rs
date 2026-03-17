@@ -67,9 +67,15 @@ impl FileStore {
             .and_then(|v| v.parse::<i64>().ok())
             .unwrap_or(-1);
 
-        let headers: Vec<(String, String)> = head.headers().iter()
-            .filter_map(|(k, v)| v.to_str().ok().map(|v| (k.as_str().into(), v.into())))
-            .collect();
+        let headers: Vec<(String, String)> = {
+            let mut map = std::collections::HashMap::new();
+            for (k, v) in head.headers().iter() {
+                if let Ok(v) = v.to_str() {
+                    map.insert(k.as_str().to_string(), v.to_string());
+                }
+            }
+            map.into_iter().collect()
+        };
 
         let mime = content_type.split(';').next()
             .unwrap_or(content_type).trim().to_string();
