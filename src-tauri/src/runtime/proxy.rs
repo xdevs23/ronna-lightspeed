@@ -315,6 +315,7 @@ struct SearchSubscription {
     conversation_id: i64,
     activity_block_id: i64,
     store: Store,
+    completed: bool,
 }
 
 #[async_trait::async_trait]
@@ -338,6 +339,7 @@ impl Subscription for SearchSubscription {
         let done = self.cursor >= self.results.len();
 
         if done {
+            self.completed = true;
             let _ = self.store.insert_search_complete_block(
                 self.conversation_id,
                 self.activity_block_id,
@@ -345,6 +347,19 @@ impl Subscription for SearchSubscription {
         }
 
         Ok((value, done))
+    }
+}
+
+impl Drop for SearchSubscription {
+    fn drop(&mut self) {
+        if !self.completed {
+            let store = self.store.clone();
+            let conv_id = self.conversation_id;
+            let activity_id = self.activity_block_id;
+            tokio::spawn(async move {
+                let _ = store.insert_search_complete_block(conv_id, activity_id).await;
+            });
+        }
     }
 }
 
@@ -878,6 +893,7 @@ impl ProxyHandler for AppProxyHandler<'_> {
                         conversation_id: self.conversation_id,
                         activity_block_id,
                         store: self.store.clone(),
+                        completed: false,
                     }),
                 ));
             }
