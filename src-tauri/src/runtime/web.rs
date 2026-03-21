@@ -81,15 +81,27 @@ impl MimeHandler for PdfHandler {
     }
 
     fn stream(&self, reader: Box<dyn ReadSeek>) -> Result<ContentStream, String> {
-        let doc = unpdf::parse_reader(reader)
-            .map_err(|e| format!("pdf parse: {e}"))?;
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Result<String, String>>(4);
 
-        let renderer = unpdf::render::StreamingRenderer::new(&doc, Default::default());
-        let chunks: Vec<Result<String, String>> = renderer
-            .filter_map(|event| event.content().map(|s| Ok(s.to_string())))
-            .collect();
+        std::thread::spawn(move || {
+            let doc = match unpdf::parse_reader(reader) {
+                Ok(d) => d,
+                Err(e) => {
+                    let _ = tx.send(Err(format!("pdf parse: {e}")));
+                    return;
+                }
+            };
+            let renderer = unpdf::render::StreamingRenderer::new(&doc, Default::default());
+            for event in renderer {
+                if let Some(content) = event.content() {
+                    if tx.send(Ok(content.to_string())).is_err() {
+                        break; // receiver dropped, consumer stopped reading
+                    }
+                }
+            }
+        });
 
-        Ok(Box::new(chunks.into_iter()))
+        Ok(Box::new(rx.into_iter()))
     }
 }
 
