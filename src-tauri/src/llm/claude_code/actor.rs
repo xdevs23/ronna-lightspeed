@@ -278,8 +278,12 @@ async fn spawn_process(
         "--effort".into(), effort.into(),
         "--settings".into(), cli_settings.to_string(),
         "--mcp-config".into(), mcp_config.to_string(),
-        "--resume".into(), jsonl_path.to_string_lossy().into_owned(),
     ];
+
+    if watermark > 0 {
+        args.push("--resume".into());
+        args.push(jsonl_path.to_string_lossy().into_owned());
+    }
 
     args.push("--model".into());
     args.push(ctx.model.clone());
