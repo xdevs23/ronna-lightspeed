@@ -21,6 +21,7 @@ use tracing::info;
 use crate::store::Store;
 
 const CHUNK_SIZE: u64 = 64 * 1024; // 64 KB
+const SMALL_FILE_THRESHOLD: u64 = 512 * 1024; // files under 512 KB download in one shot
 
 // ─── Chunk state ─────────────────────────────────────────────────────────────
 
@@ -177,6 +178,7 @@ async fn download_chunk(
     url: Option<&str>,
     start: i64,
     end: i64,
+    chunks: ChunkMap,
 ) -> Result<(), String> {
     // Check DB — might already be on disk
     if store.store.has_attachment_range(id.into(), start, end - 1)
@@ -234,6 +236,16 @@ async fn download_chunk(
             store.store.add_attachment_range(id.into(), 0, written - 1)
                 .await.map_err(|e| e.to_string())?;
         }
+
+        // Mark all chunks as Ready so no more downloads spawn
+        let total_chunks = if written > 0 { (written as u64 + CHUNK_SIZE - 1) / CHUNK_SIZE } else { 0 };
+        for i in 0..total_chunks {
+            if !chunks.contains_key(&i) {
+                let (tx, rx) = watch::channel(ChunkState::Ready);
+                chunks.insert(i, rx);
+                drop(tx);
+            }
+        }
     }
 
     Ok(())
@@ -270,8 +282,15 @@ impl FileStream {
         }
 
         let file_size = self.total_size.unwrap_or(u64::MAX);
-        let start = chunk_idx * CHUNK_SIZE;
-        let end = ((chunk_idx + 1) * CHUNK_SIZE).min(file_size);
+        let is_small = file_size <= SMALL_FILE_THRESHOLD;
+
+        // For small files or unknown size, download everything as chunk 0
+        let (start, end) = if is_small || file_size == u64::MAX {
+            (0, file_size)
+        } else {
+            let s = chunk_idx * CHUNK_SIZE;
+            (s, ((chunk_idx + 1) * CHUNK_SIZE).min(file_size))
+        };
 
         let (tx, rx) = watch::channel(ChunkState::Downloading);
         self.chunks.insert(chunk_idx, rx.clone());
@@ -280,10 +299,11 @@ impl FileStream {
         let id = self.id.clone();
         let url = self.url.clone();
         let filename = self.filename.clone();
+        let chunks = Arc::clone(&self.chunks);
 
         tokio::spawn(async move {
             let result = download_chunk(
-                &store, &id, &filename, url.as_deref(), start as i64, end as i64,
+                &store, &id, &filename, url.as_deref(), start as i64, end as i64, chunks,
             ).await;
             match result {
                 Ok(()) => { let _ = tx.send(ChunkState::Ready); }
@@ -291,10 +311,12 @@ impl FileStream {
             }
         });
 
-        // Speculatively prefetch next chunk — same code path, just discard the receiver
-        let prefetch_ok = self.total_size.map_or(false, |s| (chunk_idx + 1) * CHUNK_SIZE < s);
-        if prefetch_ok {
-            let _ = self.ensure_chunk(chunk_idx + 1);
+        // Prefetch next chunk only for large files with range support
+        if !is_small && file_size != u64::MAX {
+            let prefetch_ok = (chunk_idx + 1) * CHUNK_SIZE < file_size;
+            if prefetch_ok {
+                let _ = self.ensure_chunk(chunk_idx + 1);
+            }
         }
 
         rx
