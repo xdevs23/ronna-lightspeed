@@ -381,7 +381,7 @@ async function retryToolCallById(toolCallId: string) {
                     :name="block.name"
                     :input="block.input"
                     :running="!chat.toolResults.has(block.tool_call_id) && !chat.toolErrors.has(block.tool_call_id)"
-                    :collapsed="chat.collapsedToolCalls.has(block.tool_call_id) || getActivities(block.id).length > 0"
+                    :collapsed="chat.collapsedToolCalls.has(block.tool_call_id) || getActivities(block.id).length > 0 || chat.toolResults.has(block.tool_call_id) || chat.toolErrors.has(block.tool_call_id)"
                     :has-result="chat.toolResults.has(block.tool_call_id) || chat.toolErrors.has(block.tool_call_id)"
                   />
                   <template v-for="activity in getActivities(block.id)" :key="activity.id">

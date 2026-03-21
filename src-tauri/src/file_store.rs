@@ -87,10 +87,15 @@ impl FileStore {
             mime.clone(), content_length, headers,
         ).await.map_err(|e| format!("DB error: {e}"))?;
 
+        let path = self.file_path(&id, &filename);
         if content_length > 0 {
             crate::runtime::sparse_file::create_sparse(
-                &self.file_path(&id, &filename), content_length as u64,
+                &path, content_length as u64,
             ).map_err(|e| format!("sparse file: {e}"))?;
+        } else {
+            // Unknown size — create empty file, will grow as chunks download
+            std::fs::File::create(&path)
+                .map_err(|e| format!("create file: {e}"))?;
         }
 
         info!(id, url, %mime, content_length, "file created");

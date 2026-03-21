@@ -14,7 +14,7 @@ const emit = defineEmits<{
   (e: 'retry'): void
 }>()
 
-const expanded = ref(true)
+const expanded = ref(false)
 
 function toggle() {
   expanded.value = !expanded.value

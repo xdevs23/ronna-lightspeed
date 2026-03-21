@@ -874,7 +874,7 @@ impl ProxyHandler for AppProxyHandler<'_> {
                     Box::new(SearchSubscription {
                         results,
                         cursor: 0,
-                        batch_size: 5,
+                        batch_size: 1,
                         conversation_id: self.conversation_id,
                         activity_block_id,
                         store: self.store.clone(),
