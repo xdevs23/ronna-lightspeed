@@ -251,6 +251,32 @@ const MIGRATIONS: &[&str] = &[
     "ALTER TABLE block_tool_result ADD COLUMN source_block_id INTEGER REFERENCES blocks(id);
      ALTER TABLE block_tool_error ADD COLUMN source_block_id INTEGER REFERENCES blocks(id);
      ALTER TABLE code_executions ADD COLUMN source_block_id INTEGER REFERENCES blocks(id);",
+    // v6: tool activity blocks
+    "CREATE TABLE IF NOT EXISTS block_tool_activity (
+        block_id            INTEGER PRIMARY KEY REFERENCES blocks(id) ON DELETE CASCADE,
+        tool_call_block_id  INTEGER NOT NULL REFERENCES blocks(id),
+        activity_type       TEXT NOT NULL,
+        query               TEXT
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_block_tool_activity_tool_call
+        ON block_tool_activity(tool_call_block_id);
+
+    CREATE TABLE IF NOT EXISTS block_search_result (
+        block_id            INTEGER PRIMARY KEY REFERENCES blocks(id) ON DELETE CASCADE,
+        activity_block_id   INTEGER NOT NULL REFERENCES block_tool_activity(block_id),
+        title               TEXT NOT NULL,
+        url                 TEXT NOT NULL,
+        snippet             TEXT
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_block_search_result_activity
+        ON block_search_result(activity_block_id);
+
+    CREATE TABLE IF NOT EXISTS block_search_complete (
+        block_id            INTEGER PRIMARY KEY REFERENCES blocks(id) ON DELETE CASCADE,
+        activity_block_id   INTEGER NOT NULL REFERENCES block_tool_activity(block_id)
+    );",
 ];
 
 pub fn run(conn: &Connection) -> rusqlite::Result<()> {

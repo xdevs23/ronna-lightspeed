@@ -61,7 +61,8 @@ fn render_block(block: &Block) -> Option<String> {
         // LLM's own request - don't send back
         "tool_call" => None,
         // Transient UI blocks - not sent to LLM
-        "streaming" | "streaming_tool_call" | "streaming_thinking" | "thinking" | "status" => None,
+        "streaming" | "streaming_tool_call" | "streaming_thinking" | "thinking"
+            | "status" | "tool_activity" | "search_result" | "search_complete" => None,
         // Unknown block type - log warning and exclude
         unknown => {
             tracing::warn!(
@@ -161,7 +162,8 @@ fn render_group(blocks: &[Block]) -> MessageContent {
                 ),
             }),
             // Skip streaming and internal blocks
-            "streaming" | "streaming_tool_call" | "streaming_thinking" | "thinking" | "status" => {
+            "streaming" | "streaming_tool_call" | "streaming_thinking" | "thinking"
+                | "status" | "tool_activity" | "search_result" | "search_complete" => {
                 None
             }
             unknown => {

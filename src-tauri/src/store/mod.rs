@@ -1,4 +1,5 @@
 pub mod attachments;
+mod activities;
 mod agent_kv;
 mod blocks;
 mod code_executions;
@@ -123,6 +124,8 @@ impl Store {
                         "blocks" | "conversation_blocks" | "code_executions"
                         | "block_text" | "block_thinking" | "block_code"
                         | "block_tool_call" | "block_tool_result" | "block_status"
+                        | "block_tool_activity" | "block_search_result"
+                        | "block_search_complete"
                         | "pending_tool_calls" => push(action as i32, table, rowid),
                         _ => {}
                     }
@@ -222,6 +225,17 @@ impl Store {
         domain_run(&self.tx, "core", f).await
     }
 
+}
+
+/// Run a closure inside a transaction. Commits on Ok, rolls back on Err.
+pub fn transact<F, T>(conn: &mut Connection, f: F) -> Result<T, StoreError>
+where
+    F: FnOnce(&rusqlite::Transaction<'_>) -> Result<T, StoreError>,
+{
+    let tx = conn.transaction()?;
+    let result = f(&tx)?;
+    tx.commit()?;
+    Ok(result)
 }
 
 // ─── Domain store helpers ────────────────────────────────────────────────────

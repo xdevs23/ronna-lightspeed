@@ -312,22 +312,38 @@ struct SearchSubscription {
     results: Vec<SearchResult>,
     cursor: usize,
     batch_size: usize,
-}
-
-impl SearchSubscription {
-    fn new(results: Vec<SearchResult>) -> Self {
-        Self { results, cursor: 0, batch_size: 5 }
-    }
+    conversation_id: i64,
+    activity_block_id: i64,
+    store: Store,
 }
 
 #[async_trait::async_trait]
 impl Subscription for SearchSubscription {
     async fn next_batch(&mut self) -> Result<(Value, bool), String> {
         let end = (self.cursor + self.batch_size).min(self.results.len());
-        let batch: Vec<&SearchResult> = self.results[self.cursor..end].iter().collect();
+        let batch = &self.results[self.cursor..end];
+
+        for result in batch {
+            let _ = self.store.insert_search_result_block(
+                self.conversation_id,
+                self.activity_block_id,
+                result.title.clone(),
+                result.url.clone(),
+                if result.snippet.is_empty() { None } else { Some(result.snippet.clone()) },
+            ).await;
+        }
+
+        let value = serde_json::to_value(&batch).map_err(|e| e.to_string())?;
         self.cursor = end;
         let done = self.cursor >= self.results.len();
-        let value = serde_json::to_value(&batch).map_err(|e| e.to_string())?;
+
+        if done {
+            let _ = self.store.insert_search_complete_block(
+                self.conversation_id,
+                self.activity_block_id,
+            ).await;
+        }
+
         Ok((value, done))
     }
 }
@@ -665,6 +681,7 @@ fn expand_to_block(text: &str, pos: usize) -> String {
 pub struct AppProxyHandler<'a> {
     store: &'a Store,
     conversation_id: i64,
+    tool_call_block_id: i64,
     file_store: Arc<crate::file_store::FileStore>,
     lsp: LspSdkHandler,
     search_registry: &'a SearchRegistry,
@@ -676,6 +693,7 @@ impl<'a> AppProxyHandler<'a> {
     pub fn new(
         store: &'a Store,
         conversation_id: i64,
+        tool_call_block_id: i64,
         file_store: Arc<crate::file_store::FileStore>,
         lsp: LspSdkHandler,
         search_registry: &'a SearchRegistry,
@@ -684,6 +702,7 @@ impl<'a> AppProxyHandler<'a> {
         Self {
             store,
             conversation_id,
+            tool_call_block_id,
             file_store,
             lsp,
             search_registry,
@@ -837,6 +856,11 @@ impl ProxyHandler for AppProxyHandler<'_> {
 
                 info!(provider = %provider_key, query = %query, "web.search: querying");
 
+                let activity_block_id = self.store
+                    .insert_search_activity(self.conversation_id, self.tool_call_block_id, query.clone())
+                    .await
+                    .map_err(|e| format!("activity insert: {e}"))?;
+
                 let results = self
                     .search_registry
                     .search(
@@ -847,7 +871,14 @@ impl ProxyHandler for AppProxyHandler<'_> {
                     .map_err(|e| e.to_string())?;
 
                 return Ok(ProxyResponse::Stream(
-                    Box::new(SearchSubscription::new(results)),
+                    Box::new(SearchSubscription {
+                        results,
+                        cursor: 0,
+                        batch_size: 5,
+                        conversation_id: self.conversation_id,
+                        activity_block_id,
+                        store: self.store.clone(),
+                    }),
                 ));
             }
 

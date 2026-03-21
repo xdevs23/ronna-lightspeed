@@ -19,6 +19,7 @@ import SelectionPopover from './SelectionPopover.vue'
 import ThinkingBlock from './ThinkingBlock.vue'
 import ToolCallBlock from './ToolCallBlock.vue'
 import ToolResultBlock from './ToolResultBlock.vue'
+import SearchActivityBlock from './SearchActivityBlock.vue'
 
 const chat = useChatStore()
 const settings = useSettingsStore()
@@ -220,6 +221,12 @@ function getToolName(toolCallId: string): string | undefined {
   return undefined
 }
 
+function getActivities(toolCallBlockId: number) {
+  return chat.activeBlocks.filter(b =>
+    b.type === 'tool_activity' && b.tool_call_block_id === toolCallBlockId
+  )
+}
+
 function getToolResult(toolCallId: string) {
   const b = chat.activeBlocks.find(b => 
     b.type === 'tool_result' && b.tool_call_id === toolCallId
@@ -374,9 +381,16 @@ async function retryToolCallById(toolCallId: string) {
                     :name="block.name"
                     :input="block.input"
                     :running="!chat.toolResults.has(block.tool_call_id) && !chat.toolErrors.has(block.tool_call_id)"
-                    :collapsed="chat.collapsedToolCalls.has(block.tool_call_id)"
+                    :collapsed="chat.collapsedToolCalls.has(block.tool_call_id) || getActivities(block.id).length > 0"
                     :has-result="chat.toolResults.has(block.tool_call_id) || chat.toolErrors.has(block.tool_call_id)"
                   />
+                  <template v-for="activity in getActivities(block.id)" :key="activity.id">
+                    <SearchActivityBlock
+                      v-if="activity.type === 'tool_activity' && activity.activity_type === 'search'"
+                      :activity-block-id="activity.id"
+                      :query="activity.query ?? ''"
+                    />
+                  </template>
                   <ToolResultBlock
                     v-if="chat.toolResults.has(block.tool_call_id)"
                     :content="getToolResult(block.tool_call_id)!.content"
