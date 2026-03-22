@@ -277,6 +277,72 @@ const MIGRATIONS: &[&str] = &[
         block_id            INTEGER PRIMARY KEY REFERENCES blocks(id) ON DELETE CASCADE,
         activity_block_id   INTEGER NOT NULL REFERENCES block_tool_activity(block_id)
     );",
+    // v7: split generic tool_activity into per-activity-type tables
+    //
+    // block_tool_activity → block_search_activity (search owns its schema)
+    // Recreate child tables with corrected FKs.
+    // New: block_fetch_activity, block_fetch_complete
+    "
+    -- 1. New search activity table
+    CREATE TABLE IF NOT EXISTS block_search_activity (
+        block_id            INTEGER PRIMARY KEY REFERENCES blocks(id) ON DELETE CASCADE,
+        tool_call_block_id  INTEGER NOT NULL REFERENCES blocks(id),
+        query               TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_block_search_activity_tool_call
+        ON block_search_activity(tool_call_block_id);
+
+    -- Migrate data
+    INSERT INTO block_search_activity (block_id, tool_call_block_id, query)
+        SELECT block_id, tool_call_block_id, COALESCE(query, '')
+        FROM block_tool_activity
+        WHERE activity_type = 'search';
+
+    UPDATE blocks SET block_type = 'search_activity'
+        WHERE id IN (SELECT block_id FROM block_search_activity);
+
+    -- 2. Recreate child tables with FK → block_search_activity
+    CREATE TABLE block_search_result_v7 (
+        block_id            INTEGER PRIMARY KEY REFERENCES blocks(id) ON DELETE CASCADE,
+        activity_block_id   INTEGER NOT NULL REFERENCES block_search_activity(block_id),
+        title               TEXT NOT NULL,
+        url                 TEXT NOT NULL,
+        snippet             TEXT
+    );
+    INSERT INTO block_search_result_v7 SELECT * FROM block_search_result;
+    DROP TABLE block_search_result;
+    ALTER TABLE block_search_result_v7 RENAME TO block_search_result;
+    CREATE INDEX IF NOT EXISTS idx_block_search_result_activity
+        ON block_search_result(activity_block_id);
+
+    CREATE TABLE block_search_complete_v7 (
+        block_id            INTEGER PRIMARY KEY REFERENCES blocks(id) ON DELETE CASCADE,
+        activity_block_id   INTEGER NOT NULL REFERENCES block_search_activity(block_id)
+    );
+    INSERT INTO block_search_complete_v7 SELECT * FROM block_search_complete;
+    DROP TABLE block_search_complete;
+    ALTER TABLE block_search_complete_v7 RENAME TO block_search_complete;
+
+    -- 3. Drop the generic table
+    DROP TABLE IF EXISTS block_tool_activity;
+
+    -- 4. Fetch activity
+    CREATE TABLE IF NOT EXISTS block_fetch_activity (
+        block_id            INTEGER PRIMARY KEY REFERENCES blocks(id) ON DELETE CASCADE,
+        tool_call_block_id  INTEGER NOT NULL REFERENCES blocks(id),
+        url                 TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_block_fetch_activity_tool_call
+        ON block_fetch_activity(tool_call_block_id);
+
+    CREATE TABLE IF NOT EXISTS block_fetch_complete (
+        block_id            INTEGER PRIMARY KEY REFERENCES blocks(id) ON DELETE CASCADE,
+        activity_block_id   INTEGER NOT NULL REFERENCES block_fetch_activity(block_id),
+        mime                TEXT NOT NULL,
+        filename            TEXT NOT NULL,
+        total_bytes         INTEGER NOT NULL
+    );
+    ",
 ];
 
 pub fn run(conn: &Connection) -> rusqlite::Result<()> {
@@ -285,8 +351,10 @@ pub fn run(conn: &Connection) -> rusqlite::Result<()> {
     for (i, sql) in MIGRATIONS.iter().enumerate() {
         let version = (i + 1) as u32;
         if version > current {
-            conn.execute_batch(sql)?;
-            conn.pragma_update(None, "user_version", version)?;
+            let tx = conn.unchecked_transaction()?;
+            tx.execute_batch(sql)?;
+            tx.pragma_update(None, "user_version", version)?;
+            tx.commit()?;
             tracing::info!(version, "applied migration");
         }
     }

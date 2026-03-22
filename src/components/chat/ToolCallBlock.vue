@@ -72,7 +72,7 @@ const rawInput = computed(() => {
 
       <span
         v-if="running"
-        class="tool-pulse w-1.5 h-1.5 rounded-full bg-accent shrink-0"
+        class="animate-activity-pulse w-1.5 h-1.5 rounded-full bg-accent shrink-0"
       />
     </button>
 
@@ -88,14 +88,3 @@ const rawInput = computed(() => {
     </div>
   </div>
 </template>
-
-<style>
-.tool-pulse {
-  animation: tool-pulse 1.8s ease-in-out infinite;
-}
-
-@keyframes tool-pulse {
-  0%, 100% { opacity: 0.3; transform: scale(0.8); }
-  50% { opacity: 1; transform: scale(1); }
-}
-</style>

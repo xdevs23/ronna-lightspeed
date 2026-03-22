@@ -16,9 +16,11 @@ const BLOCKS_QUERY: &str = "SELECT
             bte.tool_call_id AS bte_tool_call_id, bte.error AS bte_error,
             bth.role AS bth_role, bth.content AS bth_content, bth.title AS bth_title,
             bs.status AS bs_status, bs.subtitle AS bs_subtitle,
-            bta.tool_call_block_id, bta.activity_type, bta.query AS bta_query,
+            bsa.tool_call_block_id AS bsa_tool_call, bsa.query AS bsa_query,
             bsr.activity_block_id AS bsr_activity, bsr.title AS bsr_title, bsr.url AS bsr_url, bsr.snippet AS bsr_snippet,
-            bsc.activity_block_id AS bsc_activity
+            bsc.activity_block_id AS bsc_activity,
+            bfa.tool_call_block_id AS bfa_tool_call, bfa.url AS bfa_url,
+            bfc.activity_block_id AS bfc_activity, bfc.mime AS bfc_mime, bfc.filename AS bfc_filename, bfc.total_bytes AS bfc_total_bytes
      FROM blocks b
      LEFT JOIN block_text bt ON bt.block_id = b.id AND b.block_type IN ('text', 'streaming', 'system_prompt')
      LEFT JOIN block_quote bq ON bq.block_id = b.id AND b.block_type = 'quote'
@@ -29,9 +31,11 @@ const BLOCKS_QUERY: &str = "SELECT
      LEFT JOIN block_tool_error bte ON bte.block_id = b.id AND b.block_type = 'tool_error'
      LEFT JOIN block_thinking bth ON bth.block_id = b.id AND b.block_type IN ('thinking', 'streaming_thinking')
      LEFT JOIN block_status bs ON bs.block_id = b.id AND b.block_type = 'status'
-     LEFT JOIN block_tool_activity bta ON bta.block_id = b.id AND b.block_type = 'tool_activity'
+     LEFT JOIN block_search_activity bsa ON bsa.block_id = b.id AND b.block_type = 'search_activity'
      LEFT JOIN block_search_result bsr ON bsr.block_id = b.id AND b.block_type = 'search_result'
-     LEFT JOIN block_search_complete bsc ON bsc.block_id = b.id AND b.block_type = 'search_complete'";
+     LEFT JOIN block_search_complete bsc ON bsc.block_id = b.id AND b.block_type = 'search_complete'
+     LEFT JOIN block_fetch_activity bfa ON bfa.block_id = b.id AND b.block_type = 'fetch_activity'
+     LEFT JOIN block_fetch_complete bfc ON bfc.block_id = b.id AND b.block_type = 'fetch_complete'";
 
 pub(super) fn load_blocks_for_conversation(
     conn: &Connection,
@@ -137,12 +141,9 @@ fn row_to_block(row: &rusqlite::Row<'_>) -> rusqlite::Result<Block> {
             let subtitle: Option<String> = col_opt(row, "bs_subtitle")?;
             fields.insert("subtitle".into(), subtitle.map_or(Value::Null, Value::String));
         }
-        "tool_activity" => {
-            fields.insert("tool_call_block_id".into(), Value::Number(col::<i64>(row, "tool_call_block_id")?.into()));
-            fields.insert("activity_type".into(), Value::String(col_str(row, "activity_type")?));
-            if let Some(q) = col_opt::<String>(row, "bta_query")? {
-                fields.insert("query".into(), Value::String(q));
-            }
+        "search_activity" => {
+            fields.insert("tool_call_block_id".into(), Value::Number(col::<i64>(row, "bsa_tool_call")?.into()));
+            fields.insert("query".into(), Value::String(col_str(row, "bsa_query")?));
         }
         "search_result" => {
             fields.insert("activity_block_id".into(), Value::Number(col::<i64>(row, "bsr_activity")?.into()));
@@ -154,6 +155,16 @@ fn row_to_block(row: &rusqlite::Row<'_>) -> rusqlite::Result<Block> {
         }
         "search_complete" => {
             fields.insert("activity_block_id".into(), Value::Number(col::<i64>(row, "bsc_activity")?.into()));
+        }
+        "fetch_activity" => {
+            fields.insert("tool_call_block_id".into(), Value::Number(col::<i64>(row, "bfa_tool_call")?.into()));
+            fields.insert("url".into(), Value::String(col_str(row, "bfa_url")?));
+        }
+        "fetch_complete" => {
+            fields.insert("activity_block_id".into(), Value::Number(col::<i64>(row, "bfc_activity")?.into()));
+            fields.insert("mime".into(), Value::String(col_str(row, "bfc_mime")?));
+            fields.insert("filename".into(), Value::String(col_str(row, "bfc_filename")?));
+            fields.insert("total_bytes".into(), Value::Number(col::<i64>(row, "bfc_total_bytes")?.into()));
         }
         _ => {
             fields.insert("content".into(), Value::String(String::new()));

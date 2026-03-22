@@ -49,7 +49,7 @@ watch(hovered, (isHovered) => {
       </span>
       <span
         v-if="!done"
-        class="thinking-pulse w-1.5 h-1.5 rounded-full bg-accent"
+        class="animate-activity-pulse w-1.5 h-1.5 rounded-full bg-accent"
       />
     </button>
 
@@ -70,14 +70,3 @@ watch(hovered, (isHovered) => {
     </div>
   </div>
 </template>
-
-<style>
-.thinking-pulse {
-  animation: thinking-pulse 1.8s ease-in-out infinite;
-}
-
-@keyframes thinking-pulse {
-  0%, 100% { opacity: 0.3; transform: scale(0.8); }
-  50% { opacity: 1; transform: scale(1); }
-}
-</style>

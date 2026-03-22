@@ -34,6 +34,19 @@ enum ChunkState {
 
 type ChunkMap = Arc<DashMap<u64, watch::Receiver<ChunkState>>>;
 
+// ─── Progress tracking ──────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct FetchProgress {
+    pub downloaded: u64,
+    pub total: Option<u64>,
+}
+
+/// Shared progress map for active downloads, keyed by an opaque tag
+/// (the proxy uses the activity_block_id). Entries are inserted on
+/// download start and removed on completion.
+pub type ProgressMap = Arc<DashMap<i64, FetchProgress>>;
+
 // ─── FileStore ───────────────────────────────────────────────────────────────
 
 pub struct FileStore {
@@ -51,9 +64,11 @@ impl FileStore {
 
     /// Fetch a URL: send GET, store the real Content-Type from the response,
     /// stream the body to disk. The returned FileHandle has the correct mime.
+    /// The optional progress callback receives (bytes_written, total_size).
     pub async fn fetch(
         self: &Arc<Self>,
         url: &str,
+        on_progress: Option<Box<dyn Fn(u64, Option<u64>) + Send>>,
     ) -> Result<FileHandle, String> {
         let response = self.client.get(url)
             .send().await
@@ -99,12 +114,16 @@ impl FileStore {
 
         use futures::StreamExt;
         use tokio::io::AsyncWriteExt;
+        let total = if content_length > 0 { Some(content_length as u64) } else { None };
         let mut written: i64 = 0;
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|e| format!("stream read: {e}"))?;
             writer.write_all(&chunk).await
                 .map_err(|e| format!("write: {e}"))?;
             written += chunk.len() as i64;
+            if let Some(ref cb) = on_progress {
+                cb(written as u64, total);
+            }
         }
         writer.flush().await.map_err(|e| format!("flush: {e}"))?;
 

@@ -203,8 +203,35 @@
   40% { opacity: 1; transform: scale(1); }
 }
 
+@keyframes activity-pulse {
+  0%, 100% { opacity: 0.3; transform: scale(0.8); }
+  50% { opacity: 1; transform: scale(1); }
+}
+
+@keyframes slide-in-up {
+  from { opacity: 0; transform: translateY(-2px); }
+}
+
+@keyframes indeterminate-bar {
+  0% { width: 0%; margin-left: 0%; }
+  50% { width: 40%; margin-left: 30%; }
+  100% { width: 0%; margin-left: 100%; }
+}
+
 .thinking-dot {
   animation: dot-pulse 1.4s ease-in-out infinite;
+}
+
+@utility animate-activity-pulse {
+  animation: activity-pulse 1.8s ease-in-out infinite;
+}
+
+@utility animate-slide-in-up {
+  animation: slide-in-up 150ms ease-out both;
+}
+
+@utility animate-indeterminate {
+  animation: indeterminate-bar 1.5s ease-in-out infinite;
 }
 
 /* ── Markdown prose ── */

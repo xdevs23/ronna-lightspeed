@@ -124,8 +124,9 @@ impl Store {
                         "blocks" | "conversation_blocks" | "code_executions"
                         | "block_text" | "block_thinking" | "block_code"
                         | "block_tool_call" | "block_tool_result" | "block_status"
-                        | "block_tool_activity" | "block_search_result"
+                        | "block_search_activity" | "block_search_result"
                         | "block_search_complete"
+                        | "block_fetch_activity" | "block_fetch_complete"
                         | "pending_tool_calls" => push(action as i32, table, rowid),
                         _ => {}
                     }
