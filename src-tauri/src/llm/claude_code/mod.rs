@@ -303,37 +303,57 @@ impl ClaudeCodeModule {
             match role {
                 ChatRole::User | ChatRole::Tool => {
                     // Collect contiguous user/tool blocks into one user message.
-                    let mut parts: Vec<String> = Vec::new();
+                    // Mixes plain text parts and MCP tool_result content blocks.
+                    let mut content_parts: Vec<Value> = Vec::new();
                     while i < history.len()
                         && (history[i].role == Some(ChatRole::User)
                             || history[i].role == Some(ChatRole::Tool))
                     {
                         let block = &history[i];
-                        let content = block
-                            .fields
-                            .get("content")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("");
-
                         match block.block_type.as_str() {
                             "text" | "quote" | "code" => {
-                                if !content.is_empty() {
-                                    parts.push(content.to_string());
+                                let text = block.fields.get("content")
+                                    .and_then(|v| v.as_str()).unwrap_or("");
+                                if !text.is_empty() {
+                                    content_parts.push(serde_json::json!({
+                                        "type": "text",
+                                        "text": text,
+                                    }));
                                 }
                             }
-                            // Tool results flow through MCP natively — CC already
-                            // received them as MCP responses. Skip in JSONL history.
-                            "tool_result" | "tool_error" => {}
+                            "tool_result" => {
+                                let tool_call_id = block.fields.get("tool_call_id")
+                                    .and_then(|v| v.as_str()).unwrap_or("");
+                                let result = block.fields.get("content")
+                                    .and_then(|v| v.as_str()).unwrap_or("");
+                                content_parts.push(serde_json::json!({
+                                    "type": "tool_result",
+                                    "tool_use_id": tool_call_id,
+                                    "content": [{ "type": "text", "text": result }],
+                                }));
+                            }
+                            "tool_error" => {
+                                let tool_call_id = block.fields.get("tool_call_id")
+                                    .and_then(|v| v.as_str()).unwrap_or("");
+                                let error = block.fields.get("error")
+                                    .and_then(|v| v.as_str()).unwrap_or("");
+                                content_parts.push(serde_json::json!({
+                                    "type": "tool_result",
+                                    "tool_use_id": tool_call_id,
+                                    "is_error": true,
+                                    "content": [{ "type": "text", "text": error }],
+                                }));
+                            }
                             _ => {}
                         }
                         i += 1;
                     }
-                    if !parts.is_empty() {
+                    if !content_parts.is_empty() {
                         let entry = serde_json::json!({
                             "type": "user",
                             "message": {
                                 "role": "user",
-                                "content": parts.join("\n\n"),
+                                "content": content_parts,
                             }
                         });
                         serde_json::to_writer(&mut writer, &entry)
@@ -348,14 +368,10 @@ impl ClaudeCodeModule {
                     let mut content_blocks: Vec<Value> = Vec::new();
                     while i < history.len() && history[i].role == Some(ChatRole::Assistant) {
                         let block = &history[i];
-                        let text = block
-                            .fields
-                            .get("content")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("");
-
                         match block.block_type.as_str() {
                             "text" => {
+                                let text = block.fields.get("content")
+                                    .and_then(|v| v.as_str()).unwrap_or("");
                                 if !text.is_empty() {
                                     content_blocks.push(serde_json::json!({
                                         "type": "text",
@@ -363,8 +379,24 @@ impl ClaudeCodeModule {
                                     }));
                                 }
                             }
-                            // "streaming" is transient — skipped to avoid
-                            // duplicating the finalized "text" block.
+                            "tool_call" => {
+                                let tool_call_id = block.fields.get("tool_call_id")
+                                    .and_then(|v| v.as_str()).unwrap_or("");
+                                let name = block.fields.get("name")
+                                    .and_then(|v| v.as_str()).unwrap_or("");
+                                let input_str = block.fields.get("input")
+                                    .and_then(|v| v.as_str()).unwrap_or("{}");
+                                let input: Value = serde_json::from_str(input_str)
+                                    .unwrap_or(Value::Object(Default::default()));
+                                content_blocks.push(serde_json::json!({
+                                    "type": "tool_use",
+                                    "id": tool_call_id,
+                                    "name": name,
+                                    "input": input,
+                                }));
+                            }
+                            // Transient/streaming blocks are skipped to avoid
+                            // duplicating finalized blocks.
                             "streaming" | "streaming_tool_call"
                             | "streaming_thinking" | "thinking" | "status" => {}
                             _ => {}
