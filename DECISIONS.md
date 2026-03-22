@@ -712,3 +712,67 @@ Frontend                    Backend                     Bus
 - No manual refresh — components react to events, not lifecycle hooks
 - No coupling between concerns — the provider command doesn't know search exists
 - Consistent with the chat architecture (blocks → events → UI updates)
+
+## Content Pipeline Architecture
+
+### Problem
+
+Web content (HTML, PDF, plain text) needs to be fetched, identified by MIME type, converted to text, and processed (searched, streamed). Previously this was procedural: HEAD for metadata → eager download → sync handler selection → batch processing. This caused:
+
+- **Wrong MIME**: HEAD responses can lie about Content-Type (e.g. `text/html` for a PDF). The real type only comes from the GET response.
+- **Eager download**: `web.fetch` downloaded the entire file (even 6 GB ISOs) before returning.
+- **Sync bottleneck**: `spawn_blocking` + `SyncFileReader` forced everything into a rigid sync pipeline. MIME resolution required hacky "probe reads."
+- **Batch results**: `findSnippets` collected all results before returning, no streaming.
+
+### Design: Pull-Based Content Pipeline
+
+The pipeline is **demand-driven with backpressure**. Nothing downloads until the consumer asks. Data flows forward only as much as requested.
+
+**Flow (backpressure, outside-in):**
+
+```
+Deno asks for next snippet
+  → content pipeline needs text to search
+    → needs MIME handler (completable slot, unfulfilled)
+      → MIME resolver asks FileHandle to stream
+        → FileHandle sends GET, awaits headers ONLY
+        → returns (headers, open body stream)
+      → resolver picks handler from Content-Type, fills the slot
+    → pipeline has handler + open stream
+    → asks handler for text chunk
+      → handler reads bytes from the open stream (pulls from HTTP body)
+      → bytes tee'd to disk as they pass through (write-through cache)
+      → handler produces text
+    → pipeline searches text for snippet match
+  → snippet returned to Deno
+  → Deno asks for next → cycle repeats
+  → Deno drops iterator → handler closes → stream closes → connection closes
+```
+
+**Key properties:**
+
+- **`web.fetch`** does HEAD only — returns metadata (provisional MIME, Content-Length) without downloading. This is for the SDK to inspect page properties.
+- **Content access** (`findSnippets`, `page.text()`) triggers the actual GET. Headers resolve the real MIME. The body stream stays open.
+- **MIME handler selected after GET headers arrive**, not from HEAD. The GET response is the single source of truth for Content-Type.
+- **Backpressure end-to-end**: Deno → snippet search → MIME handler → HTTP body stream. Only requested bytes are transferred and cached to disk.
+- **Async iterators**: `findSnippets` and `page.text()` return async iterators (Subscriptions), same pattern as `web.search`. Results stream to Deno as they're found.
+- **Drop = cleanup**: when the Deno async iterator is dropped, the MIME handler closes, the body stream closes, the HTTP connection closes. No leaked resources.
+- **Disk cache is write-through**: bytes pass through to the handler AND are written to disk. Subsequent reads of the same content hit disk. The FileStore is a cache, not a staging area.
+
+### Layers
+
+| Layer | Responsibility | Knows about |
+|-------|---------------|-------------|
+| **FileStore** | HTTP requests, disk I/O, sparse files, chunk tracking | Bytes, ranges, headers |
+| **MIME Handler** | Content conversion (HTML→markdown, PDF→text, plain passthrough) | A `Read` stream + its MIME type |
+| **Content Pipeline** | Connects FileStore to MIME handlers, resolves handler from GET headers | Both layers, but as a thin coordinator |
+| **Proxy** | Exposes SDK methods, creates Subscriptions | Content pipeline output only |
+| **Deno SDK** | Async iteration, user-facing API | Snippets, text chunks |
+
+### Rules
+
+- **No eager downloads.** `web.fetch` never downloads the body. Content access methods trigger the GET.
+- **No sync bottlenecks.** Content processing is async. Sync libraries (unpdf, html_to_markdown) run in their own threads/tasks and produce through async channels.
+- **HEAD is metadata, GET is content.** HEAD gives Content-Length for UI display (file size). GET gives Content-Type for handler selection + the body stream.
+- **The stream owns the connection.** The HTTP response body stream stays open as long as the handler is reading. Backpressure propagates to the TCP connection.
+- **MIME handlers are stateless.** Given a MIME type and a reader, they produce text. They don't know about downloads, caching, or the SDK.
