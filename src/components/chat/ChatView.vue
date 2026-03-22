@@ -10,7 +10,7 @@ import { fromDraftBlocks } from '@/lib/composerBlocks'
 import * as tauri from '@/lib/tauri'
 import { useFollowScroll } from '@/composables/useFollowScroll'
 import { useTextSelection } from '@/composables/useTextSelection'
-import { AlertCircle, Sparkles, GitBranch, ArrowDown, OctagonX } from 'lucide-vue-next'
+import { AlertCircle, Sparkles, GitBranch, ArrowDown, OctagonX, Copy, Check } from 'lucide-vue-next'
 import MessageActions from './MessageActions.vue'
 import InlineEdit from './InlineEdit.vue'
 import ForkMenu from './ForkMenu.vue'
@@ -66,6 +66,20 @@ function groupText(blocks: Block[]): string {
 /** The last block ID in a group — used as the anchor for fork/branch operations. */
 function groupAnchor(blocks: Block[]): number {
   return blocks[blocks.length - 1]!.id
+}
+
+const copiedGroup = ref<number | null>(null)
+function copyGroup(gi: number, blocks: Block[]) {
+  const parts: string[] = []
+  for (const b of blocks) {
+    if (b.type === 'thinking' && b.content)
+      parts.push(`<thinking>\n${b.content}\n</thinking>`)
+    else if ((b.type === 'text' || b.type === 'code') && b.content)
+      parts.push(b.content)
+  }
+  navigator.clipboard.writeText(parts.join('\n\n'))
+  copiedGroup.value = gi
+  setTimeout(() => { if (copiedGroup.value === gi) copiedGroup.value = null }, 1500)
 }
 
 onMounted(async () => {
@@ -276,7 +290,7 @@ async function retryToolCallById(toolCallId: string) {
       </div>
 
       <!-- Block groups (visual "messages") -->
-      <div v-else class="max-w-3xl mx-auto px-6 py-6 space-y-6">
+      <div v-else class="max-w-6xl mx-auto px-6 py-6 space-y-6">
         <div
           v-for="(group, gi) in chat.activeGroups"
           :key="gi"
@@ -360,8 +374,15 @@ async function retryToolCallById(toolCallId: string) {
           </div>
 
           <!-- Assistant group -->
-          <div v-else class="flex flex-col items-start gap-1" data-role="assistant" :data-block-id="groupAnchor(group.blocks)">
-            <div class="max-w-[85%] space-y-1">
+          <div v-else class="relative group/assist flex flex-col gap-1" data-role="assistant" :data-block-id="groupAnchor(group.blocks)">
+            <button
+              class="absolute top-0 right-0 p-1 rounded text-on-bg-muted hover:text-on-bg-secondary opacity-0 group-hover/assist:opacity-100 transition-opacity duration-150 cursor-pointer"
+              @click="copyGroup(gi, group.blocks)"
+            >
+              <Check v-if="copiedGroup === gi" class="w-3.5 h-3.5 text-accent" />
+              <Copy v-else class="w-3.5 h-3.5" />
+            </button>
+            <div class="space-y-1">
               <template v-for="block in group.blocks" :key="block.id">
                 <ThinkingBlock
                   v-if="block.type === 'thinking'"
