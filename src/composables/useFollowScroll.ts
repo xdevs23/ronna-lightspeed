@@ -1,19 +1,29 @@
 import { ref, readonly, nextTick, type Ref } from 'vue'
 
+const SETTLE_MS = 300
+
 export function useFollowScroll(scrollEl: Ref<HTMLElement | undefined>) {
   const following = ref(true)
   const isAtBottom = ref(true)
 
-  // Suppress the onScroll disengage check while we're programmatically scrolling.
-  let programmatic = false
+  // While settling, scroll events are treated as layout-induced (not user).
+  // Covers CSS transitions, DOM mutations, and programmatic scrolls.
+  let settling = false
+  let settleTimer: ReturnType<typeof setTimeout> | undefined
+
+  function beginSettle() {
+    settling = true
+    clearTimeout(settleTimer)
+    settleTimer = setTimeout(() => { settling = false }, SETTLE_MS)
+  }
 
   function scrollToBottom() {
     if (!following.value) return
     nextTick(() => {
-      if (!scrollEl.value) return
-      programmatic = true
-      scrollEl.value.scrollTop = scrollEl.value.scrollHeight
-      requestAnimationFrame(() => { programmatic = false })
+      const el = scrollEl.value
+      if (!el) return
+      beginSettle()
+      el.scrollTop = el.scrollHeight
     })
   }
 
@@ -21,17 +31,19 @@ export function useFollowScroll(scrollEl: Ref<HTMLElement | undefined>) {
     const el = scrollEl.value
     if (!el) return
     isAtBottom.value = el.scrollHeight - el.scrollTop - el.clientHeight < 40
-    if (!isAtBottom.value && !programmatic) following.value = false
+
+    if (settling) {
+      // Extend settle window while layout is still shifting
+      beginSettle()
+      return
+    }
+
+    if (!isAtBottom.value) following.value = false
   }
 
   function resume() {
     following.value = true
-    nextTick(() => {
-      if (!scrollEl.value) return
-      programmatic = true
-      scrollEl.value.scrollTop = scrollEl.value.scrollHeight
-      requestAnimationFrame(() => { programmatic = false })
-    })
+    scrollToBottom()
   }
 
   function activate() {
@@ -40,14 +52,7 @@ export function useFollowScroll(scrollEl: Ref<HTMLElement | undefined>) {
 
   function toggle() {
     following.value = !following.value
-    if (following.value) {
-      nextTick(() => {
-        if (!scrollEl.value) return
-        programmatic = true
-        scrollEl.value.scrollTop = scrollEl.value.scrollHeight
-        requestAnimationFrame(() => { programmatic = false })
-      })
-    }
+    if (following.value) scrollToBottom()
   }
 
   return {
