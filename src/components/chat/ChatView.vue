@@ -20,7 +20,6 @@ import ThinkingBlock from './ThinkingBlock.vue'
 import ToolCallBlock from './ToolCallBlock.vue'
 import ToolResultBlock from './ToolResultBlock.vue'
 import SearchActivityBlock from './SearchActivityBlock.vue'
-import FetchActivityBlock from './FetchActivityBlock.vue'
 
 const chat = useChatStore()
 const settings = useSettingsStore()
@@ -238,8 +237,7 @@ function getToolName(toolCallId: string): string | undefined {
 
 function getActivities(toolCallBlockId: number) {
   return chat.activeBlocks.filter(b =>
-    (b.type === 'search_activity' || b.type === 'fetch_activity')
-    && b.tool_call_block_id === toolCallBlockId
+    b.type === 'tool_activity' && b.tool_call_block_id === toolCallBlockId
   )
 }
 
@@ -409,14 +407,9 @@ async function retryToolCallById(toolCallId: string) {
                   />
                   <template v-for="activity in getActivities(block.id)" :key="activity.id">
                     <SearchActivityBlock
-                      v-if="activity.type === 'search_activity'"
+                      v-if="activity.type === 'tool_activity' && activity.activity_type === 'search'"
                       :activity-block-id="activity.id"
-                      :query="activity.query"
-                    />
-                    <FetchActivityBlock
-                      v-else-if="activity.type === 'fetch_activity'"
-                      :activity-block-id="activity.id"
-                      :url="activity.url"
+                      :query="activity.query ?? ''"
                     />
                   </template>
                   <ToolResultBlock

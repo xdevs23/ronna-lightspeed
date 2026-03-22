@@ -62,8 +62,7 @@ fn render_block(block: &Block) -> Option<String> {
         "tool_call" => None,
         // Transient UI blocks - not sent to LLM
         "streaming" | "streaming_tool_call" | "streaming_thinking" | "thinking"
-            | "status" | "search_activity" | "search_result" | "search_complete"
-            | "fetch_activity" | "fetch_complete" => None,
+            | "status" | "tool_activity" | "search_result" | "search_complete" => None,
         // Unknown block type - log warning and exclude
         unknown => {
             tracing::warn!(

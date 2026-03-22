@@ -688,7 +688,6 @@ pub struct AppProxyHandler<'a> {
     conversation_id: i64,
     tool_call_block_id: i64,
     file_store: Arc<crate::file_store::FileStore>,
-    fetch_progress: crate::file_store::ProgressMap,
     lsp: LspSdkHandler,
     search_registry: &'a SearchRegistry,
     search_provider_key: Option<String>,
@@ -701,7 +700,6 @@ impl<'a> AppProxyHandler<'a> {
         conversation_id: i64,
         tool_call_block_id: i64,
         file_store: Arc<crate::file_store::FileStore>,
-        fetch_progress: crate::file_store::ProgressMap,
         lsp: LspSdkHandler,
         search_registry: &'a SearchRegistry,
         search_provider_key: Option<String>,
@@ -711,7 +709,6 @@ impl<'a> AppProxyHandler<'a> {
             conversation_id,
             tool_call_block_id,
             file_store,
-            fetch_progress,
             lsp,
             search_registry,
             search_provider_key,
@@ -779,36 +776,10 @@ impl ProxyHandler for AppProxyHandler<'_> {
                     .ok_or("web.fetch: missing 'url' param")?
                     .to_string();
 
-                let activity_block_id = self.store
-                    .insert_fetch_activity(self.conversation_id, self.tool_call_block_id, url.clone())
-                    .await
-                    .map_err(|e| format!("activity insert: {e}"))?;
-
-                let progress_map = Arc::clone(&self.fetch_progress);
-                let progress_key = activity_block_id;
-                progress_map.insert(progress_key, crate::file_store::FetchProgress {
-                    downloaded: 0, total: None,
-                });
-                let handle = self.file_store.fetch(&url, Some(Box::new(move |dl, total| {
-                    progress_map.insert(progress_key, crate::file_store::FetchProgress {
-                        downloaded: dl, total,
-                    });
-                }))).await?;
+                let handle = self.file_store.fetch(&url).await?;
                 let kind = super::web::classify_mime(&handle.mime);
 
                 self.pages.lock().unwrap().insert(handle.id.clone(), handle.mime.clone());
-
-                self.fetch_progress.remove(&activity_block_id);
-
-                let _ = self.store
-                    .insert_fetch_complete_block(
-                        self.conversation_id,
-                        activity_block_id,
-                        handle.mime.clone(),
-                        handle.filename.clone(),
-                        handle.total_size as i64,
-                    )
-                    .await;
 
                 serde_json::json!({
                     "id": handle.id,

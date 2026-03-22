@@ -690,14 +690,6 @@ fn list_branches(project_path: String) -> Result<Vec<String>, String> {
 }
 
 
-#[tauri::command]
-async fn get_fetch_progress(
-    activity_block_id: i64,
-    progress: tauri::State<'_, file_store::ProgressMap>,
-) -> Result<Option<file_store::FetchProgress>, String> {
-    Ok(progress.get(&activity_block_id).map(|r| r.value().clone()))
-}
-
 pub fn run() {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_|
         EnvFilter::new("info,lopdf=warn,reqwest=warn,hyper=warn,hyper_util=warn")
@@ -748,15 +740,11 @@ pub fn run() {
             let search_handle = deferred_search.handle();
             let file_store_handle = deferred_file_store.handle();
 
-            let fetch_progress: file_store::ProgressMap =
-                std::sync::Arc::new(dashmap::DashMap::new());
-
             app.manage(store);
             app.manage(deferred_registry);
             app.manage(deferred_manager);
             app.manage(deferred_search);
             app.manage(deferred_file_store);
-            app.manage(fetch_progress);
             app.manage(bus);
             app.manage(provider_bus);
             app.manage(tool_registry);
@@ -890,7 +878,6 @@ pub fn run() {
             turns::retry_tool_call,
             turns::subscribe_event_bus,
             log_frontend,
-            get_fetch_progress,
         ])
         .run(tauri::generate_context!())
         .expect("failed to run Ronna Lightspeed");

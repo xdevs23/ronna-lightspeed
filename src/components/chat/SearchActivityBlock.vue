@@ -36,7 +36,7 @@ const done = computed(() =>
       </span>
       <span
         v-if="!done"
-        class="animate-activity-pulse w-1.5 h-1.5 rounded-full bg-accent shrink-0"
+        class="search-pulse w-1.5 h-1.5 rounded-full bg-accent shrink-0"
       />
     </div>
 
@@ -47,7 +47,7 @@ const done = computed(() =>
         :href="result.url"
         target="_blank"
         rel="noopener"
-        class="animate-slide-in-up flex items-center gap-2 px-3 py-1.5 transition-colors duration-100 hover:bg-hover-on-bg group/result"
+        class="search-result-row flex items-center gap-2 px-3 py-1.5 transition-colors duration-100 hover:bg-hover-on-bg group/result"
         :class="i < resultBlocks.length - 1 && 'border-b border-border-subtle/50'"
       >
         <span class="text-[11px] text-on-bg truncate">{{ result.title }}</span>
@@ -56,3 +56,22 @@ const done = computed(() =>
     </div>
   </div>
 </template>
+
+<style>
+.search-pulse {
+  animation: search-pulse 1.8s ease-in-out infinite;
+}
+
+@keyframes search-pulse {
+  0%, 100% { opacity: 0.3; transform: scale(0.8); }
+  50% { opacity: 1; transform: scale(1); }
+}
+
+.search-result-row {
+  animation: result-in 150ms ease-out both;
+}
+
+@keyframes result-in {
+  from { opacity: 0; transform: translateY(-2px); }
+}
+</style>
