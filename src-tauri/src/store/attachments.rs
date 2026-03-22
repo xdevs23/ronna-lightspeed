@@ -218,6 +218,22 @@ impl Store {
         Ok(missing)
     }
 
+    /// Update the mime type for an attachment. Called when the real GET
+    /// response disagrees with what HEAD reported.
+    pub async fn update_attachment_mime(
+        &self,
+        id: String,
+        mime: String,
+    ) -> Result<(), StoreError> {
+        self.run(move |conn| {
+            conn.execute(
+                "UPDATE attachments SET mime = ?2 WHERE id = ?1",
+                params![id, mime],
+            )?;
+            Ok(())
+        }).await
+    }
+
     /// Delete an attachment record and its ranges/headers.
     /// The caller is responsible for removing the file from disk.
     pub async fn delete_attachment(&self, id: String) -> Result<(), StoreError> {

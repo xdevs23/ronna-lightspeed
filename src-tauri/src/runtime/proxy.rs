@@ -391,23 +391,13 @@ impl Subscription for PageTextSubscription {
 /// sending chunks through a channel. The handler reads through a
 /// SyncFileReader backed by our FileStream.
 fn spawn_converted_producer(
-    file_stream: crate::file_store::FileStream,
-    content_type: String,
+    handle: crate::file_store::FileHandle,
 ) -> tokio::sync::mpsc::Receiver<Result<String, String>> {
     let (tx, rx) = tokio::sync::mpsc::channel(4);
-    let rt = tokio::runtime::Handle::current();
 
     tokio::task::spawn_blocking(move || {
-        let reader = super::web::SyncFileReader::new(file_stream, rt);
-        let handler = match super::web::handler_for(&content_type) {
-            Some(h) => h,
-            None => {
-                let _ = tx.blocking_send(Err(format!("no handler for: {content_type}")));
-                return;
-            }
-        };
-
-        let iter = match handler.stream(Box::new(reader)) {
+        let rt = tokio::runtime::Handle::current();
+        let iter = match super::web::content_stream(handle, rt) {
             Ok(iter) => iter,
             Err(e) => {
                 let _ = tx.blocking_send(Err(e));
@@ -417,7 +407,7 @@ fn spawn_converted_producer(
 
         for chunk in iter {
             if tx.blocking_send(chunk).is_err() {
-                break; // receiver dropped (agent stopped reading)
+                break;
             }
         }
     });
@@ -786,7 +776,7 @@ impl ProxyHandler for AppProxyHandler<'_> {
                     .ok_or("web.fetch: missing 'url' param")?
                     .to_string();
 
-                let handle = self.file_store.create_from_head(&url).await?;
+                let handle = self.file_store.fetch(&url).await?;
                 let kind = super::web::classify_mime(&handle.mime);
 
                 self.pages.lock().unwrap().insert(handle.id.clone(), handle.mime.clone());
@@ -808,18 +798,13 @@ impl ProxyHandler for AppProxyHandler<'_> {
                     .to_string();
                 let raw = params.get("raw").and_then(|v| v.as_bool()).unwrap_or(false);
 
-                let content_type = self.pages.lock().unwrap()
-                    .get(&page_id)
-                    .ok_or_else(|| format!("page '{page_id}' not found"))?
-                    .clone();
-
                 let handle = self.file_store.open(&page_id).await?;
-                let file_stream = handle.stream().await?;
 
                 let rx = if raw {
+                    let file_stream = handle.stream().await?;
                     spawn_raw_producer(file_stream)
                 } else {
-                    spawn_converted_producer(file_stream, content_type)
+                    spawn_converted_producer(handle)
                 };
 
                 return Ok(ProxyResponse::Stream(Box::new(PageTextSubscription { rx })));
@@ -835,24 +820,12 @@ impl ProxyHandler for AppProxyHandler<'_> {
                     .ok_or("web.findSnippets: missing 'query' param")?
                     .to_string();
 
-                let content_type = self.pages.lock().unwrap()
-                    .get(&page_id)
-                    .ok_or_else(|| format!("page '{page_id}' not found"))?
-                    .clone();
-
                 let handle = self.file_store.open(&page_id).await?;
-                let file_stream = handle.stream().await?;
 
-                // Stream through with a sliding window — never hold the full document.
-                // The window (32KB) gives enough context for expand_to_context.
                 let query_clone = query.clone();
                 let snippets = tokio::task::spawn_blocking(move || {
                     let rt = tokio::runtime::Handle::current();
-                    let reader = super::web::SyncFileReader::new(file_stream, rt);
-                    let handler = super::web::handler_for(&content_type)
-                        .ok_or_else(|| format!("no handler for: {content_type}"))?;
-                    let iter = handler.stream(Box::new(reader))?;
-
+                    let iter = super::web::content_stream(handle, rt)?;
                     streaming_find_snippets(iter, &query_clone)
                 }).await.map_err(|e| format!("spawn_blocking: {e}"))??;
 

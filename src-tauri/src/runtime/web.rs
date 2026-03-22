@@ -94,8 +94,9 @@ impl MimeHandler for PdfHandler {
             let renderer = unpdf::render::StreamingRenderer::new(&doc, Default::default());
             for event in renderer {
                 if let Some(content) = event.content() {
+                    tracing::info!(len = content.len(), preview = %&content[..content.len().min(200)], "pdf chunk");
                     if tx.send(Ok(content.to_string())).is_err() {
-                        break; // receiver dropped, consumer stopped reading
+                        break;
                     }
                 }
             }
@@ -153,4 +154,19 @@ pub fn handler_for(content_type: &str) -> Option<&'static dyn MimeHandler> {
     }
 
     None
+}
+
+/// Produce a content stream from a FileHandle. Wires up
+/// SyncFileReader → mime handler → ContentStream transparently.
+/// Call from `spawn_blocking` — blocks on async reads internally.
+pub fn content_stream(
+    handle: crate::file_store::FileHandle,
+    rt: tokio::runtime::Handle,
+) -> Result<ContentStream, String> {
+    let file_stream = rt.block_on(handle.stream())
+        .map_err(|e| format!("stream: {e}"))?;
+    let reader = SyncFileReader::new(file_stream, rt);
+    let handler = handler_for(&handle.mime)
+        .ok_or_else(|| format!("no handler for: {}", handle.mime))?;
+    handler.stream(Box::new(reader))
 }

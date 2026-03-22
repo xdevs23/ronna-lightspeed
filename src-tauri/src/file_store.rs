@@ -49,20 +49,22 @@ impl FileStore {
         Ok(Self { store, files_dir, client })
     }
 
-    pub async fn create_from_head(
+    /// Fetch a URL: send GET, store the real Content-Type from the response,
+    /// stream the body to disk. The returned FileHandle has the correct mime.
+    pub async fn fetch(
         self: &Arc<Self>,
         url: &str,
     ) -> Result<FileHandle, String> {
-        let head = self.client.head(url)
+        let response = self.client.get(url)
             .send().await
-            .map_err(|e| format!("HEAD failed: {e}"))?;
+            .map_err(|e| format!("GET failed: {e}"))?;
 
-        let content_type = head.headers()
+        let content_type = response.headers()
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .unwrap_or("application/octet-stream");
 
-        let content_length = head.headers()
+        let content_length = response.headers()
             .get(reqwest::header::CONTENT_LENGTH)
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.parse::<i64>().ok())
@@ -70,7 +72,7 @@ impl FileStore {
 
         let headers: Vec<(String, String)> = {
             let mut map = std::collections::HashMap::new();
-            for (k, v) in head.headers().iter() {
+            for (k, v) in response.headers().iter() {
                 if let Ok(v) = v.to_str() {
                     map.insert(k.as_str().to_string(), v.to_string());
                 }
@@ -88,22 +90,34 @@ impl FileStore {
             mime.clone(), content_length, headers,
         ).await.map_err(|e| format!("DB error: {e}"))?;
 
+        // Stream response body to disk
         let path = self.file_path(&id, &filename);
-        if content_length > 0 {
-            crate::runtime::sparse_file::create_sparse(
-                &path, content_length as u64,
-            ).map_err(|e| format!("sparse file: {e}"))?;
-        } else {
-            // Unknown size — create empty file, will grow as chunks download
-            std::fs::File::create(&path)
-                .map_err(|e| format!("create file: {e}"))?;
+        let file = tokio::fs::File::create(&path).await
+            .map_err(|e| format!("create file: {e}"))?;
+        let mut writer = tokio::io::BufWriter::new(file);
+        let mut stream = response.bytes_stream();
+
+        use futures::StreamExt;
+        use tokio::io::AsyncWriteExt;
+        let mut written: i64 = 0;
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|e| format!("stream read: {e}"))?;
+            writer.write_all(&chunk).await
+                .map_err(|e| format!("write: {e}"))?;
+            written += chunk.len() as i64;
+        }
+        writer.flush().await.map_err(|e| format!("flush: {e}"))?;
+
+        if written > 0 {
+            self.store.add_attachment_range(id.clone(), 0, written - 1)
+                .await.map_err(|e| e.to_string())?;
         }
 
-        info!(id, url, %mime, content_length, "file created");
+        info!(id, url, %mime, written, "fetched");
 
         Ok(FileHandle {
             id, url: Some(url.into()), filename, mime,
-            total_size: content_length as u64,
+            total_size: written as u64,
             store: Arc::clone(self),
             chunks: Arc::new(DashMap::new()),
         })
@@ -195,35 +209,34 @@ async fn download_chunk(
         .map(|v| v != "none")
         .unwrap_or(false);
 
-    if accept_ranges {
+    let (response, write_offset) = if accept_ranges {
         let range_header = format!("bytes={}-{}", start, end - 1);
-        let bytes = store.client.get(url)
+        let r = store.client.get(url)
             .header(reqwest::header::RANGE, &range_header)
             .send().await
-            .map_err(|e| format!("range fetch: {e}"))?
-            .bytes().await
-            .map_err(|e| format!("read body: {e}"))?;
-
-        crate::runtime::sparse_file::write_at(&path, start as u64, &bytes)
-            .map_err(|e| format!("write_at: {e}"))?;
-
-        store.store.add_attachment_range(
-            id.into(), start, start + bytes.len() as i64 - 1,
-        ).await.map_err(|e| e.to_string())?;
+            .map_err(|e| format!("range fetch: {e}"))?;
+        (r, start as u64)
     } else {
-        // No range support — stream full body to disk
-        let response = store.client.get(url)
+        let r = store.client.get(url)
             .send().await
             .map_err(|e| format!("download: {e}"))?;
+        (r, 0u64)
+    };
 
+    reconcile_mime(store, id, &response).await;
+
+    // Stream body to disk
+    use futures::StreamExt;
+    use tokio::io::AsyncWriteExt;
+
+    if write_offset == 0 {
+        // Full download — create/truncate
         let file = tokio::fs::File::create(&path).await
             .map_err(|e| format!("create file: {e}"))?;
         let mut writer = tokio::io::BufWriter::new(file);
         let mut stream = response.bytes_stream();
-
-        use futures::StreamExt;
-        use tokio::io::AsyncWriteExt;
         let mut written: i64 = 0;
+
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|e| format!("stream read: {e}"))?;
             writer.write_all(&chunk).await
@@ -245,6 +258,24 @@ async fn download_chunk(
                 chunks.insert(i, rx);
                 drop(tx);
             }
+        }
+    } else {
+        // Range download — write at offset into sparse file
+        let mut stream = response.bytes_stream();
+        let mut offset = write_offset;
+
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|e| format!("stream read: {e}"))?;
+            crate::runtime::sparse_file::write_at(&path, offset, &chunk)
+                .map_err(|e| format!("write_at: {e}"))?;
+            offset += chunk.len() as u64;
+        }
+
+        let written = offset - write_offset;
+        if written > 0 {
+            store.store.add_attachment_range(
+                id.into(), start, start + written as i64 - 1,
+            ).await.map_err(|e| e.to_string())?;
         }
     }
 
@@ -448,6 +479,21 @@ impl AsyncSeek for FileStream {
 }
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
+
+/// Update the attachment's mime from the real GET response Content-Type.
+async fn reconcile_mime(store: &FileStore, id: &str, response: &reqwest::Response) {
+    let mime = response.headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|ct| ct.split(';').next())
+        .map(|m| m.trim().to_string());
+
+    if let Some(mime) = mime {
+        if let Err(e) = store.store.update_attachment_mime(id.into(), mime).await {
+            tracing::warn!(id, error = %e, "failed to update mime from GET response");
+        }
+    }
+}
 
 fn extract_filename(url: &str, headers: &[(String, String)]) -> String {
     if let Some((_, disp)) = headers.iter().find(|(k, _)| k == "content-disposition") {
