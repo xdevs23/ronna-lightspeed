@@ -65,7 +65,7 @@ There is no `bind()` method anywhere. All four providers (Anthropic, OpenAI, Ope
 
 ### 5. TitleActor bypasses provider bus
 
-**Decision (DECISIONS.md — Provider Bus Architecture):** The provider channel is the way to communicate with providers. The cycle is `blocks → provider → events → blocks`.
+**Decision (DECISIONS.md — Metadata Architecture):** Title derivation is handled by the metadata actor — same blocks → provider → events → blocks cycle as conversation content, running in parallel with its own `bind()` to a provider. The `TitleActor` as a separate concern dissolves entirely.
 
 **Code:** `TitleActor::derive_title()` (`turns.rs:533`) calls `module.stream()` directly with a fabricated block set, manually consumes the `EventStream`, and collects text. It bypasses the provider bus, the provider actor, the ingestion pipeline, and the conversation actor model.
 
@@ -80,6 +80,8 @@ let stream_output = match module
     })
     .await
 ```
+
+**Resolution:** When `bind()` (item 4) and the metadata actor are implemented, the `TitleActor` is replaced by the metadata actor's watcher pair. Title derivation becomes a `title_request` / `title_response` metadata block flow.
 
 ### 6. `create_conversation` and `fork_conversation` return data from mutations
 
@@ -146,4 +148,4 @@ Plus an index:
 CREATE INDEX IF NOT EXISTS idx_conversations_state ON conversations(state);
 ```
 
-No Rust code reads or writes these columns. They are dead schema. A new migration is needed to drop them (cannot retroactively edit migration v1).
+No Rust code reads or writes these columns. They are dead schema. A v7 migration is needed to drop them (cannot retroactively edit migration v1).

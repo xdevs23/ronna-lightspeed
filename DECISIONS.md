@@ -351,19 +351,51 @@ The backend provides a harness: block-to-markdown conversion as a utility, block
 
 Provider representations are cached by the backend to avoid recomputation on every turn. The cache is keyed per block per provider — it can be invalidated and rebuilt from blocks at any time. It is a performance optimization, not a data store.
 
-### Auto-Titling
+### Metadata Architecture
 
-The backend owns titling entirely. No frontend involvement.
+Conversation metadata (titles, summaries, tags, etc.) lives in a dedicated `metadata` table, separate from conversation blocks. Metadata blocks follow the same block mechanics — same structure, same reactive flow, same provider pipeline — but are a distinct concern that never pollutes the conversation block stream.
+
+#### Schema
+
+Each metadata block has a foreign key back to the conversation block that triggered it. This provides full provenance: which message the metadata was derived from, when, and whether it's stale (e.g., the title references block 3 but the conversation is on block 47).
+
+#### Metadata Actor
+
+Each conversation spawns a **metadata actor** alongside its conversation actor. The metadata actor has two internal watchers with distinct concerns:
+
+**Watcher 1 — Conversation block watcher (policy)**
+
+Watches the conversation blocks table. Cross-references the metadata table to determine what metadata is needed. When a conversation has blocks but no title metadata, it inserts a `title_request` block into the metadata table (linked to the triggering conversation block). This watcher only expresses intent — it never talks to a provider.
+
+**Watcher 2 — Metadata block watcher (fulfillment)**
+
+Watches the metadata table. Detects unanswered requests (a `title_request` without a corresponding `title_response`). Binds to a provider via `bind()`, streams, and ingests the response as a `title_response` metadata block. This watcher is generic — it doesn't know why the request exists, just that it's unanswered.
+
+**Reactive chain:**
+
+```
+1. Conversation block written to DB
+2. Watcher 1 reacts → checks metadata table → no title exists
+3. Watcher 1 inserts `title_request` metadata block (linked to conversation block)
+4. Watcher 1 exits — its job is done
+5. Watcher 2 reacts → detects unanswered `title_request`
+6. Watcher 2 binds to provider, streams, ingests `title_response`
+7. `title_response` written to metadata table
+8. Bus notification → frontend picks it up
+```
+
+**Properties:**
+
+- **Same architecture everywhere.** The cycle is blocks → provider → events → blocks, whether it's conversation content or metadata. No special-casing, no side-channel hacks.
+- **Fully parallel.** The metadata actor has its own `bind()` to a provider — a separate connection (or separate subprocess for Claude Code). It never interferes with the conversation stream.
+- **Decoupled through the table.** Watcher 1 (policy) and watcher 2 (fulfillment) communicate exclusively through metadata blocks. Watcher 2 doesn't know where the request came from. A `title_request` could be inserted by watcher 1, a user action ("regenerate title"), or a future reactor — watcher 2 fulfills it regardless.
+- **Provenance and staleness.** Each metadata block references the conversation block it was derived from. The system can reason about staleness and optionally regenerate metadata when the anchor is too old.
+- **Extensible.** New metadata types (summaries, tags, sentiment) are just new request/response block types. The watcher infrastructure already handles them.
+- **Frontend treats metadata like blocks.** The frontend queries metadata separately and renders it however it wants — sidebar titles, inline timeline markers ("title changed here"), etc.
 
 #### Volatile Title
 
-When a conversation has no title, the backend sets a **volatile title** from the first user block (truncated). This is a placeholder — it renders in the sidebar immediately but is marked as auto-generated.
-
-#### LLM-Derived Title
-
-For the first **4 turns** (user → assistant → user → assistant), the backend requests a proper title from the cheapest available model. Each `ProviderModule` exposes a `cheapest_model()` method that returns the fastest/cheapest model identifier (e.g., Haiku for Anthropic/Claude Code, GPT-4o-mini for OpenAI). If no cheap model is available, the volatile title persists.
-
-Title derivation runs asynchronously and never blocks the turn loop.
+When a conversation has no title and no `title_request` yet, the frontend falls back to a **volatile title** derived from the first user block (truncated). This is a client-side placeholder — it renders immediately in the sidebar while the metadata actor works asynchronously to produce the real title.
 
 ### Stop Reason and Turn Continuation
 
