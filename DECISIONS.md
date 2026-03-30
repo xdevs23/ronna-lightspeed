@@ -313,33 +313,23 @@ When the user clicks submit, the frontend:
 
 The content already exists in the backend from auto-save. Submit is a promotion — the draft becomes real blocks. This means submit can never lose content.
 
-### Conversation State Machine
+### Conversation State — Derived, Not Stored
 
-Every conversation is in one of two states:
+Conversation state is **derived from block data**, not persisted as a column. There is no `state` or `inactive_reason` in the schema. The rules:
 
-#### `active`
+- A `tool_call` block without a matching `tool_result` block → active (work pending)
+- An `interrupted` status block → interrupted (the interrupt handler inserts this block to counteract the implicit "active" from orphaned tool calls)
+- No unanswered blocks → idle
 
-Something is happening. The backend is autonomously driving the turn loop — assistant response, tool calls, follow-ups. The frontend does not need to trigger anything. The backend advances all active conversations on its own.
+The frontend receives `ConversationState { latched, work_due }` events from the state broadcaster and derives UI state from those flags.
 
-The frontend has **no write operations** on active conversations. The backend handles everything. Once active, the frontend has absolutely no business in write operations.
+#### Latching Is Session-Scoped
 
-#### `inactive(reason)`
+Latching is an **in-memory, session-only** construct — a `Signal<bool>` owned by the `ConversationActor`. It is not persisted to DB. When the app restarts, all conversations start latched (the signal's initial value is `true`). The user releases the latch via `UnlatchRequested` or `UnlatchAll`.
 
-The conversation is parked. The reason determines UX:
+This is intentional: latching prevents the scheduler from firing, and on a fresh app start nothing should auto-resume without explicit user action. Since latching is per-process, a restart naturally resets all conversations to the latched state without needing a DB write on shutdown or a startup scan.
 
-| Reason | Meaning | UX |
-|---|---|---|
-| `stop` | Assistant finished (EOS) | Normal idle state, composer enabled |
-| `interrupted` | User or system interrupted the turn | Resume button |
-| `error` | Irrecoverable error | Error banner with details |
-| `latch` | App restarted while conversation was active | "Pick up where you left off" banner + resume button |
-
-#### Latch on Startup
-
-When the app starts, any conversation that was `active` at shutdown is set to `inactive(latch)`. This prevents agents from resuming unexpectedly with stale context. The user releases the latch either:
-
-- **Per-chat**: resume button in the conversation
-- **Globally**: "Resume all" button in the top-right corner of the app
+The frontend has **no write operations** on active conversations. The backend handles everything. Once work is in progress, the frontend has absolutely no business in write operations.
 
 ### Two Representation Layers Per Block
 
@@ -492,22 +482,22 @@ Inspired by Solid.js fine-grained reactivity. The scheduler is a `reactive!` loo
 ```rust
 reactive! {
     let latched = read_latched.get();       // Signal<bool> — auto-tracked
-    let active = read_turn_active.get();    // Signal<bool> — auto-tracked
     db_changes.react();                     // DeferSignal — explicit dependency
 
-    if !latched && !active {
-        run_pending_code(conv_id, &app, &mut deno).await;
-        schedule_turn(conv_id, &app, &abort_handle, &write_active);
+    if !latched {
+        let unanswered = store.get_unanswered_blocks(conv_id).await;
+        if !unanswered.is_empty() {
+            provider_bus.send(ProviderEvent::BlocksReady { conversation_id: conv_id });
+        }
     }
 }
 ```
 
-Three data sources, unconditionally tracked every iteration:
+Two data sources, unconditionally tracked every iteration:
 1. **`latched: Signal<bool>`** — when true, the scheduler short-circuits (yields). Set to false by the unlatch handler.
-2. **`turn_active: Signal<bool>`** — when true, a turn is already running. Set to true when a turn spawns, set to false by the completion watcher.
-3. **`db_changes: DeferSignal`** — fires when SQLite's `update_hook` detects writes to `blocks`, `conversation_blocks`, or `code_executions` tables.
+2. **`db_changes: DeferSignal`** — fires when SQLite's `update_hook` detects writes to `blocks`, `conversation_blocks`, or `code_executions` tables.
 
-The scheduler doesn't care WHO wrote the data or WHY. It just sees the current state and decides what to do. Adding a new trigger is free — any code path that writes to the blocks table automatically wakes the scheduler.
+The scheduler doesn't care WHO wrote the data or WHY. It detects unanswered blocks and signals the provider bus. The provider actor is idempotent — it ignores `BlocksReady` if already streaming. Adding a new trigger is free — any code path that writes to the blocks table automatically wakes the scheduler.
 
 #### Reactivity primitives
 
@@ -522,23 +512,13 @@ The `Store` has a `changes: ChangeLog` field wired to rusqlite's `update_hook`. 
 
 The hook filters by table name — only `blocks`, `conversation_blocks`, and `code_executions` trigger the signal. Title updates, config changes, etc. do not cause unnecessary scheduler wakeups.
 
-#### Completion watcher
-
-When the scheduler starts a turn, it spawns a completion watcher task that:
-1. Awaits the turn's `JoinHandle`
-2. Maps the result to `TurnOutcome` (Complete, ToolUse, MaxTokens, Interrupted, Error)
-3. If interrupted: finalizes the partial assistant block
-4. Emits `TurnFinished` on the bus (for TitleActor and frontend)
-5. Clears the shared `AbortHandle`
-6. Sets `turn_active = false` — wakes the scheduler for the next iteration
-
 #### Architecture invariants
 
 - **Event handlers NEVER start turns.** They mutate data. The scheduler reacts.
 - **The scheduler NEVER processes events.** It reads data. The actor processes events.
 - **No imperative `start_turn()`.** If you find yourself writing one, the data model is wrong.
-- **All three deps are tracked unconditionally** — even when short-circuiting on latched or active. This ensures the scheduler wakes on ANY relevant change.
-- **Code execution is inline in the scheduler body** — it runs before checking for undelivered blocks. The DB write from inserting the result block triggers the scheduler's next iteration.
+- **Both deps are tracked unconditionally** — even when short-circuiting on latched. This ensures the scheduler wakes on ANY relevant change.
+- **The provider actor is idempotent.** `BlocksReady` while already streaming is silently ignored — no duplicate turns.
 
 ### Code Execution Runtime
 
@@ -546,7 +526,7 @@ Deno-based code execution is **pure compute** — the Deno process has no direct
 
 - Code must use `return` to output a value. The harness wraps code in an `AsyncFunction` and returns the result.
 - Results are stored in `code_executions` table. Status is derived from data: `exit_code IS NULL` = pending, `= 0` = success, `> 0` = failed. No status column.
-- The Deno runtime is owned by the **reactive scheduler** (not the ConversationActor). It is lazily spawned on first code execution and killed when the scheduler task is aborted (actor shutdown).
+- The Deno runtime is owned by the **tool execution pipeline** (spawned alongside the ConversationActor via `tools::spawn_pipeline`). It is lazily spawned on first code execution and killed when the pipeline tasks are aborted (actor shutdown).
 
 #### Tool Call Lifecycle
 
