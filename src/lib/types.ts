@@ -75,24 +75,6 @@ export interface Usage {
 
 export type StopReason = 'end_turn' | 'tool_use' | 'max_tokens'
 
-export interface EscalationRequest {
-  id: string
-  agent_id: string
-  session_id: string
-  kind: EscalationKind
-  reason: string
-}
-
-export type EscalationKind =
-  | { type: 'network' }
-  | { type: 'read_path'; path: string }
-  | { type: 'write_path'; path: string }
-
-export interface EscalationResponse {
-  request_id: string
-  approved: boolean
-}
-
 export type ProviderType = 'anthropic' | 'openai' | 'openrouter' | 'claude_code'
 
 // Minimal shared registry row — just identity, no config

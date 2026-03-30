@@ -1,44 +1,27 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted, computed } from 'vue'
+import { onMounted, computed } from 'vue'
 import { useRoute } from 'vue-router'
 import Sidebar from '@/components/layout/Sidebar.vue'
 import TopBar from '@/components/layout/TopBar.vue'
 import StatusBar from '@/components/layout/StatusBar.vue'
 import { useProjectsStore } from '@/stores/projects'
 import { useSessionsStore } from '@/stores/sessions'
-import { useAgentsStore } from '@/stores/agents'
 import { useChatStore } from '@/stores/chat'
 import * as tauri from '@/lib/tauri'
-import type { UnlistenFn } from '@tauri-apps/api/event'
 
 const route = useRoute()
 const projectsStore = useProjectsStore()
 const sessions = useSessionsStore()
-const agents = useAgentsStore()
 const chat = useChatStore()
 
 const isSettings = computed(() => route.path === '/settings')
 
-const unlisteners: UnlistenFn[] = []
-
 onMounted(async () => {
-  const [listeners] = await Promise.all([
-    Promise.all([
-      tauri.onAgentMessage((msg) => agents.addMessage(msg)),
-      tauri.onAgentAction((action) => agents.addAction(action)),
-      tauri.onStreamChunk((chunk) => agents.handleStreamChunk(chunk)),
-      tauri.onSessionState((data) => sessions.handleStateChange(data)),
-      tauri.onAgentStatus((data) => agents.handleAgentStatus(data)),
-    ]),
+  await Promise.all([
     tauri.subscribeEventBus((event) => chat.handleBusEvent(event)),
     projectsStore.load(),
     sessions.loadSessions(),
   ])
-  unlisteners.push(...listeners)
-})
-
-onUnmounted(() => {
-  unlisteners.forEach((fn) => fn())
 })
 </script>
 

@@ -1,18 +1,11 @@
 import { invoke, Channel } from '@tauri-apps/api/core'
-import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import type {
   SessionInfo,
   SessionProfile,
-  AgentMessage,
-  AgentAction,
-  StreamChunk,
-  EscalationRequest,
-  EscalationResponse,
   ProviderInstance,
   TrackedProject,
   RoleDefinition,
   SkillDefinition,
-  SessionState,
   Conversation,
   Block,
   BusEvent,
@@ -222,44 +215,6 @@ export function subscribeEventBus(handler: (event: BusEvent) => void): Promise<v
   channel.onmessage = handler
   return invoke<void>('subscribe_event_bus', { channel })
 }
-
-// --- Escalation commands ---
-
-export const respondToEscalation = (response: EscalationResponse) =>
-  invoke<void>('respond_to_escalation', { response })
-
-// --- Event payload types ---
-
-export interface SessionStateEvent {
-  session_id: string
-  state: SessionState
-}
-
-export interface AgentStatusEvent {
-  session_id: string
-  agent_id: string
-  state: string
-}
-
-// --- Event listeners ---
-
-export const onAgentMessage = (cb: (msg: AgentMessage) => void): Promise<UnlistenFn> =>
-  listen<AgentMessage>('agent-message', (e) => cb(e.payload))
-
-export const onAgentAction = (cb: (action: AgentAction) => void): Promise<UnlistenFn> =>
-  listen<AgentAction>('agent-action', (e) => cb(e.payload))
-
-export const onStreamChunk = (cb: (chunk: StreamChunk) => void): Promise<UnlistenFn> =>
-  listen<StreamChunk>('stream-chunk', (e) => cb(e.payload))
-
-export const onEscalationRequest = (cb: (req: EscalationRequest) => void): Promise<UnlistenFn> =>
-  listen<EscalationRequest>('escalation-request', (e) => cb(e.payload))
-
-export const onSessionState = (cb: (data: SessionStateEvent) => void): Promise<UnlistenFn> =>
-  listen<SessionStateEvent>('session-state', (e) => cb(e.payload))
-
-export const onAgentStatus = (cb: (data: AgentStatusEvent) => void): Promise<UnlistenFn> =>
-  listen<AgentStatusEvent>('agent-status', (e) => cb(e.payload))
 
 export const logFrontend = (tag: string, msg: string) =>
   invoke<void>('log_frontend', { tag, msg })

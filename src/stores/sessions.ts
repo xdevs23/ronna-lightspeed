@@ -1,10 +1,8 @@
 import { defineStore } from 'pinia'
 import { ref, computed } from 'vue'
-import type { SessionInfo, SessionState } from '@/lib/types'
+import type { SessionInfo } from '@/lib/types'
 import * as tauri from '@/lib/tauri'
 import { useLazyLoad } from '@/composables/useLazyLoad'
-
-const VALID_STATES: Set<string> = new Set<SessionState>(['draft', 'running', 'shutting_down', 'stopped'])
 
 export const useSessionsStore = defineStore('sessions', () => {
   const sessions = ref<Map<string, SessionInfo>>(new Map())
@@ -47,13 +45,6 @@ export const useSessionsStore = defineStore('sessions', () => {
     activeSessionId.value = sessionId
   }
 
-  function handleStateChange(data: { session_id: string; state: string }) {
-    const session = sessions.value.get(data.session_id)
-    if (session && VALID_STATES.has(data.state)) {
-      session.state = data.state as SessionState
-    }
-  }
-
   function forProject(projectPath: string) {
     return sessionList.value.filter((s) => s.project_path === projectPath)
   }
@@ -69,7 +60,6 @@ export const useSessionsStore = defineStore('sessions', () => {
     start,
     destroy,
     setActive,
-    handleStateChange,
     forProject,
   }
 })

@@ -38,11 +38,9 @@ use project::tracked::TrackedProject;
 use session::manager::SessionManager;
 use session::types::SessionInfo;
 use store::{ProviderInstance, Store};
-use tauri::{Emitter, Manager};
+use tauri::Manager;
 use turns::EventBus;
 use tracing_subscriber::{fmt, EnvFilter};
-
-const EVENT_AGENT_STATUS: &str = "agent-status";
 
 #[tauri::command]
 fn log_frontend(tag: String, msg: String) {
@@ -454,7 +452,6 @@ fn list_profiles(project_path: String) -> Result<Vec<session::profile::SessionPr
 
 #[tauri::command]
 async fn start_session(
-    app: tauri::AppHandle,
     session_id: String,
     profile_id: String,
     branch: Option<String>,
@@ -467,20 +464,7 @@ async fn start_session(
 
     manager
         .start_session(&id, &profile_id, branch, &store)
-        .await?;
-
-    for (agent_id, _role) in manager.agent_info(&id).await {
-        let _ = app.emit(
-            EVENT_AGENT_STATUS,
-            serde_json::json!({
-                "session_id": id.to_string(),
-                "agent_id": agent_id.to_string(),
-                "state": "idle"
-            }),
-        );
-    }
-
-    Ok(())
+        .await
 }
 
 #[tauri::command]
