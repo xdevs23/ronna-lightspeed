@@ -44,6 +44,14 @@ Cross-reference of DECISIONS.md against the actual codebase. Each entry states t
 
 **Resolution:** Implemented `bind(conversation_id, config) -> (ProviderTx, ProviderRx)` on all four providers. HTTP providers use shared `run_http_bind_loop` helper. Claude Code actor rewritten as flat `run_bind_loop` — no `ActorRegistry`, no `DashMap`. ConversationActor owns the channel pair (lazy bind). Scheduler signals via `tokio::Notify`. Ingestion reads from `ProviderRx`. Removed `provider_actor.rs`, `provider_bus.rs`, `ProviderEvent` enum. Legacy `stream()` kept temporarily for `TitleActor`. Commit `7012447`.
 
+### 7. `retry_tool_call` removed
+
+**Resolution:** Deleted entirely — command, frontend binding, ChatView handler, retry button in ToolResultBlock. It was a bandaid that only worked on the last tool call. Commit `e49af03`.
+
+### 8. Dead `state` / `inactive_reason` columns dropped
+
+**Resolution:** v7 migration drops the index first, then both columns. Tests pass. Commit `e49af03`.
+
 ---
 
 ## Remaining
@@ -88,49 +96,3 @@ async fn create_conversation(...) -> Result<Conversation, String> {
         .ok_or_else(|| "conversation not found after creation".into())
 }
 ```
-
-### 7. `retry_tool_call` does DB work in IPC layer
-
-**Decision (DECISIONS.md — IPC = Pure Intent, line 462):**
-
-> Tauri IPC commands are **dumb pipes**. They translate frontend actions into bus events and return. No business logic, no store calls, no guards, no spawning.
-
-**Code:** `retry_tool_call` (`turns.rs:833`) calls `store.insert_tool_call_block()` directly — a DB write in the IPC command layer — then sends a bus event.
-
-```rust
-pub(crate) async fn retry_tool_call(
-    conversation_id: i64,
-    _old_tool_call_id: String,
-    name: String,
-    input: String,
-    store: tauri::State<'_, Store>,
-    bus: tauri::State<'_, std::sync::Arc<EventBus>>,
-) -> Result<(), String> {
-    let tool_call_id = uuid::Uuid::new_v4().to_string();
-    store
-        .insert_tool_call_block(conversation_id, Role::Assistant, tool_call_id, name, input)
-        .await
-        .map_err(|e| e.to_string())?;
-    bus.send(BusEvent::UnlatchRequested { conversation_id });
-    Ok(())
-}
-```
-
-### 8. Dead `state` / `inactive_reason` columns in conversations table
-
-**Decision:** State is derived from block data (see item 2 above). These columns serve no purpose.
-
-**Code:** Migration v1 (`store/migrations.rs:59-60`) creates:
-
-```sql
-state           TEXT NOT NULL DEFAULT 'inactive',
-inactive_reason TEXT DEFAULT 'stop',
-```
-
-Plus an index:
-
-```sql
-CREATE INDEX IF NOT EXISTS idx_conversations_state ON conversations(state);
-```
-
-No Rust code reads or writes these columns. They are dead schema. A v7 migration is needed to drop them (cannot retroactively edit migration v1).
