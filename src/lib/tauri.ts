@@ -200,14 +200,6 @@ export const unlatchConversation = (conversationId: number) =>
 export const unlatchAll = () =>
   invoke<void>('unlatch_all')
 
-export const retryToolCall = (
-  conversationId: number,
-  toolCallId: string,
-  name: string,
-  input: string,
-) =>
-  invoke<void>('retry_tool_call', { conversationId, toolCallId, name, input })
-
 // --- Event bus ---
 
 export function subscribeEventBus(handler: (event: BusEvent) => void): Promise<void> {

@@ -277,6 +277,10 @@ const MIGRATIONS: &[&str] = &[
         block_id            INTEGER PRIMARY KEY REFERENCES blocks(id) ON DELETE CASCADE,
         activity_block_id   INTEGER NOT NULL REFERENCES block_tool_activity(block_id)
     );",
+    // v7: drop dead state/inactive_reason columns (state is derived from block data)
+    "DROP INDEX IF EXISTS idx_conversations_state;
+     ALTER TABLE conversations DROP COLUMN state;
+     ALTER TABLE conversations DROP COLUMN inactive_reason;",
 ];
 
 pub fn run(conn: &Connection) -> rusqlite::Result<()> {

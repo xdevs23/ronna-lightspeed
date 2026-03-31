@@ -854,7 +854,6 @@ pub fn run() {
             turns::interrupt_conversation,
             turns::unlatch_conversation,
             turns::unlatch_all,
-            turns::retry_tool_call,
             turns::subscribe_event_bus,
             log_frontend,
         ])

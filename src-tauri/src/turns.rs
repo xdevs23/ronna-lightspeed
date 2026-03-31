@@ -960,30 +960,6 @@ pub(crate) fn unlatch_all(
     Ok(())
 }
 
-/// IPC: retry a failed tool call by creating a new tool_call block.
-///
-/// Inserts a new tool_call block with the same name/input but new tool_call_id,
-/// then unlatches the conversation so the scheduler picks it up.
-#[tauri::command]
-pub(crate) async fn retry_tool_call(
-    conversation_id: i64,
-    _old_tool_call_id: String,
-    name: String,
-    input: String,
-    store: tauri::State<'_, Store>,
-    bus: tauri::State<'_, std::sync::Arc<EventBus>>,
-) -> Result<(), String> {
-    let tool_call_id = uuid::Uuid::new_v4().to_string();
-    
-    store
-        .insert_tool_call_block(conversation_id, Role::Assistant, tool_call_id, name, input)
-        .await
-        .map_err(|e| e.to_string())?;
-
-    bus.send(BusEvent::UnlatchRequested { conversation_id });
-    Ok(())
-}
-
 /// IPC: promote a saved draft and start the turn loop.
 ///
 /// Pure intent — emits `DraftPromoted` on the bus. The conversation actor

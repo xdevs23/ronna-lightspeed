@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, computed } from 'vue'
-import { ChevronRight, Check, AlertCircle, RotateCcw, Terminal } from 'lucide-vue-next'
+import { ChevronRight, Check, AlertCircle, Terminal } from 'lucide-vue-next'
 
 const props = defineProps<{
   content: string
@@ -10,19 +10,10 @@ const props = defineProps<{
   following?: boolean
 }>()
 
-const emit = defineEmits<{
-  (e: 'retry'): void
-}>()
-
 const expanded = ref(false)
 
 function toggle() {
   expanded.value = !expanded.value
-}
-
-function handleRetry(e: Event) {
-  e.stopPropagation()
-  emit('retry')
 }
 
 const parsedContent = computed(() => {
@@ -68,15 +59,6 @@ const displayName = computed(() => {
       <span class="text-[11px] font-medium tracking-wide uppercase text-on-bg-muted group-hover/header:text-on-bg-secondary transition-colors duration-150">
         {{ displayName }}
       </span>
-
-      <button
-        v-if="error && toolCallId"
-        @click="handleRetry"
-        class="ml-auto flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-medium text-error hover:bg-error/10 transition-colors duration-150"
-      >
-        <RotateCcw class="w-3 h-3" />
-        Retry
-      </button>
     </button>
 
     <div

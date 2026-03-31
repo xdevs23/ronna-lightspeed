@@ -261,11 +261,6 @@ function hasToolCall(toolCallId: string): boolean {
   )
 }
 
-async function retryToolCallById(toolCallId: string) {
-  const toolCall = findToolCall(toolCallId)
-  if (!toolCall || !chat.activeConversationId) return
-  await tauri.retryToolCall(chat.activeConversationId, toolCallId, toolCall.name, toolCall.input)
-}
 </script>
 
 <template>
@@ -311,7 +306,7 @@ async function retryToolCallById(toolCallId: string) {
                 content=""
                 :tool-call-id="block.tool_call_id"
                 :tool-name="getToolName(block.tool_call_id)"
-                @retry="retryToolCallById(block.tool_call_id)"
+
               />
             </template>
           </div>
@@ -418,7 +413,7 @@ async function retryToolCallById(toolCallId: string) {
                     :tool-call-id="block.tool_call_id"
                     :tool-name="block.name"
                     :following="true"
-                    @retry="retryToolCallById(block.tool_call_id)"
+    
                   />
                   <ToolResultBlock
                     v-else-if="chat.toolErrors.has(block.tool_call_id)"
@@ -427,7 +422,7 @@ async function retryToolCallById(toolCallId: string) {
                     :tool-call-id="block.tool_call_id"
                     :tool-name="block.name"
                     :following="true"
-                    @retry="retryToolCallById(block.tool_call_id)"
+    
                   />
                 </div>
                 <ToolCallBlock
