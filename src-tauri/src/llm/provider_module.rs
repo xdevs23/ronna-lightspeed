@@ -1,13 +1,18 @@
 use std::future::Future;
 use std::pin::Pin;
 
+use futures::StreamExt;
 use serde_json::Value;
+use tokio_util::sync::CancellationToken;
 
 use crate::store::StoreError;
 
 use crate::search::SearchProvider;
 
-use super::types::{EventStream, LlmError, ModelInfo, ToolDefinition};
+use super::types::{
+    EventStream, LlmError, ModelInfo, ProviderRequest, ProviderResponse, ProviderRx, ProviderTx,
+    ToolDefinition,
+};
 
 /// Provider-specific context passed to stream operations.
 /// The caller reads config + session state from the DB and packs it here.
@@ -68,8 +73,24 @@ pub trait ProviderModule: Send + Sync {
 
     // --- LLM operations ---
 
+    /// Bind a provider channel for streaming communication.
+    ///
+    /// Returns a channel pair: the caller sends [`ProviderRequest`]s (stream,
+    /// interrupt) and reads [`ProviderResponse`]s (events, errors, done).
+    /// The provider spawns whatever it needs internally — for HTTP providers,
+    /// a request loop; for Claude Code, a subprocess actor.
+    ///
+    /// The channel is scoped to one conversation. Dropping the sender tears
+    /// down the provider's internal tasks. `conversation_id` is used by
+    /// providers that maintain per-conversation state (e.g., CC subprocess
+    /// sessions); HTTP providers ignore it.
+    fn bind(&self, conversation_id: i64, config: Value) -> (ProviderTx, ProviderRx);
+
     /// Open a streaming connection to the LLM. The caller packs all needed
     /// data into `StreamContext`; the provider doesn't touch the DB here.
+    ///
+    /// **Legacy** — being replaced by `bind()`. Kept temporarily while
+    /// callers are migrated.
     fn stream(&self, ctx: StreamContext) -> BoxFuture<'_, Result<StreamOutput, LlmError>>;
 
     /// List available models for this provider instance.
@@ -130,5 +151,79 @@ pub trait ProviderModule: Send + Sync {
         _config: &serde_json::Value,
     ) -> Option<std::sync::Arc<dyn SearchProvider>> {
         None
+    }
+}
+
+// ─── bind() helpers for HTTP-based providers ────────────────────────────────
+
+/// Pump events from an EventStream into a ProviderResponse channel,
+/// respecting cancellation. Sends `Done` when the stream ends.
+pub(crate) async fn pump_stream(
+    mut events: EventStream,
+    tx: tokio::sync::mpsc::UnboundedSender<ProviderResponse>,
+    cancel: CancellationToken,
+) {
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled() => break,
+            event = events.next() => match event {
+                Some(Ok(e)) => {
+                    if tx.send(ProviderResponse::Event(e)).is_err() {
+                        return; // receiver dropped — no Done needed
+                    }
+                }
+                Some(Err(e)) => {
+                    let _ = tx.send(ProviderResponse::Error(e.to_string()));
+                    break;
+                }
+                None => break,
+            },
+        }
+    }
+    let _ = tx.send(ProviderResponse::Done);
+}
+
+/// Run the bind loop for an HTTP-based provider.
+///
+/// Waits for `ProviderRequest::Stream`, calls `open_stream` to create the
+/// event stream, then pumps it. `ProviderRequest::Interrupt` cancels the
+/// active stream. The loop exits when the request channel is dropped.
+pub(crate) async fn run_http_bind_loop<F, Fut>(
+    mut req_rx: tokio::sync::mpsc::UnboundedReceiver<ProviderRequest>,
+    resp_tx: tokio::sync::mpsc::UnboundedSender<ProviderResponse>,
+    open_stream: F,
+)
+where
+    F: Fn(Vec<crate::chat::Block>, String, Vec<ToolDefinition>) -> Fut + Send + 'static,
+    Fut: Future<Output = Result<EventStream, LlmError>> + Send + 'static,
+{
+    let mut active: Option<CancellationToken> = None;
+
+    while let Some(req) = req_rx.recv().await {
+        match req {
+            ProviderRequest::Stream { blocks, model, tools } => {
+                if let Some(token) = active.take() {
+                    token.cancel();
+                }
+
+                let token = CancellationToken::new();
+                active = Some(token.clone());
+
+                match open_stream(blocks, model, tools).await {
+                    Ok(events) => {
+                        tokio::spawn(pump_stream(events, resp_tx.clone(), token));
+                    }
+                    Err(e) => {
+                        let _ = resp_tx.send(ProviderResponse::Error(e.to_string()));
+                        let _ = resp_tx.send(ProviderResponse::Done);
+                    }
+                }
+            }
+            ProviderRequest::Interrupt => {
+                if let Some(token) = active.take() {
+                    token.cancel();
+                }
+            }
+        }
     }
 }

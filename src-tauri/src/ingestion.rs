@@ -1,25 +1,31 @@
 use tauri::Manager;
 
 use crate::chat::{BusEvent, Role, StreamUsage};
-use crate::llm::types::{ProviderEvent, StreamEvent};
-use crate::provider_bus::ProviderBus;
+use crate::llm::types::{ProviderResponse, StreamEvent};
 use crate::reactivity::ReadSignal;
 use crate::store::Store;
 use crate::turns::EventBus;
 
-/// Per-conversation ingestion subscriber on the provider bus.
+/// Per-conversation ingestion reader on a bound provider channel.
 ///
-/// Listens for `Stream`/`StreamError` events, persists them as blocks
-/// in the DB, and bridges status/completion signals to the main EventBus.
-/// When latched, all incoming events are silently discarded.
-pub(crate) fn spawn(conv_id: i64, app: tauri::AppHandle, latched: ReadSignal<bool>) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(run(conv_id, app, latched))
+/// Reads `ProviderResponse`s, persists streaming events as blocks in the DB,
+/// and bridges status/completion signals to the main EventBus.
+/// When latched, incoming events are silently discarded.
+pub(crate) fn spawn_channel(
+    conv_id: i64,
+    app: tauri::AppHandle,
+    provider_rx: crate::llm::ProviderRx,
+    latched: ReadSignal<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(run_channel(conv_id, app, provider_rx, latched))
 }
 
-async fn run(conv_id: i64, app: tauri::AppHandle, latched: ReadSignal<bool>) {
-    let provider_bus = app.state::<std::sync::Arc<ProviderBus>>();
-    let mut rx = provider_bus.subscribe();
-
+async fn run_channel(
+    conv_id: i64,
+    app: tauri::AppHandle,
+    mut provider_rx: crate::llm::ProviderRx,
+    latched: ReadSignal<bool>,
+) {
     let store = app.state::<Store>();
     let bus = app.state::<std::sync::Arc<EventBus>>();
 
@@ -28,47 +34,40 @@ async fn run(conv_id: i64, app: tauri::AppHandle, latched: ReadSignal<bool>) {
     let mut content_final_received = false;
     let mut current_streaming_tool_call: Option<(i64, String, String)> = None;
 
-    loop {
-        let event = match rx.recv().await {
-            Ok(e) if e.conversation_id() == conv_id => e,
-            Ok(_) => continue,
-            Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                tracing::warn!(conversation_id = conv_id, skipped = n, "ingestion lagged");
-                continue;
-            }
-            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-        };
-
+    while let Some(response) = provider_rx.recv().await {
         if latched.get() {
-            tracing::debug!(conversation_id = conv_id, "latched — discarding provider event");
+            tracing::debug!(conversation_id = conv_id, "latched — discarding provider response");
             continue;
         }
 
-        match event {
-            ProviderEvent::Stream { event: stream_event, .. } => {
+        match response {
+            ProviderResponse::Event(stream_event) => {
                 let now = crate::store::now_iso8601();
                 handle_stream_event(
-                    conv_id, stream_event, now,
-                    &store, &bus,
+                    conv_id,
+                    stream_event,
+                    now,
+                    &store,
+                    &bus,
                     &mut current_streaming_block,
                     &mut current_thinking_block,
                     &mut content_final_received,
                     &mut current_streaming_tool_call,
-                ).await;
+                )
+                .await;
             }
-            ProviderEvent::StreamError { error, .. } => {
+            ProviderResponse::Error(error) => {
                 tracing::warn!(conversation_id = conv_id, error = %error, "provider error");
                 bus.send(BusEvent::StreamError {
                     conversation_id: conv_id,
                     error,
                 });
             }
-            ProviderEvent::StreamClosed { .. } => {
+            ProviderResponse::Done => {
                 bus.send(BusEvent::StreamClosed {
                     conversation_id: conv_id,
                 });
             }
-            _ => {}
         }
     }
 
@@ -106,7 +105,10 @@ async fn handle_stream_event(
         // ── Text blocks ──────────────────────────────────────────
 
         StreamEvent::TextBlockStart => {
-            match store.insert_streaming_block(conv_id, Role::Assistant).await {
+            match store
+                .insert_streaming_block(conv_id, Role::Assistant)
+                .await
+            {
                 Ok(block_id) => {
                     *current_streaming_block = Some(block_id);
                     bus.send(BusEvent::StreamStatus {
@@ -122,21 +124,32 @@ async fn handle_stream_event(
         StreamEvent::TextDelta { text } => {
             let block_id = match *current_streaming_block {
                 Some(id) => id,
-                None => match store.insert_streaming_block(conv_id, Role::Assistant).await {
-                    Ok(id) => { *current_streaming_block = Some(id); id }
+                None => match store
+                    .insert_streaming_block(conv_id, Role::Assistant)
+                    .await
+                {
+                    Ok(id) => {
+                        *current_streaming_block = Some(id);
+                        id
+                    }
                     Err(e) => {
                         tracing::error!(conversation_id = conv_id, error = %e, "lazy insert streaming block failed");
                         return;
                     }
                 },
             };
-            let _ = store.append_to_block_by_id(block_id, "block_text", text, now).await;
+            let _ = store
+                .append_to_block_by_id(block_id, "block_text", text, now)
+                .await;
         }
 
         // ── Thinking blocks ──────────────────────────────────────
 
         StreamEvent::ThinkingStart => {
-            match store.insert_streaming_thinking_block(conv_id, Role::Assistant).await {
+            match store
+                .insert_streaming_thinking_block(conv_id, Role::Assistant)
+                .await
+            {
                 Ok(block_id) => {
                     *current_thinking_block = Some(block_id);
                     bus.send(BusEvent::StreamStatus {
@@ -152,15 +165,23 @@ async fn handle_stream_event(
         StreamEvent::ThinkingDelta { text } => {
             let block_id = match *current_thinking_block {
                 Some(id) => id,
-                None => match store.insert_streaming_thinking_block(conv_id, Role::Assistant).await {
-                    Ok(id) => { *current_thinking_block = Some(id); id }
+                None => match store
+                    .insert_streaming_thinking_block(conv_id, Role::Assistant)
+                    .await
+                {
+                    Ok(id) => {
+                        *current_thinking_block = Some(id);
+                        id
+                    }
                     Err(e) => {
                         tracing::error!(conversation_id = conv_id, error = %e, "lazy insert thinking block failed");
                         return;
                     }
                 },
             };
-            let _ = store.append_to_block_by_id(block_id, "block_thinking", text, now).await;
+            let _ = store
+                .append_to_block_by_id(block_id, "block_thinking", text, now)
+                .await;
         }
 
         StreamEvent::ThinkingEnd => {
@@ -173,13 +194,22 @@ async fn handle_stream_event(
             for block in &blocks {
                 match block {
                     crate::llm::types::FinalContentBlock::Text { text } => {
-                        let _ = store.insert_text_block(conv_id, Role::Assistant, text.clone()).await;
+                        let _ = store
+                            .insert_text_block(conv_id, Role::Assistant, text.clone())
+                            .await;
                     }
                     crate::llm::types::FinalContentBlock::Thinking { text } => {
-                        if let Ok(block_id) = store.insert_thinking_block(conv_id, Role::Assistant).await {
-                            let _ = store.append_to_block_by_id(
-                                block_id, "block_thinking", text.clone(), now.clone(),
-                            ).await;
+                        if let Ok(block_id) =
+                            store.insert_thinking_block(conv_id, Role::Assistant).await
+                        {
+                            let _ = store
+                                .append_to_block_by_id(
+                                    block_id,
+                                    "block_thinking",
+                                    text.clone(),
+                                    now.clone(),
+                                )
+                                .await;
                         }
                     }
                 }
@@ -189,7 +219,9 @@ async fn handle_stream_event(
 
         StreamEvent::TextFinal { text } => {
             if !*content_final_received {
-                let _ = store.insert_text_block(conv_id, Role::Assistant, text).await;
+                let _ = store
+                    .insert_text_block(conv_id, Role::Assistant, text)
+                    .await;
             }
         }
 
@@ -198,8 +230,12 @@ async fn handle_stream_event(
         StreamEvent::MessageEnd { usage, stop_reason } => {
             if !*content_final_received {
                 if let Some(block_id) = *current_streaming_block {
-                    if let Ok(Some(content)) = store.get_block_content(block_id, "block_text").await {
-                        let _ = store.insert_text_block(conv_id, Role::Assistant, content).await;
+                    if let Ok(Some(content)) =
+                        store.get_block_content(block_id, "block_text").await
+                    {
+                        let _ = store
+                            .insert_text_block(conv_id, Role::Assistant, content)
+                            .await;
                     }
                 }
             }
@@ -214,16 +250,20 @@ async fn handle_stream_event(
             });
 
             if stop_reason == crate::llm::types::StopReason::MaxTokens {
-                let _ = store.insert_status_block(
-                    conv_id, "error".into(), Some("Context window limit reached".into())
-                ).await;
+                let _ = store
+                    .insert_status_block(
+                        conv_id,
+                        "error".into(),
+                        Some("Context window limit reached".into()),
+                    )
+                    .await;
                 bus.send(BusEvent::StreamError {
                     conversation_id: conv_id,
                     error: "Context window limit reached".into(),
                 });
             }
 
-            // Reset state for next stream cycle
+            // Reset state for next turn
             *current_streaming_block = None;
             *current_thinking_block = None;
             *content_final_received = false;
@@ -233,7 +273,15 @@ async fn handle_stream_event(
         // ── Tool use blocks ──────────────────────────────────────
 
         StreamEvent::ToolUseStart { id, name } => {
-            match store.insert_streaming_tool_call_block(conv_id, Role::Assistant, id.clone(), name.clone()).await {
+            match store
+                .insert_streaming_tool_call_block(
+                    conv_id,
+                    Role::Assistant,
+                    id.clone(),
+                    name.clone(),
+                )
+                .await
+            {
                 Ok(block_id) => {
                     *current_streaming_tool_call = Some((block_id, id, name));
                 }
@@ -243,12 +291,16 @@ async fn handle_stream_event(
 
         StreamEvent::ToolUseInputDelta { json } => {
             if let Some((block_id, _, _)) = current_streaming_tool_call {
-                let _ = store.append_to_streaming_tool_call(*block_id, json, now).await;
+                let _ = store
+                    .append_to_streaming_tool_call(*block_id, json, now)
+                    .await;
             }
         }
 
         StreamEvent::ToolUseEnd => {
-            if let Some((streaming_block_id, tool_call_id, name)) = current_streaming_tool_call.take() {
+            if let Some((streaming_block_id, tool_call_id, name)) =
+                current_streaming_tool_call.take()
+            {
                 let input = store
                     .get_streaming_tool_call_input(streaming_block_id)
                     .await
@@ -261,7 +313,15 @@ async fn handle_stream_event(
                     return;
                 }
 
-                let _ = store.insert_tool_call_block(conv_id, Role::Assistant, tool_call_id.clone(), name, input).await;
+                let _ = store
+                    .insert_tool_call_block(
+                        conv_id,
+                        Role::Assistant,
+                        tool_call_id.clone(),
+                        name,
+                        input,
+                    )
+                    .await;
                 tracing::info!(conversation_id = conv_id, tool_call_id = %tool_call_id, "tool call block inserted");
             }
         }

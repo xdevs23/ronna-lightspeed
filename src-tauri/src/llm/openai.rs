@@ -12,7 +12,7 @@ use tracing::{debug, info, warn};
 use crate::store::StoreError;
 
 use super::LlmProvider;
-use super::provider_module::{ProviderModule, StreamContext, StreamOutput};
+use super::provider_module::{self, ProviderModule, StreamContext, StreamOutput};
 use super::types::*;
 
 const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
@@ -518,6 +518,33 @@ impl ProviderModule for OpenAiModule {
         Box::pin(async move { self.store.summary(provider_id).await })
     }
 
+    fn bind(&self, _conversation_id: i64, config: serde_json::Value) -> (ProviderTx, ProviderRx) {
+        let (req_tx, req_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (resp_tx, resp_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let api_key = config["api_key"].as_str().unwrap_or("").to_string();
+        let base_url = config["base_url"].as_str().map(String::from);
+
+        tokio::spawn(provider_module::run_http_bind_loop(
+            req_rx,
+            resp_tx,
+            move |blocks, model, tools| {
+                let provider = OpenAiProvider::new(api_key.clone(), base_url.clone());
+                let request = CompletionRequest {
+                    model,
+                    messages: super::render::blocks_to_messages(&blocks),
+                    tools,
+                    max_tokens: None,
+                    temperature: None,
+                    stream: true,
+                };
+                async move { provider.stream(request).await }
+            },
+        ));
+
+        (req_tx, resp_rx)
+    }
+
     fn stream(
         &self,
         ctx: StreamContext,
@@ -630,6 +657,33 @@ impl ProviderModule for OpenRouterModule {
 
     fn summary(&self, provider_id: String) -> Pin<Box<dyn Future<Output = Result<Option<String>, StoreError>> + Send + '_>> {
         Box::pin(async move { self.store.summary(provider_id).await })
+    }
+
+    fn bind(&self, _conversation_id: i64, config: serde_json::Value) -> (ProviderTx, ProviderRx) {
+        let (req_tx, req_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (resp_tx, resp_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let api_key = config["api_key"].as_str().unwrap_or("").to_string();
+        let base_url = config["base_url"].as_str().map(String::from);
+
+        tokio::spawn(provider_module::run_http_bind_loop(
+            req_rx,
+            resp_tx,
+            move |blocks, model, tools| {
+                let provider = OpenAiProvider::openrouter(api_key.clone(), base_url.clone());
+                let request = CompletionRequest {
+                    model,
+                    messages: super::render::blocks_to_messages(&blocks),
+                    tools,
+                    max_tokens: None,
+                    temperature: None,
+                    stream: true,
+                };
+                async move { provider.stream(request).await }
+            },
+        ));
+
+        (req_tx, resp_rx)
     }
 
     fn stream(

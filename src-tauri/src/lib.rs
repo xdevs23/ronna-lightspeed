@@ -20,8 +20,6 @@ pub mod store;
 pub mod file_store;
 pub mod http;
 pub mod ingestion;
-pub mod provider_actor;
-pub mod provider_bus;
 pub mod tools;
 pub mod turns;
 pub mod worktree;
@@ -705,7 +703,6 @@ pub fn run() {
                 Store::open(&db_path, &config_dir).expect("failed to open database");
 
             let bus = std::sync::Arc::new(EventBus::new());
-            let provider_bus = std::sync::Arc::new(provider_bus::ProviderBus::new());
 
             let tool_registry = tools::ToolRegistry::with_builtins();
             let (mcp_server, mcp_listener) = runtime::mcp::McpServer::bind(
@@ -730,7 +727,6 @@ pub fn run() {
             app.manage(deferred_search);
             app.manage(deferred_file_store);
             app.manage(bus);
-            app.manage(provider_bus);
             app.manage(tool_registry);
             app.manage(mcp_server.clone());
 
@@ -742,10 +738,9 @@ pub fn run() {
                 let store = handle.state::<Store>();
                 let tx = store.tx();
                 let mcp = handle.state::<std::sync::Arc<runtime::mcp::McpServer>>();
-                let provider_bus = handle.state::<std::sync::Arc<provider_bus::ProviderBus>>();
 
                 tracing::info!("deferred init: building registry");
-                let registry = llm::build_registry((*mcp).clone(), (*provider_bus).clone(), tx).await;
+                let registry = llm::build_registry((*mcp).clone(), tx).await;
                 tracing::info!("deferred init: registry built");
 
                 let manager = SessionManager::load(&store).await;

@@ -11,7 +11,7 @@ use tracing::{debug, info, warn};
 use crate::store::StoreError;
 
 use super::LlmProvider;
-use super::provider_module::{ProviderModule, StreamContext, StreamOutput};
+use super::provider_module::{self, ProviderModule, StreamContext, StreamOutput};
 use super::types::*;
 
 use crate::chat::{Block, Role as ChatRole};
@@ -533,6 +533,33 @@ impl ProviderModule for AnthropicModule {
 
     fn summary(&self, provider_id: String) -> Pin<Box<dyn Future<Output = Result<Option<String>, StoreError>> + Send + '_>> {
         Box::pin(async move { self.store.summary(provider_id).await })
+    }
+
+    fn bind(&self, _conversation_id: i64, config: serde_json::Value) -> (ProviderTx, ProviderRx) {
+        let (req_tx, req_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (resp_tx, resp_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let api_key = config["api_key"].as_str().unwrap_or("").to_string();
+        let base_url = config["base_url"].as_str().map(String::from);
+
+        tokio::spawn(provider_module::run_http_bind_loop(
+            req_rx,
+            resp_tx,
+            move |blocks, model, tools| {
+                let provider = AnthropicProvider::new(api_key.clone(), base_url.clone());
+                let request = CompletionRequest {
+                    model,
+                    messages: blocks_to_messages(&blocks),
+                    tools,
+                    max_tokens: Some(u32::MAX),
+                    temperature: None,
+                    stream: true,
+                };
+                async move { provider.stream(request).await }
+            },
+        ));
+
+        (req_tx, resp_rx)
     }
 
     fn stream(

@@ -41,7 +41,6 @@ use std::sync::Arc;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
-use tokio::sync::mpsc;
 use tokio_stream::wrappers::LinesStream;
 use tokio_stream::StreamExt as _;
 use tracing::{info, warn};
@@ -51,6 +50,8 @@ use crate::store::StoreError;
 
 use super::provider_module::{ProviderModule, StreamContext, StreamOutput};
 use super::types::*;
+
+use tokio::sync::mpsc;
 
 // --- Auth status ---
 
@@ -239,22 +240,19 @@ fn cli_version(binary: &str) -> Option<String> {
 }
 
 pub struct ClaudeCodeModule {
-    actors: actor::ActorRegistry,
     mcp: Arc<crate::runtime::mcp::McpServer>,
-    provider_bus: Arc<crate::provider_bus::ProviderBus>,
     store: store::ClaudeCodeStore,
 }
 
 impl ClaudeCodeModule {
     pub async fn new(
         mcp: Arc<crate::runtime::mcp::McpServer>,
-        provider_bus: Arc<crate::provider_bus::ProviderBus>,
         tx: crate::store::StoreTx,
     ) -> Self {
         let store = store::ClaudeCodeStore::new(tx)
             .await
             .expect("claude_code domain migration failed");
-        Self { actors: actor::new_registry(), mcp, provider_bus, store }
+        Self { mcp, store }
     }
 
     /// Write conversation history as a CC-compatible JSONL file for `--resume`.
@@ -496,30 +494,29 @@ impl ProviderModule for ClaudeCodeModule {
         Box::pin(async { Ok(probe_system()) })
     }
 
+    fn bind(&self, conversation_id: i64, config: serde_json::Value) -> (ProviderTx, ProviderRx) {
+        let (req_tx, req_rx) = mpsc::unbounded_channel();
+        let (resp_tx, resp_rx) = mpsc::unbounded_channel();
+
+        let mcp = self.mcp.clone();
+
+        tokio::spawn(actor::run_bind_loop(
+            conversation_id,
+            config,
+            req_rx,
+            resp_tx,
+            mcp,
+        ));
+
+        (req_tx, resp_rx)
+    }
+
     fn stream(
         &self,
-        ctx: StreamContext,
+        _ctx: StreamContext,
     ) -> Pin<Box<dyn Future<Output = Result<StreamOutput, LlmError>> + Send + '_>> {
         Box::pin(async move {
-            let conv_id = ctx.conversation_id;
-
-            let handle = actor::ensure_actor(&self.actors, conv_id, self.mcp.clone(), self.provider_bus.clone());
-
-            // Lifecycle channel — content events go directly to the ProviderBus
-            // from the stdout reader task. This channel exists only to keep the
-            // provider_actor's stream alive until the turn completes.
-            let (lifecycle_tx, lifecycle_rx) = mpsc::unbounded_channel();
-
-            handle.tx.send(actor::WorkItem::Turn { ctx, _lifecycle_tx: lifecycle_tx })
-                .map_err(|_| LlmError::Stream("cc actor channel closed".into()))?;
-
-            let event_stream: EventStream = Box::pin(
-                tokio_stream::wrappers::UnboundedReceiverStream::new(lifecycle_rx),
-            );
-
-            Ok(StreamOutput {
-                events: event_stream,
-            })
+            Err(LlmError::Config("stream() is deprecated — use bind()".into()))
         })
     }
 

@@ -1,18 +1,18 @@
-//! Per-conversation CC actor.
+//! Per-conversation CC actor bound to a channel pair.
 //!
-//! Event-driven actor with a single flat select loop. Three spawned tasks
-//! per subprocess handle I/O independently:
+//! Reads `ProviderRequest`s and sends `ProviderResponse`s through a direct
+//! channel pair. Three spawned tasks per subprocess handle I/O:
 //!
-//! - **Stdout reader**: reads lines, parses with NdjsonParser, emits
-//!   `ProviderEvent::Stream` directly to the ProviderBus.
+//! - **Stdout reader**: parses NDJSON, sends `ProviderResponse::Event` to the
+//!   response channel.
 //! - **Stdin writer**: drains a channel and writes to ChildStdin.
 //! - **Stderr reader**: logs warnings.
 //!
-//! The actor loop itself only dispatches — it never does I/O inline.
+//! The actor loop dispatches — it never does I/O inline.
 
 use std::sync::Arc;
 
-use dashmap::DashMap;
+use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Child;
 use tokio::sync::mpsc;
@@ -20,7 +20,6 @@ use tracing::{info, warn};
 
 use crate::chat::{Block, Role as ChatRole};
 use crate::llm::types::*;
-use crate::provider_bus::ProviderBus;
 
 use super::parse::NdjsonParser;
 
@@ -38,19 +37,6 @@ pub(super) struct StdinUserContent {
     pub content: String,
 }
 
-// ─── Work item ───────────────────────────────────────────────────────────
-
-/// A unit of work sent to the per-conversation actor.
-pub(super) enum WorkItem {
-    /// Process a turn: ensure subprocess, send new blocks to CC.
-    Turn {
-        ctx: super::super::provider_module::StreamContext,
-        /// Lifecycle channel — kept open while the turn is active.
-        /// Dropping signals the provider_actor that the stream is done.
-        _lifecycle_tx: mpsc::UnboundedSender<Result<StreamEvent, LlmError>>,
-    },
-}
-
 // ─── Process state ───────────────────────────────────────────────────────
 
 struct ProcessState {
@@ -61,114 +47,74 @@ struct ProcessState {
     _child: Child,
 }
 
-// ─── Actor ───────────────────────────────────────────────────────────────
+// ─── Bind loop ──────────────────────────────────────────────────────────
 
-/// Handle to a per-conversation actor. Cloneable, send work via `tx`.
-pub(super) struct ConversationHandle {
-    pub tx: mpsc::UnboundedSender<WorkItem>,
-}
-
-/// Registry of per-conversation actors, keyed by conversation_id.
-pub(super) type ActorRegistry = Arc<DashMap<i64, ConversationHandle>>;
-
-pub(super) fn new_registry() -> ActorRegistry {
-    Arc::new(DashMap::new())
-}
-
-/// Get or spawn the actor for a conversation.
-pub(super) fn ensure_actor(
-    registry: &ActorRegistry,
+/// Run the bind loop for a Claude Code provider.
+///
+/// Reads `ProviderRequest`s from the channel, manages subprocess lifecycle,
+/// and sends `ProviderResponse`s back. Exits when the request channel is
+/// dropped (conversation closed).
+pub(super) async fn run_bind_loop(
     conversation_id: i64,
+    config: Value,
+    mut req_rx: mpsc::UnboundedReceiver<ProviderRequest>,
+    resp_tx: mpsc::UnboundedSender<ProviderResponse>,
     mcp: Arc<crate::runtime::mcp::McpServer>,
-    provider_bus: Arc<ProviderBus>,
-) -> ConversationHandle {
-    // Fast path: actor already exists and is alive.
-    if let Some(entry) = registry.get(&conversation_id) {
-        if !entry.tx.is_closed() {
-            return ConversationHandle { tx: entry.tx.clone() };
-        }
-    }
-
-    // Spawn a new actor.
-    let (tx, rx) = mpsc::unbounded_channel();
-    let reg = registry.clone();
-    tokio::spawn(run_actor(conversation_id, rx, mcp, provider_bus, reg));
-    let handle = ConversationHandle { tx: tx.clone() };
-    registry.insert(conversation_id, ConversationHandle { tx });
-    handle
-}
-
-/// The actor loop. Flat select on work channel and provider bus.
-/// Never does I/O inline — only dispatches to spawned tasks.
-async fn run_actor(
-    conversation_id: i64,
-    mut work_rx: mpsc::UnboundedReceiver<WorkItem>,
-    mcp: Arc<crate::runtime::mcp::McpServer>,
-    provider_bus: Arc<ProviderBus>,
-    registry: ActorRegistry,
 ) {
-    info!(conversation_id, "cc actor started");
-
-    let mut bus_rx = provider_bus.subscribe();
+    info!(conversation_id, "cc bind loop started");
     let mut process: Option<ProcessState> = None;
 
-    loop {
-        tokio::select! {
-            item = work_rx.recv() => {
-                match item {
-                    Some(WorkItem::Turn { ctx, _lifecycle_tx }) => {
-                        handle_turn(conversation_id, &mut process, &ctx, &mcp, &provider_bus).await;
-                    }
-                    None => break,
-                }
+    while let Some(req) = req_rx.recv().await {
+        match req {
+            ProviderRequest::Stream { blocks, model, tools } => {
+                handle_stream(
+                    conversation_id,
+                    &config,
+                    &mut process,
+                    &blocks,
+                    &model,
+                    &tools,
+                    &mcp,
+                    &resp_tx,
+                )
+                .await;
             }
-            event = bus_rx.recv() => {
-                match event {
-                    Ok(ProviderEvent::Interrupt { conversation_id: cid, .. }) if cid == conversation_id => {
-                        // Kill the process entirely. The Child has kill_on_drop(true),
-                        // so dropping it terminates the subprocess. Next turn will
-                        // spawn a fresh process with a new JSONL session.
-                        if process.take().is_some() {
-                            info!(conversation_id, "killed claude subprocess (interrupt)");
-                        }
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                    _ => {}
+            ProviderRequest::Interrupt => {
+                if process.take().is_some() {
+                    info!(conversation_id, "killed claude subprocess (interrupt)");
                 }
             }
         }
     }
 
-    info!(conversation_id, "cc actor stopped");
-    registry.remove(&conversation_id);
+    info!(conversation_id, "cc bind loop stopped");
 }
 
-/// Handle a Turn work item: ensure process exists, format and send stdin messages.
-/// All I/O goes through the stdin_tx channel — never blocks the actor loop.
-async fn handle_turn(
+/// Handle a Stream request: ensure process exists, format and send stdin messages.
+async fn handle_stream(
     conversation_id: i64,
+    config: &Value,
     process: &mut Option<ProcessState>,
-    ctx: &super::super::provider_module::StreamContext,
+    blocks: &[Block],
+    model: &str,
+    _tools: &[ToolDefinition],
     mcp: &crate::runtime::mcp::McpServer,
-    provider_bus: &Arc<ProviderBus>,
+    resp_tx: &mpsc::UnboundedSender<ProviderResponse>,
 ) {
     let needs_spawn = match process {
-        Some(ps) => ps.model != ctx.model,
+        Some(ps) => ps.model != model,
         None => true,
     };
 
     if needs_spawn {
-        provider_bus.send(ProviderEvent::Stream {
-            conversation_id,
-            event: StreamEvent::ProviderStatus { label: "Starting Claude Code…".into() },
-        });
-        match spawn_process(conversation_id, ctx, mcp, Arc::clone(provider_bus)).await {
+        let _ = resp_tx.send(ProviderResponse::Event(StreamEvent::ProviderStatus {
+            label: "Starting Claude Code…".into(),
+        }));
+        match spawn_process(conversation_id, config, blocks, model, mcp, resp_tx.clone()).await {
             Ok(ps) => *process = Some(ps),
             Err(e) => {
-                provider_bus.send(ProviderEvent::StreamError {
-                    conversation_id,
-                    error: e.to_string(),
-                });
+                let _ = resp_tx.send(ProviderResponse::Error(e.to_string()));
+                let _ = resp_tx.send(ProviderResponse::Done);
                 return;
             }
         }
@@ -176,18 +122,17 @@ async fn handle_turn(
 
     let ps = process.as_mut().unwrap();
 
-    provider_bus.send(ProviderEvent::Stream {
-        conversation_id,
-        event: StreamEvent::ProviderStatus { label: "Submitting message…".into() },
-    });
+    let _ = resp_tx.send(ProviderResponse::Event(StreamEvent::ProviderStatus {
+        label: "Submitting message…".into(),
+    }));
 
-    let stdin_lines = build_stdin_messages(&ctx.blocks, ps.sent_block_id);
+    let stdin_lines = build_stdin_messages(blocks, ps.sent_block_id);
     if stdin_lines.is_empty() {
         warn!(conversation_id, "no new blocks to send");
         return;
     }
 
-    let max_block_id = ctx.blocks.iter().map(|b| b.id).max().unwrap_or(0);
+    let max_block_id = blocks.iter().map(|b| b.id).max().unwrap_or(0);
 
     info!(
         conversation_id,
@@ -199,10 +144,8 @@ async fn handle_turn(
 
     for line in &stdin_lines {
         if ps.stdin_tx.send(format!("{line}\n")).is_err() {
-            provider_bus.send(ProviderEvent::StreamError {
-                conversation_id,
-                error: "stdin writer task died".into(),
-            });
+            let _ = resp_tx.send(ProviderResponse::Error("stdin writer task died".into()));
+            let _ = resp_tx.send(ProviderResponse::Done);
             *process = None;
             return;
         }
@@ -210,21 +153,20 @@ async fn handle_turn(
 
     ps.sent_block_id = max_block_id;
 
-    provider_bus.send(ProviderEvent::Stream {
-        conversation_id,
-        event: StreamEvent::Connected,
-    });
+    let _ = resp_tx.send(ProviderResponse::Event(StreamEvent::Connected));
 }
 
 // ─── Process spawning ────────────────────────────────────────────────────
 
 async fn spawn_process(
     conversation_id: i64,
-    ctx: &super::super::provider_module::StreamContext,
+    config: &Value,
+    blocks: &[Block],
+    model: &str,
     mcp: &crate::runtime::mcp::McpServer,
-    provider_bus: Arc<ProviderBus>,
+    resp_tx: mpsc::UnboundedSender<ProviderResponse>,
 ) -> Result<ProcessState, LlmError> {
-    let binary = super::resolve_binary(&ctx.config)
+    let binary = super::resolve_binary(config)
         .ok_or_else(|| LlmError::Config("claude binary not found".into()))?;
 
     let runtime_base = super::runtime_dir();
@@ -233,12 +175,13 @@ async fn spawn_process(
     std::fs::create_dir_all(&workspace_dir).ok();
     std::fs::create_dir_all(&plugins_dir).ok();
 
-    let thinking = ctx.config["thinking"].as_bool().unwrap_or(true);
-    let effort = ctx.config["effort"].as_str().unwrap_or("high");
+    let thinking = config["thinking"].as_bool().unwrap_or(true);
+    let effort = config["effort"].as_str().unwrap_or("high");
     let cli_settings = serde_json::json!({ "alwaysThinkingEnabled": thinking });
-    let use_subscription = ctx.config["use_subscription"].as_bool().unwrap_or(true);
+    let use_subscription = config["use_subscription"].as_bool().unwrap_or(true);
 
-    let work_dir = ctx.config["work_dir"].as_str()
+    let work_dir = config["work_dir"]
+        .as_str()
         .map(std::path::PathBuf::from)
         .unwrap_or(workspace_dir);
 
@@ -258,26 +201,35 @@ async fn spawn_process(
     });
 
     let (jsonl_path, watermark) =
-        super::ClaudeCodeModule::write_session_jsonl(&ctx.blocks, conversation_id)?;
+        super::ClaudeCodeModule::write_session_jsonl(blocks, conversation_id)?;
 
     let mcp_tool_names = mcp.prefixed_tool_names();
 
     let mut args: Vec<String> = vec![
         "--print".into(),
-        "--input-format".into(), "stream-json".into(),
-        "--output-format".into(), "stream-json".into(),
+        "--input-format".into(),
+        "stream-json".into(),
+        "--output-format".into(),
+        "stream-json".into(),
         "--verbose".into(),
-        "--tools".into(), mcp_tool_names.clone(),
-        "--allowedTools".into(), mcp_tool_names,
+        "--tools".into(),
+        mcp_tool_names.clone(),
+        "--allowedTools".into(),
+        mcp_tool_names,
         "--strict-mcp-config".into(),
         "--no-chrome".into(),
         "--include-partial-messages".into(),
         "--disable-slash-commands".into(),
-        "--setting-sources".into(), String::new(),
-        "--plugin-dir".into(), plugins_dir.to_string_lossy().into_owned(),
-        "--effort".into(), effort.into(),
-        "--settings".into(), cli_settings.to_string(),
-        "--mcp-config".into(), mcp_config.to_string(),
+        "--setting-sources".into(),
+        String::new(),
+        "--plugin-dir".into(),
+        plugins_dir.to_string_lossy().into_owned(),
+        "--effort".into(),
+        effort.into(),
+        "--settings".into(),
+        cli_settings.to_string(),
+        "--mcp-config".into(),
+        mcp_config.to_string(),
     ];
 
     if watermark > 0 {
@@ -286,9 +238,10 @@ async fn spawn_process(
     }
 
     args.push("--model".into());
-    args.push(ctx.model.clone());
+    args.push(model.to_string());
 
-    let mut system_prompt = ctx.blocks.iter()
+    let mut system_prompt = blocks
+        .iter()
         .find(|b| b.role == Some(ChatRole::System) && b.block_type == "system_prompt")
         .and_then(|b| b.fields.get("content").and_then(|v| v.as_str()).map(String::from))
         .unwrap_or_default();
@@ -297,7 +250,7 @@ async fn spawn_process(
     args.push(system_prompt);
 
     if !use_subscription {
-        if let Some(key) = ctx.config["api_key"].as_str() {
+        if let Some(key) = config["api_key"].as_str() {
             args.push("--api-key".into());
             args.push(key.to_string());
         }
@@ -305,7 +258,7 @@ async fn spawn_process(
 
     info!(
         binary = %binary.display(),
-        model = %ctx.model,
+        model,
         conversation_id,
         jsonl = %jsonl_path.display(),
         watermark,
@@ -323,9 +276,13 @@ async fn spawn_process(
         .spawn()
         .map_err(|e| LlmError::Config(format!("failed to spawn claude: {e}")))?;
 
-    let stdin = child.stdin.take()
+    let stdin = child
+        .stdin
+        .take()
         .ok_or_else(|| LlmError::Stream("no stdin from claude process".into()))?;
-    let stdout = child.stdout.take()
+    let stdout = child
+        .stdout
+        .take()
         .ok_or_else(|| LlmError::Stream("no stdout from claude process".into()))?;
 
     // Stderr reader — just logs warnings.
@@ -355,7 +312,10 @@ async fn spawn_process(
         }
     });
 
-    // Stdout reader — parses lines, emits ProviderEvents directly to the bus.
+    // Stdout reader — parses lines, sends ProviderResponses to the channel.
+    // Stays alive across turns: on parser.ended (turn complete), sends Done
+    // and resets the parser for the next turn. Only exits when stdout closes
+    // (subprocess died) or the receiver is dropped.
     let cid = conversation_id;
     tokio::spawn(async move {
         let mut parser = NdjsonParser::new();
@@ -369,33 +329,30 @@ async fn spawn_process(
             for event in events {
                 match event {
                     Ok(stream_event) => {
-                        provider_bus.send(ProviderEvent::Stream {
-                            conversation_id: cid,
-                            event: stream_event,
-                        });
+                        if resp_tx.send(ProviderResponse::Event(stream_event)).is_err() {
+                            return;
+                        }
                     }
                     Err(e) => {
-                        provider_bus.send(ProviderEvent::StreamError {
-                            conversation_id: cid,
-                            error: e.to_string(),
-                        });
+                        let _ = resp_tx.send(ProviderResponse::Error(e.to_string()));
                     }
                 }
             }
             if parser.ended {
-                return;
+                let _ = resp_tx.send(ProviderResponse::Done);
+                parser = NdjsonParser::new();
             }
         }
-        // Stdout closed without parser.ended — process died.
-        provider_bus.send(ProviderEvent::StreamError {
-            conversation_id: cid,
-            error: "claude subprocess exited unexpectedly".into(),
-        });
+        // Stdout closed — process died.
+        let _ = resp_tx.send(ProviderResponse::Error(
+            "claude subprocess exited unexpectedly".into(),
+        ));
+        let _ = resp_tx.send(ProviderResponse::Done);
     });
 
     Ok(ProcessState {
         stdin_tx,
-        model: ctx.model.clone(),
+        model: model.to_string(),
         sent_block_id: watermark,
         _child: child,
     })
@@ -404,8 +361,13 @@ async fn spawn_process(
 // ─── Stdin message building ──────────────────────────────────────────────
 
 fn build_stdin_messages(blocks: &[Block], sent_block_id: i64) -> Vec<String> {
-    let new_blocks: Vec<_> = blocks.iter()
-        .filter(|b| b.id > sent_block_id && b.role != Some(ChatRole::System) && b.role != Some(ChatRole::Assistant))
+    let new_blocks: Vec<_> = blocks
+        .iter()
+        .filter(|b| {
+            b.id > sent_block_id
+                && b.role != Some(ChatRole::System)
+                && b.role != Some(ChatRole::Assistant)
+        })
         .collect();
 
     if new_blocks.is_empty() {
@@ -421,10 +383,15 @@ fn build_stdin_messages(blocks: &[Block], sent_block_id: i64) -> Vec<String> {
     let mut user_text_parts: Vec<String> = Vec::new();
 
     let flush_user_text = |parts: &mut Vec<String>, out: &mut Vec<String>| {
-        if parts.is_empty() { return; }
+        if parts.is_empty() {
+            return;
+        }
         let content = parts.join("\n\n");
         let msg = StdinMessage::User {
-            message: StdinUserContent { role: "user", content },
+            message: StdinUserContent {
+                role: "user",
+                content,
+            },
         };
         out.push(serde_json::to_string(&msg).unwrap());
         parts.clear();
@@ -432,7 +399,11 @@ fn build_stdin_messages(blocks: &[Block], sent_block_id: i64) -> Vec<String> {
 
     for block in &new_blocks {
         let str_field = |key: &str| -> &str {
-            block.fields.get(key).and_then(|v| v.as_str()).unwrap_or("")
+            block
+                .fields
+                .get(key)
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
         };
         match block.block_type.as_str() {
             "text" => {
@@ -442,11 +413,15 @@ fn build_stdin_messages(blocks: &[Block], sent_block_id: i64) -> Vec<String> {
             // as MCP tool call responses, not as stdin messages.
             "tool_result" | "tool_error" => {}
             "quote" => {
-                user_text_parts.push(super::super::render::render_quote(str_field("text")));
+                user_text_parts
+                    .push(super::super::render::render_quote(str_field("text")));
             }
             "code" => {
                 let lang = block.fields.get("language").and_then(|v| v.as_str());
-                user_text_parts.push(super::super::render::render_code(lang, str_field("content")));
+                user_text_parts.push(super::super::render::render_code(
+                    lang,
+                    str_field("content"),
+                ));
             }
             _ => {}
         }

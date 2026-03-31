@@ -13,6 +13,7 @@ use types::{CompletionRequest, EventStream, LlmError, ModelInfo};
 
 pub use provider_module::{ProviderModule, StreamContext, StreamOutput};
 pub use registry::ProviderRegistry;
+pub use types::{ProviderRequest, ProviderResponse, ProviderRx, ProviderTx};
 
 /// Internal trait for HTTP-based providers (Anthropic, OpenAI).
 /// Used by the provider module implementations but not exposed to the app.
@@ -32,13 +33,12 @@ pub(crate) trait LlmProvider: Send + Sync {
 /// callers (lib.rs) use only the ProviderRegistry abstraction.
 pub async fn build_registry(
     mcp: std::sync::Arc<crate::runtime::mcp::McpServer>,
-    provider_bus: std::sync::Arc<crate::provider_bus::ProviderBus>,
     tx: crate::store::StoreTx,
 ) -> ProviderRegistry {
     let mut registry = ProviderRegistry::new();
     registry.register(Box::new(anthropic::AnthropicModule::new(tx.clone()).await));
     registry.register(Box::new(openai::OpenAiModule::new(tx.clone()).await));
     registry.register(Box::new(openai::OpenRouterModule::new(tx.clone()).await));
-    registry.register(Box::new(claude_code::ClaudeCodeModule::new(mcp, provider_bus, tx).await));
+    registry.register(Box::new(claude_code::ClaudeCodeModule::new(mcp, tx).await));
     registry
 }

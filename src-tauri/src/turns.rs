@@ -5,9 +5,8 @@ use futures::StreamExt;
 use tauri::Manager;
 
 use crate::chat::{self, BusEvent, InputBlock, Role};
-use crate::llm::{self, ProviderRegistry};
-use crate::llm::types::{ProviderEvent, StopReason};
-use crate::provider_bus::ProviderBus;
+use crate::llm::{self, ProviderRegistry, ProviderRequest, ProviderTx};
+use crate::llm::types::StopReason;
 use crate::reactive;
 use crate::reactivity::{create_signal, ReadSignal, WriteSignal};
 use crate::store::Store;
@@ -132,18 +131,36 @@ macro_rules! register_actors {
 /// The primary per-conversation actor. A thin event handler that mutates
 /// data — the reactive scheduler (spawned alongside) watches data changes
 /// and drives turns automatically.
+///
+/// Owns the provider channel (via lazy `bind()`). The scheduler signals
+/// `blocks_ready` when unanswered blocks exist; the actor reads DB, sends
+/// `ProviderRequest::Stream`, and the ingestion reader handles responses.
 struct ConversationActor {
     id: i64,
     app: tauri::AppHandle,
     mailbox: tokio::sync::mpsc::UnboundedReceiver<BusEvent>,
     write_latched: WriteSignal<bool>,
+    read_latched: ReadSignal<bool>,
+    blocks_ready: Arc<tokio::sync::Notify>,
+    provider_tx: Option<ProviderTx>,
+    streaming: bool,
 }
 
 impl ConversationActor {
     async fn run(mut self) {
         tracing::info!(conversation_id = self.id, "conversation actor started");
-        while let Some(event) = self.mailbox.recv().await {
-            self.handle(event).await;
+        loop {
+            tokio::select! {
+                event = self.mailbox.recv() => {
+                    match event {
+                        Some(e) => self.handle(e).await,
+                        None => break,
+                    }
+                }
+                _ = self.blocks_ready.notified() => {
+                    self.handle_blocks_ready().await;
+                }
+            }
         }
         tracing::info!(conversation_id = self.id, "conversation actor stopped");
     }
@@ -169,8 +186,6 @@ impl ConversationActor {
     }
 
     // ── Event handlers ──────────────────────────────────────────────────
-    // Each handler mutates data (store + signals). The reactive scheduler
-    // detects the change and acts — no imperative start_turn() calls.
 
     async fn handle_draft_promoted(&mut self) {
         let store = self.app.state::<Store>();
@@ -227,13 +242,13 @@ impl ConversationActor {
         tracing::info!(conversation_id = self.id, tool_call_id = %tool_call_id, name, "tool call block inserted");
     }
 
-    async fn handle_interrupt(&self) {
+    async fn handle_interrupt(&mut self) {
         self.write_latched.set(true);
+        self.streaming = false;
 
-        let provider_bus = self.app.state::<Arc<ProviderBus>>();
-        provider_bus.send(ProviderEvent::Interrupt {
-            conversation_id: self.id,
-        });
+        if let Some(tx) = &self.provider_tx {
+            let _ = tx.send(ProviderRequest::Interrupt);
+        }
 
         let store = self.app.state::<Store>();
         let _ = store.insert_status_block(
@@ -243,27 +258,27 @@ impl ConversationActor {
         tracing::info!(conversation_id = self.id, "interrupted, latched");
     }
 
-    fn handle_stream_done(&self, stop_reason: Option<StopReason>) {
+    fn handle_stream_done(&mut self, stop_reason: Option<StopReason>) {
         match stop_reason {
             Some(StopReason::ToolUse) => {
-                // Don't clear streaming — the provider stream may still be active
-                // (e.g. claude_code sessions span multiple turns). StreamClosed
-                // will fire when the stream truly ends.
                 tracing::info!(conversation_id = self.id, "stream done (tool_use), awaiting tool results");
             }
             _ => {
+                self.streaming = false;
                 self.write_latched.set(true);
                 tracing::info!(conversation_id = self.id, ?stop_reason, "stream done, latched");
             }
         }
     }
 
-    fn handle_stream_error(&self) {
+    fn handle_stream_error(&mut self) {
+        self.streaming = false;
         self.write_latched.set(true);
         tracing::info!(conversation_id = self.id, "stream error, latched");
     }
 
-    fn handle_stream_closed(&self) {
+    fn handle_stream_closed(&mut self) {
+        self.streaming = false;
         tracing::info!(conversation_id = self.id, "stream closed");
     }
 
@@ -271,20 +286,139 @@ impl ConversationActor {
         self.write_latched.set(false);
         tracing::info!(conversation_id = self.id, "unlatched");
     }
+
+    // ── Provider binding + stream dispatch ──────────────────────────────
+
+    /// Scheduler signaled that unanswered blocks exist.
+    /// Lazy-bind the provider if needed, then send the stream request.
+    async fn handle_blocks_ready(&mut self) {
+        if self.streaming {
+            return;
+        }
+
+        let provider_tx = match self.ensure_provider().await {
+            Some(tx) => tx,
+            None => return,
+        };
+
+        let store = self.app.state::<Store>();
+        let blocks = store.list_blocks(self.id).await.unwrap_or_default();
+        if blocks.is_empty() {
+            return;
+        }
+
+        let conv = match store.find_conversation(self.id).await {
+            Ok(Some(c)) => c,
+            _ => return,
+        };
+
+        let tool_defs = self.app.state::<tools::ToolRegistry>().definitions();
+
+        let _ = provider_tx.send(ProviderRequest::Stream {
+            blocks,
+            model: conv.model.external_id,
+            tools: tool_defs,
+        });
+        self.streaming = true;
+
+        tracing::info!(conversation_id = self.id, "sent stream request to provider");
+    }
+
+    /// Ensure we have a bound provider channel. Returns the sender, or
+    /// None if binding failed (error is emitted to the bus).
+    async fn ensure_provider(&mut self) -> Option<ProviderTx> {
+        if let Some(ref tx) = self.provider_tx {
+            if !tx.is_closed() {
+                return Some(tx.clone());
+            }
+            // Channel closed — provider task died. Rebind.
+            self.provider_tx = None;
+        }
+
+        match self.bind_provider().await {
+            Ok(tx) => Some(tx),
+            Err(e) => {
+                tracing::error!(conversation_id = self.id, error = %e, "provider bind failed");
+                let bus = self.app.state::<std::sync::Arc<EventBus>>();
+                bus.send(BusEvent::StreamError {
+                    conversation_id: self.id,
+                    error: e,
+                });
+                None
+            }
+        }
+    }
+
+    /// Resolve the provider module, call `bind()`, spawn the ingestion
+    /// reader, and cache the sender.
+    async fn bind_provider(&mut self) -> Result<ProviderTx, String> {
+        let store = self.app.state::<Store>();
+        let deferred_registry = self.app.state::<crate::deferred::Deferred<ProviderRegistry>>();
+        let registry = deferred_registry.get().await;
+
+        let conv = store
+            .find_conversation(self.id)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or("conversation not found")?;
+
+        let instance = store
+            .find_provider_instance(conv.model.provider_id.clone())
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("provider {} not found", conv.model.provider_id))?;
+
+        let module = registry
+            .get(&instance.provider_type)
+            .ok_or_else(|| format!("unknown provider type: {}", instance.provider_type))?;
+
+        let mut config = module
+            .get_config(conv.model.provider_id.clone())
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("provider {} config not found", conv.model.provider_id))?;
+
+        let work_dir = std::env::temp_dir()
+            .join("ronna-lightspeed")
+            .join("providers")
+            .join(&instance.name)
+            .join(&instance.id)
+            .join("workspace");
+        std::fs::create_dir_all(&work_dir).map_err(|e| e.to_string())?;
+        config["work_dir"] =
+            serde_json::Value::String(work_dir.to_string_lossy().into_owned());
+
+        let (provider_tx, provider_rx) = module.bind(self.id, config);
+
+        crate::ingestion::spawn_channel(
+            self.id,
+            self.app.clone(),
+            provider_rx,
+            self.read_latched.clone(),
+        );
+
+        self.provider_tx = Some(provider_tx.clone());
+        tracing::info!(
+            conversation_id = self.id,
+            provider_type = instance.provider_type,
+            "provider bound"
+        );
+        Ok(provider_tx)
+    }
 }
 
 // ─── Reactive scheduler ─────────────────────────────────────────────────────
 
-/// Turn scheduler — watches for unanswered blocks and signals the provider.
-/// Only fires when the conversation is not latched. The provider actor is
-/// idempotent — it ignores BlocksReady if already streaming.
+/// Turn scheduler — watches for unanswered blocks and signals the actor.
+/// Only fires when the conversation is not latched. The actor checks its
+/// own `streaming` flag to prevent duplicate requests.
 async fn run_scheduler(
     conv_id: i64,
     app: tauri::AppHandle,
     read_latched: ReadSignal<bool>,
+    blocks_ready: Arc<tokio::sync::Notify>,
 ) {
     let store = app.state::<Store>();
-    let provider_bus = app.state::<Arc<ProviderBus>>();
     let db_changes = store.changes.clone();
 
     reactive! {
@@ -301,9 +435,7 @@ async fn run_scheduler(
 
             if !unanswered.is_empty() {
                 tracing::info!(conversation_id = conv_id, count = unanswered.len(), "scheduler: blocks ready");
-                provider_bus.send(ProviderEvent::BlocksReady {
-                    conversation_id: conv_id,
-                });
+                blocks_ready.notify_one();
             }
         }
     }
@@ -345,32 +477,35 @@ impl PerConversationActor for ConversationActor {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let (read_latched, write_latched) = create_signal(true);
 
+        let blocks_ready = Arc::new(tokio::sync::Notify::new());
+
         let scheduler = tokio::spawn(run_scheduler(
             id,
             app.clone(),
             read_latched.clone(),
+            blocks_ready.clone(),
         ));
         let tool_handles = tools::spawn_pipeline(id, app.clone(), read_latched.clone());
-        let ingestion_handle = crate::ingestion::spawn(id, app.clone(), read_latched.clone());
         let state_broadcaster = tokio::spawn(run_state_broadcaster(
             id,
             app.clone(),
-            read_latched,
+            read_latched.clone(),
         ));
-        let provider_actor_handle = crate::provider_actor::spawn(id, app.clone());
 
         let actor = ConversationActor {
             id,
             app,
             mailbox: rx,
             write_latched,
+            read_latched,
+            blocks_ready,
+            provider_tx: None,
+            streaming: false,
         };
         tokio::spawn(async move {
             actor.run().await;
             scheduler.abort();
             state_broadcaster.abort();
-            provider_actor_handle.abort();
-            ingestion_handle.abort();
             for h in &tool_handles {
                 h.abort();
             }
