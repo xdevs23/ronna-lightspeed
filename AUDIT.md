@@ -36,32 +36,17 @@ Cross-reference of DECISIONS.md against the actual codebase. Each entry states t
 
 **Resolution:** Updated DECISIONS.md to reflect that the Deno runtime is owned by the tool execution pipeline (`tools::spawn_pipeline`). Commit `1aa7f5c`.
 
+### 4. `ProviderModule::stream()` exists, `bind()` was never implemented
+
+**Decision (DECISIONS.md — Provider Bus Architecture):** Each provider module exposes `bind()` returning a channel pair. `stream()` and `ProviderBus` are eliminated.
+
+**Code:** All four providers implemented only `stream()`. The provider actor hand-rolled stream forwarding onto the `ProviderBus`.
+
+**Resolution:** Implemented `bind(conversation_id, config) -> (ProviderTx, ProviderRx)` on all four providers. HTTP providers use shared `run_http_bind_loop` helper. Claude Code actor rewritten as flat `run_bind_loop` — no `ActorRegistry`, no `DashMap`. ConversationActor owns the channel pair (lazy bind). Scheduler signals via `tokio::Notify`. Ingestion reads from `ProviderRx`. Removed `provider_actor.rs`, `provider_bus.rs`, `ProviderEvent` enum. Legacy `stream()` kept temporarily for `TitleActor`. Commit `7012447`.
+
 ---
 
 ## Remaining
-
-### 4. `ProviderModule::stream()` exists, `bind()` was never implemented
-
-**Decision (DECISIONS.md — Provider Bus Architecture, line 637):**
-
-> Each provider module exposes a `bind()` method that returns a channel pair:
-> ```rust
-> fn bind(&self, conv_id: i64, config: Value)
->     -> (mpsc::UnboundedSender<ProviderRequest>, mpsc::UnboundedReceiver<ProviderEvent>);
-> ```
-
-**Decision (DECISIONS.md — What This Eliminates, line 658):**
-
-> - `ProviderModule::stream()` returning `StreamOutput` — replaced by `bind()` channel pair
-> - `ProviderModule::interrupt()` method — replaced by `ProviderRequest::Interrupt` through the channel
-
-**Code:** The `ProviderModule` trait (`llm/provider_module.rs:73`) has:
-
-```rust
-fn stream(&self, ctx: StreamContext) -> BoxFuture<'_, Result<StreamOutput, LlmError>>;
-```
-
-There is no `bind()` method anywhere. All four providers (Anthropic, OpenAI, OpenRouter, Claude Code) implement `stream()`. The provider actor (`provider_actor.rs:122`) calls `module.stream()` imperatively in `build_and_stream()`, then manually forwards events onto the `ProviderBus` — hand-rolling what `bind()` was supposed to provide.
 
 ### 5. TitleActor bypasses provider bus
 
