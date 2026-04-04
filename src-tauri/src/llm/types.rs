@@ -126,13 +126,23 @@ pub struct ModelInfo {
 
 // ─── Provider channel types ─────────────────────────────────────────────────
 
+/// How the caller selects which model the provider should use.
+#[derive(Debug, Clone)]
+pub enum ModelSelector {
+    /// Use this specific model by ID.
+    Specific(String),
+    /// Use the provider's lightweight/cheapest model. The provider resolves
+    /// this internally (e.g., Haiku for Anthropic, GPT-5 Nano for OpenAI).
+    Lightweight,
+}
+
 /// Request sent to a bound provider through the channel.
 #[derive(Debug)]
 pub enum ProviderRequest {
     /// Begin streaming a response for the given block context.
     Stream {
         blocks: Vec<crate::chat::Block>,
-        model: String,
+        model: ModelSelector,
         tools: Vec<ToolDefinition>,
     },
     /// Cancel the active stream.

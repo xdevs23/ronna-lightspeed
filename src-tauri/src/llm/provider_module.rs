@@ -10,8 +10,8 @@ use crate::store::StoreError;
 use crate::search::SearchProvider;
 
 use super::types::{
-    EventStream, LlmError, ModelInfo, ProviderRequest, ProviderResponse, ProviderRx, ProviderTx,
-    ToolDefinition,
+    EventStream, LlmError, ModelInfo, ModelSelector, ProviderRequest, ProviderResponse, ProviderRx,
+    ProviderTx, ToolDefinition,
 };
 
 /// Provider-specific context passed to stream operations.
@@ -95,14 +95,6 @@ pub trait ProviderModule: Send + Sync {
 
     /// List available models for this provider instance.
     fn list_models(&self, config: Value) -> BoxFuture<'_, Result<Vec<ModelInfo>, LlmError>>;
-
-    // --- Title derivation ---
-
-    /// The cheapest/fastest model available for lightweight tasks (e.g., title
-    /// generation). Returns `None` if the provider cannot provide a cheap model.
-    fn cheapest_model(&self) -> Option<&'static str> {
-        None
-    }
 
     // --- Display ---
 
@@ -194,7 +186,7 @@ pub(crate) async fn run_http_bind_loop<F, Fut>(
     open_stream: F,
 )
 where
-    F: Fn(Vec<crate::chat::Block>, String, Vec<ToolDefinition>) -> Fut + Send + 'static,
+    F: Fn(Vec<crate::chat::Block>, ModelSelector, Vec<ToolDefinition>) -> Fut + Send + 'static,
     Fut: Future<Output = Result<EventStream, LlmError>> + Send + 'static,
 {
     let mut active: Option<CancellationToken> = None;

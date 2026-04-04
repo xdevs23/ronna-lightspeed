@@ -491,10 +491,6 @@ impl ProviderModule for OpenAiModule {
         "GPT, o-series, or any compatible API"
     }
 
-    fn cheapest_model(&self) -> Option<&'static str> {
-        Some("gpt-5-nano")
-    }
-
     fn get_config(&self, provider_id: String) -> Pin<Box<dyn Future<Output = Result<Option<Value>, StoreError>> + Send + '_>> {
         Box::pin(async move {
             let config = self.store.get_config(provider_id).await?;
@@ -528,7 +524,12 @@ impl ProviderModule for OpenAiModule {
         tokio::spawn(provider_module::run_http_bind_loop(
             req_rx,
             resp_tx,
-            move |blocks, model, tools| {
+            move |blocks, selector, tools| {
+                let model = match selector {
+                    super::types::ModelSelector::Specific(m) => m,
+                    // TODO: get the correct model dynamically
+                    super::types::ModelSelector::Lightweight => "gpt-5-nano".into(),
+                };
                 let provider = OpenAiProvider::new(api_key.clone(), base_url.clone());
                 let request = CompletionRequest {
                     model,
@@ -632,10 +633,6 @@ impl ProviderModule for OpenRouterModule {
         "Unified access to hundreds of models"
     }
 
-    fn cheapest_model(&self) -> Option<&'static str> {
-        Some("openrouter/free")
-    }
-
     fn get_config(&self, provider_id: String) -> Pin<Box<dyn Future<Output = Result<Option<Value>, StoreError>> + Send + '_>> {
         Box::pin(async move {
             let config = self.store.get_config(provider_id).await?;
@@ -669,7 +666,12 @@ impl ProviderModule for OpenRouterModule {
         tokio::spawn(provider_module::run_http_bind_loop(
             req_rx,
             resp_tx,
-            move |blocks, model, tools| {
+            move |blocks, selector, tools| {
+                let model = match selector {
+                    super::types::ModelSelector::Specific(m) => m,
+                    // TODO: get the correct model dynamically
+                    super::types::ModelSelector::Lightweight => "google/gemini-2.0-flash-001".into(),
+                };
                 let provider = OpenAiProvider::openrouter(api_key.clone(), base_url.clone());
                 let request = CompletionRequest {
                     model,

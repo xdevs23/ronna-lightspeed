@@ -20,6 +20,7 @@ pub mod store;
 pub mod file_store;
 pub mod http;
 pub mod ingestion;
+pub mod metadata;
 pub mod tools;
 pub mod turns;
 pub mod worktree;

@@ -59,21 +59,6 @@ impl Store {
         }).await
     }
 
-    pub async fn update_conversation_title(
-        &self,
-        id: i64,
-        title: String,
-        volatile: bool,
-    ) -> Result<(), StoreError> {
-        self.run(move |conn| {
-            conn.execute(
-                "UPDATE conversations SET title = ?1, title_volatile = ?2 WHERE id = ?3",
-                params![title, volatile, id],
-            )?;
-            Ok(())
-        }).await
-    }
-
     pub async fn set_conversation_search_provider(
         &self,
         id: i64,
@@ -201,7 +186,7 @@ impl Store {
 // ─── Row mapping ─────────────────────────────────────────────────────────
 
 const CONVERSATION_SELECT_BASE: &str =
-    "SELECT c.id, c.parent_id, c.title, c.title_volatile, c.created_at,
+    "SELECT c.id, c.parent_id, c.created_at,
             m.id, m.external_id, m.display_name, m.vendor, m.provider_id,
             COALESCE(p.name, m.provider_id),
             c.search_provider_key
@@ -210,7 +195,7 @@ const CONVERSATION_SELECT_BASE: &str =
      LEFT JOIN provider_instances p ON p.id = m.provider_id";
 
 const CONVERSATION_SELECT: &str =
-    "SELECT c.id, c.parent_id, c.title, c.title_volatile, c.created_at,
+    "SELECT c.id, c.parent_id, c.created_at,
             m.id, m.external_id, m.display_name, m.vendor, m.provider_id,
             COALESCE(p.name, m.provider_id),
             c.search_provider_key
@@ -223,17 +208,15 @@ fn row_to_conversation(row: &rusqlite::Row<'_>) -> rusqlite::Result<Conversation
     Ok(Conversation {
         id: row.get(0)?,
         parent_id: row.get(1)?,
-        title: row.get(2)?,
-        title_volatile: row.get::<_, i64>(3)? != 0,
-        created_at: row.get(4)?,
+        created_at: row.get(2)?,
         model: ConversationModel {
-            id: row.get(5)?,
-            external_id: row.get(6)?,
-            display_name: row.get(7)?,
-            vendor: row.get(8)?,
-            provider_id: row.get(9)?,
-            provider_name: row.get(10)?,
+            id: row.get(3)?,
+            external_id: row.get(4)?,
+            display_name: row.get(5)?,
+            vendor: row.get(6)?,
+            provider_id: row.get(7)?,
+            provider_name: row.get(8)?,
         },
-        search_provider_key: row.get(11)?,
+        search_provider_key: row.get(9)?,
     })
 }

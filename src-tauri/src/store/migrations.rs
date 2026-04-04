@@ -281,6 +281,22 @@ const MIGRATIONS: &[&str] = &[
     "DROP INDEX IF EXISTS idx_conversations_state;
      ALTER TABLE conversations DROP COLUMN state;
      ALTER TABLE conversations DROP COLUMN inactive_reason;",
+    // v8: metadata table for derived conversation properties (titles, summaries, tags);
+    //     drop title/title_volatile from conversations (titles live in metadata now)
+    "ALTER TABLE conversations DROP COLUMN title;
+     ALTER TABLE conversations DROP COLUMN title_volatile;
+
+     CREATE TABLE IF NOT EXISTS metadata (
+        id                INTEGER PRIMARY KEY,
+        conversation_id   INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        meta_type         TEXT NOT NULL,
+        source_block_id   INTEGER REFERENCES blocks(id),
+        content           TEXT,
+        created_at        TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_metadata_conversation_type
+        ON metadata(conversation_id, meta_type);",
 ];
 
 pub fn run(conn: &Connection) -> rusqlite::Result<()> {

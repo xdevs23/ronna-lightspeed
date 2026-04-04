@@ -66,7 +66,12 @@ pub(super) async fn run_bind_loop(
 
     while let Some(req) = req_rx.recv().await {
         match req {
-            ProviderRequest::Stream { blocks, model, tools } => {
+            ProviderRequest::Stream { blocks, model: selector, tools } => {
+                let model = match selector {
+                    crate::llm::types::ModelSelector::Specific(m) => m,
+                    // TODO: get the correct model dynamically
+                    crate::llm::types::ModelSelector::Lightweight => "claude-haiku-4-5-20251001".into(),
+                };
                 handle_stream(
                     conversation_id,
                     &config,

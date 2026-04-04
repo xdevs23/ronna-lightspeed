@@ -17,8 +17,6 @@ pub struct ConversationModel {
 pub struct Conversation {
     pub id: i64,
     pub parent_id: Option<i64>,
-    pub title: Option<String>,
-    pub title_volatile: bool,
     pub model: ConversationModel,
     pub search_provider_key: Option<String>,
     pub created_at: String,

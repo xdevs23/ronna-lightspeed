@@ -508,10 +508,6 @@ impl ProviderModule for AnthropicModule {
         "Claude models via Messages API"
     }
 
-    fn cheapest_model(&self) -> Option<&'static str> {
-        Some("claude-haiku-4-5-20251001")
-    }
-
     fn get_config(&self, provider_id: String) -> Pin<Box<dyn Future<Output = Result<Option<Value>, StoreError>> + Send + '_>> {
         Box::pin(async move {
             let config = self.store.get_config(provider_id).await?;
@@ -545,7 +541,12 @@ impl ProviderModule for AnthropicModule {
         tokio::spawn(provider_module::run_http_bind_loop(
             req_rx,
             resp_tx,
-            move |blocks, model, tools| {
+            move |blocks, selector, tools| {
+                let model = match selector {
+                    super::types::ModelSelector::Specific(m) => m,
+                    // TODO: get the correct model dynamically
+                    super::types::ModelSelector::Lightweight => "claude-haiku-4-5-20251001".into(),
+                };
                 let provider = AnthropicProvider::new(api_key.clone(), base_url.clone());
                 let request = CompletionRequest {
                     model,

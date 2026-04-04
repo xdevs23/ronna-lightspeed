@@ -451,10 +451,6 @@ impl ProviderModule for ClaudeCodeModule {
         "Claude via CLI subprocess with OAuth"
     }
 
-    fn cheapest_model(&self) -> Option<&'static str> {
-        Some("claude-haiku-4-5-20251001")
-    }
-
     fn summary(&self, provider_id: String) -> Pin<Box<dyn Future<Output = Result<Option<String>, StoreError>> + Send + '_>> {
         Box::pin(async move { self.store.summary(provider_id).await })
     }

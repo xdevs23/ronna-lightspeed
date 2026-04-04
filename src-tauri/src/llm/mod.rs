@@ -13,7 +13,7 @@ use types::{CompletionRequest, EventStream, LlmError, ModelInfo};
 
 pub use provider_module::{ProviderModule, StreamContext, StreamOutput};
 pub use registry::ProviderRegistry;
-pub use types::{ProviderRequest, ProviderResponse, ProviderRx, ProviderTx};
+pub use types::{ModelSelector, ProviderRequest, ProviderResponse, ProviderRx, ProviderTx};
 
 /// Internal trait for HTTP-based providers (Anthropic, OpenAI).
 /// Used by the provider module implementations but not exposed to the app.

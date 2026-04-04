@@ -1,11 +1,10 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use futures::StreamExt;
 use tauri::Manager;
 
-use crate::chat::{self, BusEvent, InputBlock, Role};
-use crate::llm::{self, ProviderRegistry, ProviderRequest, ProviderTx};
+use crate::chat::{BusEvent, InputBlock, Role};
+use crate::llm::{ProviderRegistry, ProviderRequest, ProviderTx};
 use crate::llm::types::StopReason;
 use crate::reactive;
 use crate::reactivity::{create_signal, ReadSignal, WriteSignal};
@@ -316,7 +315,7 @@ impl ConversationActor {
 
         let _ = provider_tx.send(ProviderRequest::Stream {
             blocks,
-            model: conv.model.external_id,
+            model: crate::llm::ModelSelector::Specific(conv.model.external_id),
             tools: tool_defs,
         });
         self.streaming = true;
@@ -491,6 +490,12 @@ impl PerConversationActor for ConversationActor {
             app.clone(),
             read_latched.clone(),
         ));
+        let policy_watcher = tokio::spawn(crate::metadata::run_policy_watcher(
+            id,
+            app.clone(),
+        ));
+        let (fulfillment_scheduler, fulfillment_actor) =
+            crate::metadata::spawn_fulfillment(id, app.clone());
 
         let actor = ConversationActor {
             id,
@@ -506,6 +511,9 @@ impl PerConversationActor for ConversationActor {
             actor.run().await;
             scheduler.abort();
             state_broadcaster.abort();
+            policy_watcher.abort();
+            fulfillment_scheduler.abort();
+            fulfillment_actor.abort();
             for h in &tool_handles {
                 h.abort();
             }
@@ -521,209 +529,9 @@ impl PerConversationActor for ConversationActor {
     ];
 }
 
-// ─── TitleActor ──────────────────────────────────────────────────────────────
-
-/// Per-conversation actor that handles automatic title generation.
-///
-/// Reacts to:
-/// - `BlocksAppended` — sets a volatile title from the first block's text
-/// - `StreamDone { EndTurn }` — derives an LLM-generated title if still volatile
-struct TitleActor {
-    id: i64,
-    app: tauri::AppHandle,
-    mailbox: tokio::sync::mpsc::UnboundedReceiver<BusEvent>,
-}
-
-/// Maximum number of blocks before we stop attempting LLM title derivation.
-const TITLE_DERIVE_MAX_BLOCKS: usize = 8;
-
-impl TitleActor {
-    async fn run(mut self) {
-        while let Some(event) = self.mailbox.recv().await {
-            self.handle(event).await;
-        }
-    }
-
-    async fn handle(&self, event: BusEvent) {
-        match event {
-            BusEvent::BlocksAppended { .. } | BusEvent::DraftPromoted { .. } => {
-                self.volatile_title().await;
-            }
-            BusEvent::StreamDone {
-                stop_reason: Some(StopReason::EndTurn),
-                ..
-            } => {
-                self.derive_title().await;
-            }
-            _ => {}
-        }
-    }
-
-    /// Set a volatile title from the first block's text content.
-    async fn volatile_title(&self) {
-        let store = self.app.state::<Store>();
-        let bus = self.app.state::<std::sync::Arc<EventBus>>();
-
-        if store.block_count(self.id).await.unwrap_or(1) != 1 {
-            return;
-        }
-        let blocks = match store.list_blocks(self.id).await {
-            Ok(b) if !b.is_empty() => b,
-            _ => return,
-        };
-        let text = chat::text_content(&blocks);
-        if text.trim().is_empty() {
-            return;
-        }
-        let title: String = text.chars().take(60).collect();
-        let trimmed = title.trim().to_owned();
-        let _ = store.update_conversation_title(self.id, trimmed.clone(), true).await;
-        bus.send(BusEvent::TitleUpdated {
-            conversation_id: self.id,
-            title: trimmed,
-        });
-    }
-
-    /// Derive a title using the cheapest available model.
-    async fn derive_title(&self) {
-        let store = self.app.state::<Store>();
-        let deferred_registry = self.app.state::<crate::deferred::Deferred<ProviderRegistry>>();
-        let registry = deferred_registry.get().await;
-        let bus = self.app.state::<std::sync::Arc<EventBus>>();
-
-        let conv = match store.find_conversation(self.id).await {
-            Ok(Some(c)) if c.title_volatile => c,
-            _ => return,
-        };
-
-        let blocks = match store.list_blocks(self.id).await {
-            Ok(b) if !b.is_empty() && b.len() <= TITLE_DERIVE_MAX_BLOCKS => b,
-            _ => return,
-        };
-
-        let instance = match store.find_provider_instance(conv.model.provider_id.clone()).await {
-            Ok(Some(i)) => i,
-            _ => return,
-        };
-
-        let module = match registry.get(&instance.provider_type) {
-            Some(m) => m,
-            None => return,
-        };
-
-        let title_model = match module.cheapest_model() {
-            Some(m) => m.to_owned(),
-            None => return,
-        };
-
-        let config =
-            match module.get_config(conv.model.provider_id.clone()).await {
-                Ok(Some(mut c)) => {
-                    let work_dir = std::env::temp_dir()
-                        .join("ronna-lightspeed")
-                        .join("title-gen");
-                    let _ = std::fs::create_dir_all(&work_dir);
-                    c["work_dir"] =
-                        serde_json::Value::String(work_dir.to_string_lossy().into_owned());
-                    c
-                }
-                Ok(None) | Err(_) => return,
-            };
-
-        let mut summary = String::new();
-        for block in &blocks {
-            match block.block_type.as_str() {
-                "text" | "thinking" => {}
-                _ => continue,
-            }
-            let content = block.fields.get("content")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            if content.is_empty() {
-                continue;
-            }
-            let Some(role) = block.role else { continue };
-            let truncated: String = content.chars().take(500).collect();
-            summary.push_str(role.as_str());
-            summary.push_str(": ");
-            summary.push_str(&truncated);
-            summary.push_str("\n\n");
-        }
-
-        let title_blocks = vec![chat::Block {
-            id: 0,
-            role: Some(chat::Role::User),
-            block_type: "text".into(),
-            created_at: String::new(),
-            fields: {
-                let mut m = serde_json::Map::new();
-                m.insert("content".into(), serde_json::Value::String(format!(
-                    "Generate a concise title (3-7 words) for this conversation. \
-                     Return ONLY the title text, no quotes, no explanation.\n\n{summary}"
-                )));
-                m
-            },
-        }];
-
-        let stream_output = match module
-            .stream(llm::StreamContext {
-                config,
-                conversation_id: 0,
-                blocks: title_blocks,
-                model: title_model,
-                tools: vec![],
-            })
-            .await
-        {
-            Ok(o) => o,
-            Err(e) => {
-                tracing::warn!(conversation_id = self.id, error = %e, "title derivation failed");
-                return;
-            }
-        };
-
-        let mut title = String::new();
-        let mut events = stream_output.events;
-        while let Some(event) = events.next().await {
-            if let Ok(llm::types::StreamEvent::TextDelta { text }) = event {
-                title.push_str(&text);
-            }
-        }
-
-        let title = title.trim().trim_matches('"').trim();
-        if title.is_empty() {
-            return;
-        }
-
-        // Check volatile flag again — user may have set a title while streaming
-        if let Ok(Some(c)) = store.find_conversation(self.id).await {
-            if !c.title_volatile {
-                return;
-            }
-        }
-
-        let _ = store.update_conversation_title(self.id, title.to_owned(), false).await;
-        bus.send(BusEvent::TitleUpdated {
-            conversation_id: self.id,
-            title: title.to_owned(),
-        });
-        tracing::info!(conversation_id = self.id, title, "title derived");
-    }
-}
-
-impl PerConversationActor for TitleActor {
-    fn spawn(id: i64, app: tauri::AppHandle) -> tokio::sync::mpsc::UnboundedSender<BusEvent> {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        tokio::spawn(TitleActor { id, app, mailbox: rx }.run());
-        tx
-    }
-
-    handles![BlocksAppended, DraftPromoted, StreamDone];
-}
-
 // ─── Actor registration + Reactor ────────────────────────────────────────────
 
-register_actors![ConversationActor, TitleActor];
+register_actors![ConversationActor];
 
 /// Lattice reactor — the central reactive dispatcher.
 ///

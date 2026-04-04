@@ -6,6 +6,7 @@ mod code_executions;
 mod conversations;
 mod drafts;
 mod messages;
+mod metadata;
 mod migrations;
 mod models;
 mod projects;
@@ -391,13 +392,8 @@ mod tests {
 
         let convs = s.list_conversations().await.unwrap();
         assert_eq!(convs.len(), 2);
-        assert!(convs[0].title.is_none());
-        assert!(convs[0].title_volatile);
 
-        s.update_conversation_title(c1, "Test chat".into(), false).await.unwrap();
         let conv = s.find_conversation(c1).await.unwrap().unwrap();
-        assert_eq!(conv.title.as_deref(), Some("Test chat"));
-        assert!(!conv.title_volatile);
         assert_eq!(conv.model.external_id, "gpt-4");
 
         s.delete_conversation(c1).await.unwrap();
