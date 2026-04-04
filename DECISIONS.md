@@ -649,36 +649,37 @@ The scheduler detects unanswered blocks. It doesn't "start a turn." It tells the
 Each provider module exposes a `bind()` method that returns a channel pair:
 
 ```rust
-fn bind(&self, conv_id: i64, config: Value)
-    -> (mpsc::UnboundedSender<ProviderRequest>, mpsc::UnboundedReceiver<ProviderEvent>);
+fn bind(&self, conversation_id: i64, config: Value)
+    -> (ProviderTx, ProviderRx);
 ```
 
-The ConversationActor holds the sender + receiver. The provider spawns whatever it needs internally — for HTTP providers, a simple loop; for Claude Code, the existing subprocess actor.
+The ConversationActor holds the sender + receiver (lazy bind on first blocks-ready signal). The provider spawns whatever it needs internally — for HTTP providers, a `run_http_bind_loop`; for Claude Code, a flat `run_bind_loop` managing the subprocess.
+
+### Model Selection
+
+`ProviderRequest::Stream` carries a `ModelSelector`:
+
+```rust
+pub enum ModelSelector {
+    Specific(String),  // use this exact model
+    Lightweight,       // provider picks its cheapest model internally
+}
+```
+
+The conversation actor sends `Specific(conv.model.external_id)`. The metadata actor sends `Lightweight`. Each provider resolves `Lightweight` to its own cheap model (Haiku for Anthropic, GPT-5 Nano for OpenAI, etc.) — the caller never knows or cares which model that maps to.
 
 ### Event Ingestion
 
-A reactive event ingestion loop reacts to provider events:
+A per-conversation ingestion reader spawns alongside the bind. It reads `ProviderResponse`s from the channel, persists streaming blocks to DB, and bridges status/completion signals to the `EventBus`.
 
-- `TextDelta` → persist streaming block
-- `ToolUseEnd` → persist tool call block
-- `MessageEnd` → persist final block, emit `StreamDone` on the frontend bus
+### What Was Eliminated
 
-This replaces the 300+ line imperative `run_chat_stream_inner` with a reactive event handler.
-
-### What This Eliminates
-
-- `ProviderModule::stream()` returning `StreamOutput` — replaced by `bind()` channel pair
-- `ProviderModule::interrupt()` method — replaced by `ProviderRequest::Interrupt` through the channel
-- `run_chat_stream_inner` imperative stream consumption — replaced by reactive event ingestion
-- Turn IDs, turn lifecycle, TurnComplete — none of these exist
-- Completion watchers mapping JoinHandle results — gone
-
-### What Stays
-
-- `EventBus` (frontend + reactor bus) — untouched
-- `BusEvent` variants — untouched
-- Block persistence operations — same, just driven by events instead of imperative loop
-- CC actor's internal subprocess management — same lifecycle, different input channel
+- `ProviderModule::stream()` — replaced by `bind()` channel pair (legacy kept for reference)
+- `ProviderBus` broadcast — replaced by direct channels
+- `provider_actor.rs` — dissolved into the ConversationActor's lazy bind
+- `ProviderEvent` enum — replaced by `ProviderResponse`
+- `cheapest_model()` on the trait — replaced by `ModelSelector::Lightweight`
+- `TitleActor` — replaced by metadata architecture
 
 ## IPC Command Pattern
 

@@ -52,29 +52,13 @@ Cross-reference of DECISIONS.md against the actual codebase. Each entry states t
 
 **Resolution:** v7 migration drops the index first, then both columns. Tests pass. Commit `e49af03`.
 
+### 5. TitleActor replaced by metadata actor
+
+**Resolution:** TitleActor removed entirely. Replaced by metadata architecture: policy watcher (inserts `title_request`) + fulfillment actor (scheduler → Notify → lazy bind → ingestion reader → writes `title_response`). Same blocks → provider → events → blocks cycle as conversations. `ModelSelector::Lightweight` replaces `cheapest_model()` — providers resolve internally. Title/title_volatile columns dropped from conversations; titles live in metadata table. Commit `018d597`.
+
 ---
 
 ## Remaining
-
-### 5. TitleActor bypasses provider bus
-
-**Decision (DECISIONS.md — Metadata Architecture):** Title derivation is handled by the metadata actor — same blocks → provider → events → blocks cycle as conversation content, running in parallel with its own `bind()` to a provider. The `TitleActor` as a separate concern dissolves entirely.
-
-**Code:** `TitleActor::derive_title()` (`turns.rs:533`) calls `module.stream()` directly with a fabricated block set, manually consumes the `EventStream`, and collects text. It bypasses the provider bus, the provider actor, the ingestion pipeline, and the conversation actor model.
-
-```rust
-let stream_output = match module
-    .stream(llm::StreamContext {
-        config,
-        conversation_id: 0,
-        blocks: title_blocks,
-        model: title_model,
-        tools: vec![],
-    })
-    .await
-```
-
-**Resolution:** When `bind()` (item 4) and the metadata actor are implemented, the `TitleActor` is replaced by the metadata actor's watcher pair. Title derivation becomes a `title_request` / `title_response` metadata block flow.
 
 ### 6. `create_conversation` and `fork_conversation` return data from mutations
 
