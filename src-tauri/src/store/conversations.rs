@@ -13,14 +13,17 @@ impl Store {
         external_id: String,
         display_name: String,
         vendor: String,
-    ) -> Result<i64, StoreError> {
+    ) -> Result<Conversation, StoreError> {
         self.run(move |conn| {
             let model_id = resolve_model(conn, &provider_id, &external_id, &display_name, &vendor)?;
             conn.execute(
                 "INSERT INTO conversations (model_id) VALUES (?1)",
                 [model_id],
             )?;
-            Ok(conn.last_insert_rowid())
+            let id = conn.last_insert_rowid();
+            conn.prepare(CONVERSATION_SELECT)?
+                .query_row([id], row_to_conversation)
+                .map_err(Into::into)
         }).await
     }
 
@@ -91,7 +94,7 @@ impl Store {
         override_display_name: Option<String>,
         override_vendor: Option<String>,
         override_search_provider_key: Option<String>,
-    ) -> Result<i64, StoreError> {
+    ) -> Result<Conversation, StoreError> {
         self.run(move |conn| {
             let fork_model_id = match (&override_provider_id, &override_external_id) {
                 (Some(pid), Some(eid)) => {
@@ -142,7 +145,10 @@ impl Store {
             )?;
 
             tx.commit()?;
-            Ok(fork_id)
+
+            conn.prepare(CONVERSATION_SELECT)?
+                .query_row([fork_id], row_to_conversation)
+                .map_err(Into::into)
         }).await
     }
 
@@ -189,19 +195,35 @@ const CONVERSATION_SELECT_BASE: &str =
     "SELECT c.id, c.parent_id, c.created_at,
             m.id, m.external_id, m.display_name, m.vendor, m.provider_id,
             COALESCE(p.name, m.provider_id),
-            c.search_provider_key
+            c.search_provider_key,
+            latest_title.content
      FROM conversations c
      JOIN models m ON m.id = c.model_id
-     LEFT JOIN provider_instances p ON p.id = m.provider_id";
+     LEFT JOIN provider_instances p ON p.id = m.provider_id
+     LEFT JOIN metadata latest_title
+       ON latest_title.conversation_id = c.id
+      AND latest_title.meta_type = 'title_response'
+      AND latest_title.id = (
+          SELECT MAX(mt.id) FROM metadata mt
+          WHERE mt.conversation_id = c.id AND mt.meta_type = 'title_response'
+      )";
 
 const CONVERSATION_SELECT: &str =
     "SELECT c.id, c.parent_id, c.created_at,
             m.id, m.external_id, m.display_name, m.vendor, m.provider_id,
             COALESCE(p.name, m.provider_id),
-            c.search_provider_key
+            c.search_provider_key,
+            latest_title.content
      FROM conversations c
      JOIN models m ON m.id = c.model_id
      LEFT JOIN provider_instances p ON p.id = m.provider_id
+     LEFT JOIN metadata latest_title
+       ON latest_title.conversation_id = c.id
+      AND latest_title.meta_type = 'title_response'
+      AND latest_title.id = (
+          SELECT MAX(mt.id) FROM metadata mt
+          WHERE mt.conversation_id = c.id AND mt.meta_type = 'title_response'
+      )
      WHERE c.id = ?1";
 
 fn row_to_conversation(row: &rusqlite::Row<'_>) -> rusqlite::Result<Conversation> {
@@ -209,6 +231,7 @@ fn row_to_conversation(row: &rusqlite::Row<'_>) -> rusqlite::Result<Conversation
         id: row.get(0)?,
         parent_id: row.get(1)?,
         created_at: row.get(2)?,
+        title: row.get(10)?,
         model: ConversationModel {
             id: row.get(3)?,
             external_id: row.get(4)?,

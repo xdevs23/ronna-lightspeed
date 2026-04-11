@@ -166,7 +166,6 @@ export interface Conversation {
   id: number
   parent_id: number | null
   title: string | null
-  title_volatile: boolean
   model: ConversationModel
   search_provider_key: string | null
   created_at: string

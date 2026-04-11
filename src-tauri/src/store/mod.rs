@@ -298,7 +298,7 @@ mod tests {
     }
 
     async fn make_conv(s: &Store, provider_id: &str, model: &str) -> i64 {
-        s.create_conversation(provider_id.into(), model.into(), model.into(), "".into()).await.unwrap()
+        s.create_conversation(provider_id.into(), model.into(), model.into(), "".into()).await.unwrap().id
     }
 
     #[tokio::test]
@@ -474,11 +474,10 @@ mod tests {
         let b2 = s.insert_text_block(c1, Role::Assistant, "hi".into()).await.unwrap();
         s.insert_text_block(c1, Role::User, "how are you".into()).await.unwrap();
 
-        let c2 = s.fork_conversation(c1, b2, None, None, None, None, None).await.unwrap();
-        let fork = s.find_conversation(c2).await.unwrap().unwrap();
+        let fork = s.fork_conversation(c1, b2, None, None, None, None, None).await.unwrap();
         assert_eq!(fork.parent_id, Some(c1));
 
-        let fork_blocks = s.list_blocks(c2).await.unwrap();
+        let fork_blocks = s.list_blocks(fork.id).await.unwrap();
         assert_eq!(fork_blocks.len(), 2);
         assert_eq!(fork_blocks[0].id, b1);
         assert_eq!(fork_blocks[1].id, b2);

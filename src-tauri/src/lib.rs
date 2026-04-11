@@ -513,21 +513,17 @@ async fn create_conversation(
     vendor: String,
     store: tauri::State<'_, Store>,
 ) -> Result<Conversation, String> {
-    let id = store
+    let conv = store
         .create_conversation(provider_id, external_id, display_name, vendor)
         .await
         .map_err(|e| e.to_string())?;
 
     store
-        .insert_system_prompt(id, SYSTEM_PROMPT.into())
+        .insert_system_prompt(conv.id, SYSTEM_PROMPT.into())
         .await
         .map_err(|e| e.to_string())?;
 
-    store
-        .find_conversation(id)
-        .await
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| "conversation not found after creation".into())
+    Ok(conv)
 }
 
 #[tauri::command]
@@ -588,7 +584,7 @@ async fn fork_conversation(
     search_provider_key: Option<String>,
     store: tauri::State<'_, Store>,
 ) -> Result<Conversation, String> {
-    let fork_id = store
+    store
         .fork_conversation(
             conversation_id,
             block_id,
@@ -599,13 +595,7 @@ async fn fork_conversation(
             search_provider_key,
         )
         .await
-        .map_err(|e| e.to_string())?;
-
-    store
-        .find_conversation(fork_id)
-        .await
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| "forked conversation not found after creation".into())
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
