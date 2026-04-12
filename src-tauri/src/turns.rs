@@ -797,3 +797,97 @@ pub(crate) fn append_user_message(
     });
     Ok(())
 }
+
+/// IPC: fork a conversation at a block and send content to the fork.
+///
+/// The block_id is the block to re-do from. The backend resolves the fork
+/// point (the block immediately before it), forks the conversation, extracts
+/// source text from the target block's role-contiguous group (or uses the
+/// content override), and emits BlocksAppended + ConversationCreated.
+///
+/// If `new_thread` is true, creates a fresh conversation instead of forking,
+/// inheriting the source conversation's search provider and model.
+#[tauri::command]
+pub(crate) async fn fork_and_send(
+    conversation_id: i64,
+    block_id: i64,
+    content: Option<String>,
+    new_thread: Option<bool>,
+    provider_id: Option<String>,
+    external_id: Option<String>,
+    display_name: Option<String>,
+    vendor: Option<String>,
+    store: tauri::State<'_, Store>,
+    bus: tauri::State<'_, std::sync::Arc<EventBus>>,
+) -> Result<(), String> {
+    let blocks = store.list_blocks(conversation_id).await.map_err(|e| e.to_string())?;
+
+    let idx = blocks.iter().position(|b| b.id == block_id)
+        .ok_or_else(|| format!("block {block_id} not found in conversation {conversation_id}"))?;
+
+    let source_text = content.unwrap_or_else(|| {
+        let target_role = blocks[idx].role;
+        let group: Vec<&crate::chat::Block> = blocks[idx..]
+            .iter()
+            .take_while(|b| b.role == target_role)
+            .collect();
+        crate::chat::text_content(
+            &group.into_iter().cloned().collect::<Vec<_>>(),
+        )
+    });
+
+    let new_thread = new_thread.unwrap_or(false);
+
+    let fork_id = if new_thread || idx == 0 {
+        let source = store.find_conversation(conversation_id).await
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("conversation {conversation_id} not found"))?;
+
+        let (pid, eid, dn, v) = match (&provider_id, &external_id) {
+            (Some(p), Some(e)) => (
+                p.clone(),
+                e.clone(),
+                display_name.unwrap_or_else(|| e.clone()),
+                vendor.unwrap_or_default(),
+            ),
+            _ => (
+                source.model.provider_id,
+                source.model.external_id,
+                source.model.display_name,
+                source.model.vendor,
+            ),
+        };
+
+        let id = store.create_conversation(pid, eid, dn, v).await
+            .map_err(|e| e.to_string())?;
+
+        store.insert_system_prompt(id, crate::chat::SYSTEM_PROMPT.into()).await
+            .map_err(|e| e.to_string())?;
+
+        if let Some(key) = &source.search_provider_key {
+            store.set_conversation_search_provider(id, Some(key.clone())).await
+                .map_err(|e| e.to_string())?;
+        }
+
+        id
+    } else {
+        let fork_point_id = blocks[idx - 1].id;
+        store.fork_conversation(
+            conversation_id,
+            fork_point_id,
+            provider_id,
+            external_id,
+            display_name,
+            vendor,
+            None,
+        ).await.map_err(|e| e.to_string())?
+    };
+
+    bus.send(BusEvent::ConversationCreated { conversation_id: fork_id });
+    bus.send(BusEvent::BlocksAppended {
+        conversation_id: fork_id,
+        blocks: vec![InputBlock::Text { content: source_text }],
+    });
+
+    Ok(())
+}

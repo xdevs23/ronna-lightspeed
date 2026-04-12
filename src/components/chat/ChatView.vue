@@ -196,9 +196,9 @@ function cancelEdit() {
   editingBlockId.value = null
 }
 
-function onEditSubmit(blockId: number, newContent: string, background: boolean) {
+function onEditSubmit(blockId: number, newContent: string) {
   editingBlockId.value = null
-  chat.editAndFork(blockId, newContent, { background })
+  chat.editAndFork(blockId, newContent)
 }
 
 function toggleForkMenu(blockId: number) {
@@ -206,16 +206,16 @@ function toggleForkMenu(blockId: number) {
   editingBlockId.value = null
 }
 
-function onForkDuplicate(blockId: number, opts: { background?: boolean }) {
-  chat.forkDuplicate(blockId, opts)
+function onForkDuplicate(blockId: number) {
+  chat.forkDuplicate(blockId)
 }
 
-function onForkSwitchModel(blockId: number, entry: ModelEntry, opts: { background?: boolean }) {
-  chat.forkSwitchModel(blockId, entry, opts)
+function onForkSwitchModel(blockId: number, entry: ModelEntry) {
+  chat.forkSwitchModel(blockId, entry)
 }
 
-function onForkNewThread(blockId: number, opts: { background?: boolean }) {
-  chat.forkNewThread(blockId, opts)
+function onForkNewThread(blockId: number) {
+  chat.forkNewThread(blockId)
 }
 
 function findToolCall(toolCallId: string) {
@@ -317,7 +317,7 @@ function hasToolCall(toolCallId: string): boolean {
             <InlineEdit
               v-if="editingBlockId !== null && group.blocks.some(b => b.id === editingBlockId)"
               :content="groupText(group.blocks)"
-              @submit="(text, bg) => onEditSubmit(groupAnchor(group.blocks), text, bg)"
+              @submit="(text) => onEditSubmit(groupAnchor(group.blocks), text)"
               @cancel="cancelEdit"
             />
 
@@ -350,9 +350,9 @@ function hasToolCall(toolCallId: string): boolean {
                   :open="forkMenuBlockId === groupAnchor(group.blocks)"
                   :current-model="chat.activeConversation?.model"
                   @close="forkMenuBlockId = null"
-                  @duplicate="(opts) => onForkDuplicate(groupAnchor(group.blocks), opts)"
-                  @switch-model="(entry, opts) => onForkSwitchModel(groupAnchor(group.blocks), entry, opts)"
-                  @new-thread="(opts) => onForkNewThread(groupAnchor(group.blocks), opts)"
+                  @duplicate="onForkDuplicate(groupAnchor(group.blocks))"
+                  @switch-model="(entry) => onForkSwitchModel(groupAnchor(group.blocks), entry)"
+                  @new-thread="onForkNewThread(groupAnchor(group.blocks))"
                 />
               </div>
             </div>

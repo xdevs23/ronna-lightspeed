@@ -1,7 +1,7 @@
 import { defineStore } from 'pinia'
 import { ref, computed, shallowReactive } from 'vue'
-import type { Conversation, Block, BlockGroup, StreamStatus, BranchPoint, ForkOpts, ModelEntry, BusEvent, InputBlock } from '@/lib/types'
-import { textContent, groupBlocks } from '@/lib/types'
+import type { Conversation, Block, BlockGroup, StreamStatus, BranchPoint, ModelEntry, BusEvent, InputBlock } from '@/lib/types'
+import { groupBlocks } from '@/lib/types'
 import * as tauri from '@/lib/tauri'
 import { useLazyLoad } from '@/composables/useLazyLoad'
 import { useModelCatalog } from '@/stores/models'
@@ -110,11 +110,7 @@ export const useChatStore = defineStore('chat', () => {
   }
 
   async function create(entry: ModelEntry) {
-    const conv = await tauri.createConversation(entry)
-    conversations.value = [conv, ...conversations.value]
-    activeConversationId.value = conv.id
-    blockCache.set(conv.id, [])
-    return conv
+    await tauri.createConversation(entry)
   }
 
   async function remove(conversationId: number) {
@@ -125,18 +121,6 @@ export const useChatStore = defineStore('chat', () => {
     if (activeConversationId.value === conversationId) {
       activeConversationId.value = conversations.value[0]?.id ?? null
     }
-  }
-
-  async function fork(blockId: number) {
-    const convId = activeConversationId.value
-    if (!convId) return null
-
-    const forked = await tauri.forkConversation(convId, blockId)
-    conversations.value = [forked, ...conversations.value]
-    activeConversationId.value = forked.id
-
-    blockCache.set(forked.id, await tauri.listBlocks(forked.id))
-    return forked
   }
 
   // Promotes an already-saved draft to user blocks and starts the turn loop.
@@ -172,82 +156,37 @@ export const useChatStore = defineStore('chat', () => {
 
   // --- Fork operations ---
 
-  async function forkAndSend({
-    blockId,
-    content,
-    model,
-    newThread,
-    opts = {},
-  }: {
-    blockId: number
-    content?: string
-    model?: ModelEntry
-    newThread?: boolean
-    opts?: ForkOpts
-  }) {
+  function editAndFork(blockId: number, newContent: string) {
     const convId = activeConversationId.value
     if (!convId) return
-
-    const blocks = blockCache.get(convId) ?? []
-    const idx = blocks.findIndex((b) => b.id === blockId)
-    if (idx < 0) return
-
-    // Find the last block before this one to fork from
-    const parentBlock = !newThread && idx > 0 ? blocks[idx - 1] : null
-
-    const sourceSearchKey = activeConversation.value?.search_provider_key ?? null
-
-    const forked = parentBlock
-      ? await tauri.forkConversation(convId, parentBlock.id, model)
-      : await tauri.createConversation(model ?? { ...activeConversation.value!.model })
-
-    // forkConversation copies search_provider_key in the DB; createConversation does not
-    if (!parentBlock && sourceSearchKey) {
-      await tauri.setConversationSearchProvider(forked.id, sourceSearchKey)
-      forked.search_provider_key = sourceSearchKey
-    }
-
-    conversations.value = [forked, ...conversations.value]
-
-    if (!opts.background) {
-      activeConversationId.value = forked.id
-      blockCache.set(forked.id, await tauri.listBlocks(forked.id))
-    }
-
-    // Extract text from the target block's group
-    const group = activeGroups.value.find(g => g.blocks.some(b => b.id === blockId))
-    const sourceText = content ?? textContent(group?.blocks ?? [blocks[idx]!])
-    send([{ type: 'text', content: sourceText }], forked.id)
+    tauri.forkAndSend({ conversationId: convId, blockId, content: newContent })
   }
 
-  async function editAndFork(blockId: number, newContent: string, opts: ForkOpts = {}) {
-    return forkAndSend({ blockId, content: newContent, opts })
-  }
-
-  async function forkDuplicate(blockId: number, opts: ForkOpts = {}) {
-    return forkAndSend({ blockId, opts })
-  }
-
-  async function forkSwitchModel(blockId: number, entry: ModelEntry, opts: ForkOpts = {}) {
-    return forkAndSend({ blockId, model: entry, opts })
-  }
-
-  async function forkSwitchSearchProvider(searchProviderKey: string | null) {
+  function forkDuplicate(blockId: number) {
     const convId = activeConversationId.value
     if (!convId) return
+    tauri.forkAndSend({ conversationId: convId, blockId })
+  }
 
+  function forkSwitchModel(blockId: number, entry: ModelEntry) {
+    const convId = activeConversationId.value
+    if (!convId) return
+    tauri.forkAndSend({ conversationId: convId, blockId, entry })
+  }
+
+  function forkSwitchSearchProvider(searchProviderKey: string | null) {
+    const convId = activeConversationId.value
+    if (!convId) return
     const blocks = blockCache.get(convId) ?? []
     const lastBlock = blocks[blocks.length - 1]
     if (!lastBlock) return
-
-    const forked = await tauri.forkConversation(convId, lastBlock.id, undefined, searchProviderKey)
-    conversations.value = [forked, ...conversations.value]
-    activeConversationId.value = forked.id
-    blockCache.set(forked.id, await tauri.listBlocks(forked.id))
+    tauri.forkConversation(convId, lastBlock.id, undefined, searchProviderKey)
   }
 
-  async function forkNewThread(blockId: number, opts: ForkOpts = {}) {
-    return forkAndSend({ blockId, newThread: true, opts })
+  function forkNewThread(blockId: number) {
+    const convId = activeConversationId.value
+    if (!convId) return
+    tauri.forkAndSend({ conversationId: convId, blockId, newThread: true })
   }
 
   async function unlinkFromParent(convId: number) {
@@ -277,6 +216,17 @@ export const useChatStore = defineStore('chat', () => {
 
   function handleBusEvent(event: BusEvent) {
     switch (event.type) {
+      case 'conversation_created': {
+        const convId = event.conversation_id
+        tauri.listConversations().then((list) => {
+          conversations.value = list
+          activeConversationId.value = convId
+          tauri.listBlocks(convId).then((blocks) => blockCache.set(convId, blocks))
+          loadBranchPoints(convId)
+        })
+        break
+      }
+
       case 'title_updated': {
         conversations.value = conversations.value.map((c) =>
           c.id === event.conversation_id ? { ...c, title: event.title } : c,
@@ -353,7 +303,6 @@ export const useChatStore = defineStore('chat', () => {
     selectConversation,
     create,
     remove,
-    fork,
     submitDraft,
     send,
     loadBranchPoints,

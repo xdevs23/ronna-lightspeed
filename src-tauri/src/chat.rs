@@ -1,6 +1,10 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub const SYSTEM_PROMPT: &str = "\
+You are a helpful assistant inside Ronna Lightspeed, a desktop AI application. \
+Respond concisely and directly.";
+
 // --- Conversation ---
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -125,6 +129,9 @@ pub struct StreamUsage {
 #[derive(Debug, Clone, Serialize, strum::IntoStaticStr)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum BusEvent {
+    ConversationCreated {
+        conversation_id: i64,
+    },
     TitleUpdated {
         conversation_id: i64,
         title: String,
@@ -220,7 +227,8 @@ impl BusEvent {
     /// Extract the conversation_id for routing. Returns `None` for global events.
     pub fn conversation_id(&self) -> Option<i64> {
         match self {
-            Self::TitleUpdated { conversation_id, .. }
+            Self::ConversationCreated { conversation_id, .. }
+            | Self::TitleUpdated { conversation_id, .. }
             | Self::StreamStatus { conversation_id, .. }
             | Self::StreamDone { conversation_id, .. }
             | Self::StreamError { conversation_id, .. }

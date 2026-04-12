@@ -393,9 +393,9 @@ Watches the metadata table. Detects unanswered requests (a `title_request` witho
 - **Extensible.** New metadata types (summaries, tags, sentiment) are just new request/response block types. The watcher infrastructure already handles them.
 - **Frontend treats metadata like blocks.** The frontend queries metadata separately and renders it however it wants — sidebar titles, inline timeline markers ("title changed here"), etc.
 
-#### Volatile Title
+#### Title Display
 
-When a conversation has no title and no `title_request` yet, the frontend falls back to a **volatile title** derived from the first user block (truncated). This is a client-side placeholder — it renders immediately in the sidebar while the metadata actor works asynchronously to produce the real title.
+Titles are populated from the metadata table via a LEFT JOIN in the conversation SELECT queries. New conversations have `title: null` until the metadata actor derives a title — the frontend displays "New conversation" as a fallback. Live title updates arrive via the `TitleUpdated` bus event.
 
 ### Stop Reason and Turn Continuation
 
@@ -466,7 +466,7 @@ The DB is always consistent. WAL is append-only, so partial writes cannot corrup
 - `blocks` — primary conversational unit (id, role, block_type, created_at)
 - `conversation_blocks` — junction table enabling forking (block can belong to multiple conversations)
 - `block_text`, `block_quote`, `block_code`, `block_tool_call`, `block_tool_result`, `block_thinking` — type-specific content tables
-- `conversations` — with parent_id for forking, title_volatile flag, state, inactive_reason
+- `conversations` — with parent_id for forking, model_id, search_provider_key
 - `code_executions` — status derived from exit_code: IS NULL = pending, = 0 = success, > 0 = failed
 
 ---

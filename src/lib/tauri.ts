@@ -128,7 +128,7 @@ export const frequentModels = (limit: number, excludeIds: number[]) =>
 // --- Chat commands ---
 
 export const createConversation = (entry: ModelEntry) =>
-  invoke<Conversation>('create_conversation', {
+  invoke<void>('create_conversation', {
     providerId: entry.provider_id,
     externalId: entry.external_id,
     displayName: entry.display_name,
@@ -171,7 +171,7 @@ export const forkConversation = (
   entry?: ModelEntry,
   searchProviderKey?: string | null,
 ) =>
-  invoke<Conversation>('fork_conversation', {
+  invoke<void>('fork_conversation', {
     conversationId,
     blockId,
     providerId: entry?.provider_id ?? null,
@@ -181,6 +181,24 @@ export const forkConversation = (
     searchProviderKey: searchProviderKey !== undefined
       ? (searchProviderKey ?? '')  // null → empty string = clear
       : null,                      // undefined → null = inherit from source
+  })
+
+export const forkAndSend = (opts: {
+  conversationId: number
+  blockId: number
+  content?: string
+  newThread?: boolean
+  entry?: ModelEntry
+}) =>
+  invoke<void>('fork_and_send', {
+    conversationId: opts.conversationId,
+    blockId: opts.blockId,
+    content: opts.content ?? null,
+    newThread: opts.newThread ?? null,
+    providerId: opts.entry?.provider_id ?? null,
+    externalId: opts.entry?.external_id ?? null,
+    displayName: opts.entry?.display_name ?? null,
+    vendor: opts.entry?.vendor ?? null,
   })
 
 export const unlinkConversation = (conversationId: number) =>

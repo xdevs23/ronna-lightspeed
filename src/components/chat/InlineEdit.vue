@@ -10,7 +10,7 @@ const props = defineProps<{
 }>()
 
 const emit = defineEmits<{
-  submit: [newContent: string, background: boolean]
+  submit: [newContent: string]
   cancel: []
 }>()
 
@@ -32,7 +32,7 @@ function onKeydown(e: KeyboardEvent) {
 function submit() {
   const trimmed = text.value.trim()
   if (!trimmed) return
-  emit('submit', trimmed, shiftHeld.value)
+  emit('submit', trimmed)
 }
 
 onMounted(() => {

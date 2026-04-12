@@ -13,17 +13,14 @@ impl Store {
         external_id: String,
         display_name: String,
         vendor: String,
-    ) -> Result<Conversation, StoreError> {
+    ) -> Result<i64, StoreError> {
         self.run(move |conn| {
             let model_id = resolve_model(conn, &provider_id, &external_id, &display_name, &vendor)?;
             conn.execute(
                 "INSERT INTO conversations (model_id) VALUES (?1)",
                 [model_id],
             )?;
-            let id = conn.last_insert_rowid();
-            conn.prepare(CONVERSATION_SELECT)?
-                .query_row([id], row_to_conversation)
-                .map_err(Into::into)
+            Ok(conn.last_insert_rowid())
         }).await
     }
 
@@ -94,7 +91,7 @@ impl Store {
         override_display_name: Option<String>,
         override_vendor: Option<String>,
         override_search_provider_key: Option<String>,
-    ) -> Result<Conversation, StoreError> {
+    ) -> Result<i64, StoreError> {
         self.run(move |conn| {
             let fork_model_id = match (&override_provider_id, &override_external_id) {
                 (Some(pid), Some(eid)) => {
@@ -145,10 +142,7 @@ impl Store {
             )?;
 
             tx.commit()?;
-
-            conn.prepare(CONVERSATION_SELECT)?
-                .query_row([fork_id], row_to_conversation)
-                .map_err(Into::into)
+            Ok(fork_id)
         }).await
     }
 

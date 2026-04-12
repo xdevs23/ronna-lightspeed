@@ -501,10 +501,6 @@ async fn set_conversation_search_provider(
         .map_err(|e| e.to_string())
 }
 
-const SYSTEM_PROMPT: &str = "\
-You are a helpful assistant inside Ronna Lightspeed, a desktop AI application. \
-Respond concisely and directly.";
-
 #[tauri::command]
 async fn create_conversation(
     provider_id: String,
@@ -512,18 +508,20 @@ async fn create_conversation(
     display_name: String,
     vendor: String,
     store: tauri::State<'_, Store>,
-) -> Result<Conversation, String> {
-    let conv = store
+    bus: tauri::State<'_, std::sync::Arc<turns::EventBus>>,
+) -> Result<(), String> {
+    let id = store
         .create_conversation(provider_id, external_id, display_name, vendor)
         .await
         .map_err(|e| e.to_string())?;
 
     store
-        .insert_system_prompt(conv.id, SYSTEM_PROMPT.into())
+        .insert_system_prompt(id, chat::SYSTEM_PROMPT.into())
         .await
         .map_err(|e| e.to_string())?;
 
-    Ok(conv)
+    bus.send(chat::BusEvent::ConversationCreated { conversation_id: id });
+    Ok(())
 }
 
 #[tauri::command]
@@ -583,8 +581,9 @@ async fn fork_conversation(
     vendor: Option<String>,
     search_provider_key: Option<String>,
     store: tauri::State<'_, Store>,
-) -> Result<Conversation, String> {
-    store
+    bus: tauri::State<'_, std::sync::Arc<turns::EventBus>>,
+) -> Result<(), String> {
+    let fork_id = store
         .fork_conversation(
             conversation_id,
             block_id,
@@ -595,7 +594,10 @@ async fn fork_conversation(
             search_provider_key,
         )
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+
+    bus.send(chat::BusEvent::ConversationCreated { conversation_id: fork_id });
+    Ok(())
 }
 
 #[tauri::command]
@@ -837,6 +839,7 @@ pub fn run() {
             find_block,
             turns::promote_draft,
             turns::append_user_message,
+            turns::fork_and_send,
             save_draft,
             load_draft,
             fork_conversation,

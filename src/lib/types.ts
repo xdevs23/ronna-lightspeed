@@ -251,6 +251,7 @@ export interface StreamStatus {
 }
 
 export type BusEvent = { seq: number; ts: number } & (
+  | { type: 'conversation_created'; conversation_id: number }
   | { type: 'title_updated'; conversation_id: number; title: string }
   // Streaming plane (ephemeral, not persisted)
   | { type: 'stream_status'; conversation_id: number; label: string; subtitle: string | null }
@@ -275,10 +276,6 @@ export type BusEvent = { seq: number; ts: number } & (
 export interface BranchPoint {
   block_id: number
   branch_count: number
-}
-
-export interface ForkOpts {
-  background?: boolean
 }
 
 // --- Input blocks (frontend → backend) ---

@@ -1,8 +1,7 @@
 <script setup lang="ts">
 import { ref, onMounted, onBeforeUnmount } from 'vue'
 import { Copy, RefreshCw, Plus, ChevronLeft } from 'lucide-vue-next'
-import type { ForkOpts, ModelEntry } from '@/lib/types'
-import { useShiftKey } from '@/composables/useShiftKey'
+import type { ModelEntry } from '@/lib/types'
 import { useDismiss } from '@/composables/useDismiss'
 import ModelPicker from './ModelPicker.vue'
 import ActionButton from '@/components/shared/ActionButton.vue'
@@ -15,28 +14,23 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   close: []
-  duplicate: [opts: ForkOpts]
-  switchModel: [entry: ModelEntry, opts: ForkOpts]
-  newThread: [opts: ForkOpts]
+  duplicate: []
+  switchModel: [entry: ModelEntry]
+  newThread: []
 }>()
 
 const showModelPicker = ref(false)
 const menuEl = ref<HTMLElement>()
-const shiftHeld = useShiftKey()
 
 useDismiss(menuEl, () => { showModelPicker.value = false; emit('close') }, { escape: false })
 
-function forkOpts(): ForkOpts {
-  return { background: shiftHeld.value }
-}
-
 function onDuplicate() {
-  emit('duplicate', forkOpts())
+  emit('duplicate')
   emit('close')
 }
 
 function onNewThread() {
-  emit('newThread', forkOpts())
+  emit('newThread')
   emit('close')
 }
 
@@ -45,7 +39,7 @@ function onSelectModel() {
 }
 
 function onModelSelect(entry: ModelEntry) {
-  emit('switchModel', entry, forkOpts())
+  emit('switchModel', entry)
   showModelPicker.value = false
   emit('close')
 }
@@ -112,9 +106,6 @@ onBeforeUnmount(() => {
           </div>
         </ActionButton>
 
-        <div v-if="shiftHeld" class="px-3 pt-1">
-          <span class="text-[10px] text-accent font-medium">Shift held — fork in background</span>
-        </div>
       </div>
 
       <!-- Model picker sub-view -->

@@ -56,27 +56,12 @@ Cross-reference of DECISIONS.md against the actual codebase. Each entry states t
 
 **Resolution:** TitleActor removed entirely. Replaced by metadata architecture: policy watcher (inserts `title_request`) + fulfillment actor (scheduler → Notify → lazy bind → ingestion reader → writes `title_response`). Same blocks → provider → events → blocks cycle as conversations. `ModelSelector::Lightweight` replaces `cheapest_model()` — providers resolve internally. Title/title_volatile columns dropped from conversations; titles live in metadata table. Commit `018d597`.
 
+### 6. `create_conversation` and `fork_conversation` return data from mutations
+
+**Resolution:** Both commands now return `Result<(), String>` and emit `ConversationCreated { conversation_id }` on the bus. Frontend orchestration (parent block resolution, text extraction, search key copying, conversation list mutation) moved to a new `fork_and_send` backend command. Frontend fork operations are single fire-and-forget calls. The `conversation_created` bus event handler refetches the conversation list and activates the new conversation. `ForkOpts` / background fork feature removed (frontend concern that leaked into the mutation path). Commit `TODO`.
+
 ---
 
 ## Remaining
 
-### 6. `create_conversation` and `fork_conversation` return data from mutations
-
-**Decision (DECISIONS.md — IPC Command Pattern, line 679):**
-
-> **Commands never return data from mutations.** The caller gets Ok/Err. Data is fetched separately via query commands, triggered by the bus notification.
-
-**Decision (DECISIONS.md — IPC Command Pattern, line 687):**
-
-> Side effects are reactive. [...] Notifications chain.
-
-**Code:** `create_conversation` (`lib.rs:526`) writes to DB then returns the full `Conversation` object. `fork_conversation` (`lib.rs:598`) does the same. Neither emits a bus event.
-
-```rust
-async fn create_conversation(...) -> Result<Conversation, String> {
-    let id = store.create_conversation(...).await.map_err(|e| e.to_string())?;
-    store.insert_system_prompt(id, SYSTEM_PROMPT.into()).await.map_err(|e| e.to_string())?;
-    store.find_conversation(id).await.map_err(|e| e.to_string())?
-        .ok_or_else(|| "conversation not found after creation".into())
-}
-```
+(none)
