@@ -4,13 +4,14 @@ import { Check, X } from 'lucide-vue-next'
 import { useShiftKey } from '@/composables/useShiftKey'
 import { useAutoResize } from '@/composables/useAutoResize'
 import ActionButton from '@/components/shared/ActionButton.vue'
+import type { InputBlock } from '@/lib/types'
 
 const props = defineProps<{
   content: string
 }>()
 
 const emit = defineEmits<{
-  submit: [newContent: string]
+  submit: [blocks: InputBlock[]]
   cancel: []
 }>()
 
@@ -32,7 +33,7 @@ function onKeydown(e: KeyboardEvent) {
 function submit() {
   const trimmed = text.value.trim()
   if (!trimmed) return
-  emit('submit', trimmed)
+  emit('submit', [{ type: 'text', content: trimmed }])
 }
 
 onMounted(() => {

@@ -4,7 +4,7 @@ import { useChatStore } from '@/stores/chat'
 import { useSettingsStore } from '@/stores/settings'
 import { useModelCatalog } from '@/stores/models'
 import { renderMarkdown } from '@/lib/markdown'
-import type { Block, ModelEntry } from '@/lib/types'
+import type { Block, ModelEntry, InputBlock } from '@/lib/types'
 import { textContent } from '@/lib/types'
 import { fromDraftBlocks } from '@/lib/composerBlocks'
 import * as tauri from '@/lib/tauri'
@@ -196,9 +196,9 @@ function cancelEdit() {
   editingBlockId.value = null
 }
 
-function onEditSubmit(blockId: number, newContent: string) {
+function onEditSubmit(blockId: number, blocks: InputBlock[]) {
   editingBlockId.value = null
-  chat.editAndFork(blockId, newContent)
+  chat.editAndFork(blockId, blocks)
 }
 
 function toggleForkMenu(blockId: number) {
@@ -317,7 +317,7 @@ function hasToolCall(toolCallId: string): boolean {
             <InlineEdit
               v-if="editingBlockId !== null && group.blocks.some(b => b.id === editingBlockId)"
               :content="groupText(group.blocks)"
-              @submit="(text) => onEditSubmit(groupAnchor(group.blocks), text)"
+              @submit="(blocks) => onEditSubmit(groupAnchor(group.blocks), blocks)"
               @cancel="cancelEdit"
             />
 

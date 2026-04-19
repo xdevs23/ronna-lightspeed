@@ -269,6 +269,7 @@ export type BusEvent = { seq: number; ts: number } & (
   // State plane (backend state → frontend)
   | { type: 'conversation_state'; conversation_id: number; latched: boolean; work_due: boolean }
   // Settings plane (global notifications)
+  | { type: 'conversations_changed' }
   | { type: 'providers_changed' }
   | { type: 'search_providers_changed' }
 )

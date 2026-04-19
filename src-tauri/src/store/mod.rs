@@ -1,9 +1,11 @@
 pub mod attachments;
 mod activities;
 mod agent_kv;
+mod block_cloner;
+mod block_content;
 mod blocks;
 mod code_executions;
-mod conversations;
+pub mod conversations;
 mod drafts;
 mod messages;
 mod metadata;
@@ -484,6 +486,94 @@ mod tests {
         assert_eq!(fork_blocks[1].id, b2);
 
         assert_eq!(s.list_blocks(c1).await.unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn fork_continuation_rerun_shares_group_via_junction() {
+        use crate::store::conversations::{Continuation, ModelOverride};
+        let s = store();
+        let c1 = make_conv(&s, "p1", "model").await;
+
+        let b1 = s.insert_text_block(c1, Role::User, "hi".into()).await.unwrap();
+        let b2 = s.insert_text_block(c1, Role::Assistant, "hello".into()).await.unwrap();
+        let b3 = s.insert_user_blocks(c1, vec![
+            InputBlock::Text { content: "a".into() },
+            InputBlock::Text { content: "b".into() },
+        ]).await.unwrap();
+        let (u_a, u_b) = (b3[0], b3[1]);
+
+        let c2 = s.fork_continuation(c1, u_a, Continuation::Rerun, ModelOverride::default())
+            .await.unwrap();
+
+        let fork_blocks = s.list_blocks(c2).await.unwrap();
+        let fork_ids: Vec<i64> = fork_blocks.iter().map(|b| b.id).collect();
+        assert_eq!(fork_ids, vec![b1, b2, u_a, u_b], "rerun shares entire group via junction");
+    }
+
+    #[tokio::test]
+    async fn fork_continuation_edit_replaces_group() {
+        use crate::store::conversations::{Continuation, ModelOverride};
+        let s = store();
+        let c1 = make_conv(&s, "p1", "model").await;
+
+        let b1 = s.insert_text_block(c1, Role::User, "hi".into()).await.unwrap();
+        let b2 = s.insert_text_block(c1, Role::Assistant, "hello".into()).await.unwrap();
+        let b3 = s.insert_user_blocks(c1, vec![
+            InputBlock::Text { content: "original".into() },
+        ]).await.unwrap();
+
+        let c2 = s.fork_continuation(
+            c1,
+            b3[0],
+            Continuation::Edit(vec![InputBlock::Text { content: "edited".into() }]),
+            ModelOverride::default(),
+        ).await.unwrap();
+
+        let fork_blocks = s.list_blocks(c2).await.unwrap();
+        assert_eq!(fork_blocks.len(), 3);
+        assert_eq!(fork_blocks[0].id, b1);
+        assert_eq!(fork_blocks[1].id, b2);
+        assert_ne!(fork_blocks[2].id, b3[0], "edit should insert a fresh block");
+    }
+
+    #[tokio::test]
+    async fn fork_continuation_new_thread_deep_copies_group_and_detaches_quote_targets() {
+        use crate::store::conversations::{Continuation, ModelOverride};
+        let s = store();
+        let c1 = make_conv(&s, "p1", "model").await;
+
+        s.insert_text_block(c1, Role::User, "hi".into()).await.unwrap();
+        let a1 = s.insert_text_block(c1, Role::Assistant, "The quick brown fox".into()).await.unwrap();
+        let user_blocks = s.insert_user_blocks(c1, vec![
+            InputBlock::Text { content: "quoting:".into() },
+            InputBlock::Quote {
+                start_block_id: a1,
+                start_pos: 0,
+                end_block_id: a1,
+                end_pos: 9,
+            },
+        ]).await.unwrap();
+
+        let c2 = s.fork_continuation(c1, user_blocks[0], Continuation::NewThread, ModelOverride::default())
+            .await.unwrap();
+
+        let fork = s.find_conversation(c2).await.unwrap().unwrap();
+        assert_eq!(fork.parent_id, None, "NewThread has no parent");
+
+        let fork_blocks = s.list_blocks(c2).await.unwrap();
+        // system_prompt + cloned group (text + quote) — 3 linked blocks
+        assert_eq!(fork_blocks.len(), 3);
+        for fb in &fork_blocks {
+            assert!(!user_blocks.contains(&fb.id), "blocks must be freshly cloned, not shared");
+        }
+
+        // Deleting the source must not break the fork's quote resolution —
+        // the target text block was deep-copied as a detached row.
+        s.delete_conversation(c1).await.unwrap();
+        let post = s.list_blocks(c2).await.unwrap();
+        let quote = post.iter().find(|b| b.block_type == "quote").expect("quote survives");
+        let text = quote.fields.get("text").and_then(|v| v.as_str()).unwrap_or("");
+        assert_eq!(text, "The quick");
     }
 
     #[tokio::test]

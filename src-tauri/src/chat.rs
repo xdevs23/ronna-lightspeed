@@ -207,6 +207,10 @@ pub enum BusEvent {
     /// Model provider instances changed (saved/deleted).
     /// Frontend reloads provider list. Backend reactors rebuild
     /// virtual search providers.
+    /// The `conversations` table changed (insert/update/delete).
+     /// Frontend re-fetches the conversation list.
+    ConversationsChanged {},
+
     ProvidersChanged {},
 
     /// Search provider list changed (dedicated saved/deleted, or
@@ -242,6 +246,7 @@ impl BusEvent {
             | Self::ConversationState { conversation_id, .. } => Some(*conversation_id),
 
             Self::UnlatchAll { .. }
+            | Self::ConversationsChanged { .. }
             | Self::ProvidersChanged { .. }
             | Self::SearchProvidersChanged { .. } => None,
         }

@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia'
-import { ref, computed, shallowReactive } from 'vue'
+import { ref, computed, shallowReactive, watch } from 'vue'
 import type { Conversation, Block, BlockGroup, StreamStatus, BranchPoint, ModelEntry, BusEvent, InputBlock } from '@/lib/types'
 import { groupBlocks } from '@/lib/types'
 import * as tauri from '@/lib/tauri'
@@ -101,12 +101,18 @@ export const useChatStore = defineStore('chat', () => {
     conversations.value = await tauri.listConversations()
   })
 
-  async function selectConversation(id: number) {
-    activeConversationId.value = id
+  // React to active-conversation changes: lazy-load blocks + branch points.
+  // Triggers regardless of how the id was set (user click, fork event, etc.).
+  watch(activeConversationId, async (id) => {
+    if (!id) return
     if (!blockCache.has(id)) {
       blockCache.set(id, await tauri.listBlocks(id))
     }
     loadBranchPoints(id)
+  })
+
+  function selectConversation(id: number) {
+    activeConversationId.value = id
   }
 
   async function create(entry: ModelEntry) {
@@ -156,10 +162,10 @@ export const useChatStore = defineStore('chat', () => {
 
   // --- Fork operations ---
 
-  function editAndFork(blockId: number, newContent: string) {
+  function editAndFork(blockId: number, edit: InputBlock[]) {
     const convId = activeConversationId.value
     if (!convId) return
-    tauri.forkAndSend({ conversationId: convId, blockId, content: newContent })
+    tauri.forkAndSend({ conversationId: convId, blockId, edit })
   }
 
   function forkDuplicate(blockId: number) {
@@ -217,12 +223,13 @@ export const useChatStore = defineStore('chat', () => {
   function handleBusEvent(event: BusEvent) {
     switch (event.type) {
       case 'conversation_created': {
-        const convId = event.conversation_id
+        activeConversationId.value = event.conversation_id
+        break
+      }
+
+      case 'conversations_changed': {
         tauri.listConversations().then((list) => {
           conversations.value = list
-          activeConversationId.value = convId
-          tauri.listBlocks(convId).then((blocks) => blockCache.set(convId, blocks))
-          loadBranchPoints(convId)
         })
         break
       }

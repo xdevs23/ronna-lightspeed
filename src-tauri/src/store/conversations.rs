@@ -1,10 +1,39 @@
 use rusqlite::{OptionalExtension, params};
 use tracing::warn;
 
-use crate::chat::{BranchPoint, Conversation, ConversationModel};
+use crate::chat::{BranchPoint, Conversation, ConversationModel, InputBlock};
 
+use super::block_cloner::BlockCloner;
+use super::messages::insert_block;
 use super::models::resolve_model;
 use super::{Store, StoreError};
+
+/// Grouped model override for fork operations.
+/// When both `provider_id` and `external_id` are Some, the pair is applied;
+/// otherwise the source conversation's model is inherited.
+#[derive(Debug, Clone, Default)]
+pub struct ModelOverride {
+    pub provider_id: Option<String>,
+    pub external_id: Option<String>,
+    pub display_name: Option<String>,
+    pub vendor: Option<String>,
+}
+
+/// How the fork should carry the target user-message group forward.
+///
+/// - `Rerun`: the group is shared verbatim with the source via junction rows.
+///   No blocks are inserted.
+/// - `Edit`: the group is cut off before the user's first block and replaced
+///   by `blocks` — the composer's edited payload.
+/// - `NewThread`: the fork has no parent. The group's blocks are deep-copied
+///   into fresh `blocks` rows. Quote-target blocks referenced by quotes in
+///   the group are also duplicated as *detached* blocks (no junction row),
+///   so deleting the source conversation cannot orphan the quotes.
+pub enum Continuation {
+    Rerun,
+    Edit(Vec<InputBlock>),
+    NewThread,
+}
 
 impl Store {
     pub async fn create_conversation(
@@ -146,6 +175,58 @@ impl Store {
         }).await
     }
 
+    /// Fork a conversation carrying a user-message group forward via the
+    /// specified `Continuation`. Runs entirely in one transaction so the
+    /// scheduler sees a single atomic change via the update_hook.
+    ///
+    /// `block_id` identifies *any* block inside the target user message;
+    /// the group bounds are walked internally (contiguous by role).
+    pub async fn fork_continuation(
+        &self,
+        source_id: i64,
+        block_id: i64,
+        continuation: Continuation,
+        model: ModelOverride,
+    ) -> Result<i64, StoreError> {
+        self.run(move |conn| {
+            let model_id = resolve_model_for_fork(conn, source_id, &model)?;
+            let search_key: Option<String> = conn.query_row(
+                "SELECT search_provider_key FROM conversations WHERE id = ?1",
+                [source_id],
+                |row| row.get(0),
+            )?;
+
+            let tx = conn.transaction()?;
+
+            let group = find_group_bounds(&tx, source_id, block_id)?;
+
+            let new_id = match &continuation {
+                Continuation::Rerun => {
+                    let new_id = insert_conversation(&tx, Some(source_id), model_id, search_key)?;
+                    copy_junction_up_to(&tx, source_id, new_id, group.last_block_id)?;
+                    new_id
+                }
+                Continuation::Edit(blocks) => {
+                    let new_id = insert_conversation(&tx, Some(source_id), model_id, search_key)?;
+                    copy_junction_before(&tx, source_id, new_id, group.first_block_id)?;
+                    for block in blocks {
+                        insert_input_block(&tx, new_id, block)?;
+                    }
+                    new_id
+                }
+                Continuation::NewThread => {
+                    let new_id = insert_conversation(&tx, None, model_id, search_key)?;
+                    insert_system_prompt_block(&tx, new_id)?;
+                    deep_copy_group_into(&tx, new_id, &group)?;
+                    new_id
+                }
+            };
+
+            tx.commit()?;
+            Ok(new_id)
+        }).await
+    }
+
     pub async fn unlink_conversation(&self, id: i64) -> Result<(), StoreError> {
         self.run(move |conn| {
             conn.execute("UPDATE conversations SET parent_id = NULL WHERE id = ?1", [id])?;
@@ -181,6 +262,232 @@ impl Store {
             Ok(rows)
         }).await
     }
+}
+
+// ─── Fork helpers ───────────────────────────────────────────────────────
+
+/// The block-ids that form a single role-contiguous user message.
+struct GroupBounds {
+    first_block_id: i64,
+    last_block_id: i64,
+    block_ids: Vec<i64>,
+}
+
+fn resolve_model_for_fork(
+    conn: &rusqlite::Connection,
+    source_id: i64,
+    model: &ModelOverride,
+) -> Result<i64, StoreError> {
+    match (&model.provider_id, &model.external_id) {
+        (Some(pid), Some(eid)) => {
+            let name = model.display_name.as_deref().unwrap_or(eid);
+            let vendor = model.vendor.as_deref().unwrap_or("");
+            resolve_model(conn, pid, eid, name, vendor)
+        }
+        _ => Ok(conn.query_row(
+            "SELECT model_id FROM conversations WHERE id = ?1",
+            [source_id],
+            |row| row.get(0),
+        )?),
+    }
+}
+
+/// Walk the source conversation to find the role-contiguous group
+/// containing `anchor_block_id`.
+fn find_group_bounds(
+    conn: &rusqlite::Connection,
+    source_id: i64,
+    anchor_block_id: i64,
+) -> Result<GroupBounds, StoreError> {
+    let blocks = super::blocks::load_blocks_for_conversation(conn, source_id)?;
+    let idx = blocks
+        .iter()
+        .position(|b| b.id == anchor_block_id)
+        .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    let target_role = blocks[idx].role;
+
+    let mut start = idx;
+    while start > 0 && blocks[start - 1].role == target_role {
+        start -= 1;
+    }
+    let mut end = idx;
+    while end + 1 < blocks.len() && blocks[end + 1].role == target_role {
+        end += 1;
+    }
+
+    let block_ids: Vec<i64> = blocks[start..=end].iter().map(|b| b.id).collect();
+    Ok(GroupBounds {
+        first_block_id: blocks[start].id,
+        last_block_id: blocks[end].id,
+        block_ids,
+    })
+}
+
+fn insert_conversation(
+    conn: &rusqlite::Connection,
+    parent_id: Option<i64>,
+    model_id: i64,
+    search_key: Option<String>,
+) -> Result<i64, StoreError> {
+    conn.execute(
+        "INSERT INTO conversations (parent_id, model_id, search_provider_key) VALUES (?1, ?2, ?3)",
+        params![parent_id, model_id, search_key],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+/// Copy source junction rows up to and including `last_block_id`.
+fn copy_junction_up_to(
+    conn: &rusqlite::Connection,
+    source_id: i64,
+    dst_id: i64,
+    last_block_id: i64,
+) -> Result<(), StoreError> {
+    let cutoff: i64 = conn.query_row(
+        "SELECT id FROM conversation_blocks WHERE conversation_id = ?1 AND block_id = ?2",
+        (source_id, last_block_id),
+        |row| row.get(0),
+    )?;
+    conn.execute(
+        "INSERT INTO conversation_blocks (conversation_id, block_id)
+         SELECT ?1, block_id FROM conversation_blocks
+         WHERE conversation_id = ?2 AND id <= ?3
+         ORDER BY id",
+        (dst_id, source_id, cutoff),
+    )?;
+    Ok(())
+}
+
+/// Copy source junction rows strictly before `first_block_id`.
+fn copy_junction_before(
+    conn: &rusqlite::Connection,
+    source_id: i64,
+    dst_id: i64,
+    first_block_id: i64,
+) -> Result<(), StoreError> {
+    let cutoff: i64 = conn.query_row(
+        "SELECT id FROM conversation_blocks WHERE conversation_id = ?1 AND block_id = ?2",
+        (source_id, first_block_id),
+        |row| row.get(0),
+    )?;
+    conn.execute(
+        "INSERT INTO conversation_blocks (conversation_id, block_id)
+         SELECT ?1, block_id FROM conversation_blocks
+         WHERE conversation_id = ?2 AND id < ?3
+         ORDER BY id",
+        (dst_id, source_id, cutoff),
+    )?;
+    Ok(())
+}
+
+fn insert_input_block(
+    conn: &rusqlite::Connection,
+    conversation_id: i64,
+    block: &InputBlock,
+) -> Result<(), StoreError> {
+    match block {
+        InputBlock::Text { content } => {
+            let id = insert_block(conn, conversation_id, "text")?;
+            conn.execute(
+                "INSERT INTO block_text (block_id, role, content) VALUES (?1, 'user', ?2)",
+                params![id, content],
+            )?;
+        }
+        InputBlock::Quote {
+            start_block_id,
+            start_pos,
+            end_block_id,
+            end_pos,
+        } => {
+            let id = insert_block(conn, conversation_id, "quote")?;
+            conn.execute(
+                "INSERT INTO block_quote
+                    (block_id, role, start_block_id, start_pos, end_block_id, end_pos)
+                 VALUES (?1, 'user', ?2, ?3, ?4, ?5)",
+                params![id, start_block_id, start_pos, end_block_id, end_pos],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn insert_system_prompt_block(
+    conn: &rusqlite::Connection,
+    conversation_id: i64,
+) -> Result<(), StoreError> {
+    let id = insert_block(conn, conversation_id, "system_prompt")?;
+    conn.execute(
+        "INSERT INTO block_text (block_id, role, content) VALUES (?1, 'system', ?2)",
+        params![id, crate::chat::SYSTEM_PROMPT],
+    )?;
+    Ok(())
+}
+
+/// For each quote block in `group`, collect the ids of the text-content
+/// blocks its range touches that are *not* already in the group. These are
+/// the blocks that must be deep-copied as detached rows for a new thread.
+fn collect_quote_targets(
+    conn: &rusqlite::Connection,
+    group_block_ids: &[i64],
+) -> Result<Vec<i64>, StoreError> {
+    let group: std::collections::HashSet<i64> = group_block_ids.iter().copied().collect();
+    let mut seen: std::collections::HashSet<i64> = std::collections::HashSet::new();
+    let mut ordered: Vec<i64> = Vec::new();
+
+    for &block_id in group_block_ids {
+        let block_type: String = conn.query_row(
+            "SELECT block_type FROM blocks WHERE id = ?1",
+            [block_id],
+            |row| row.get(0),
+        )?;
+        if block_type != "quote" {
+            continue;
+        }
+        let (sb, eb): (i64, i64) = conn.query_row(
+            "SELECT start_block_id, end_block_id FROM block_quote WHERE block_id = ?1",
+            [block_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let mut stmt = conn.prepare(
+            "SELECT b.id FROM blocks b
+             JOIN block_text bt ON bt.block_id = b.id
+             WHERE b.id >= ?1 AND b.id <= ?2
+             ORDER BY b.created_at, b.id",
+        )?;
+        let ids: Vec<i64> = stmt
+            .query_map([sb, eb], |row| row.get::<_, i64>(0))?
+            .filter_map(Result::ok)
+            .collect();
+        for id in ids {
+            if !group.contains(&id) && seen.insert(id) {
+                ordered.push(id);
+            }
+        }
+    }
+    Ok(ordered)
+}
+
+/// Deep-copy a user-message group into a fresh conversation. Group members
+/// are cloned and linked to `dst_id`; every text block reachable through
+/// quotes in the group is cloned as a *detached* block (no junction row),
+/// so the new thread's quotes stay resolvable even if the source is deleted.
+fn deep_copy_group_into(
+    conn: &rusqlite::Connection,
+    dst_id: i64,
+    group: &GroupBounds,
+) -> Result<(), StoreError> {
+    let detached_targets = collect_quote_targets(conn, &group.block_ids)?;
+    let mut cloner = BlockCloner::new(conn);
+
+    // Detached first — populates the remap so any quote in the group below
+    // picks up the rewritten start/end ids when it's cloned.
+    for target in detached_targets {
+        cloner.clone_detached(target)?;
+    }
+    for &block_id in &group.block_ids {
+        cloner.clone_linked(block_id, dst_id)?;
+    }
+    Ok(())
 }
 
 // ─── Row mapping ─────────────────────────────────────────────────────────

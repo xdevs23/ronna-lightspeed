@@ -186,14 +186,14 @@ export const forkConversation = (
 export const forkAndSend = (opts: {
   conversationId: number
   blockId: number
-  content?: string
+  edit?: InputBlock[]
   newThread?: boolean
   entry?: ModelEntry
 }) =>
   invoke<void>('fork_and_send', {
     conversationId: opts.conversationId,
     blockId: opts.blockId,
-    content: opts.content ?? null,
+    edit: opts.edit ?? null,
     newThread: opts.newThread ?? null,
     providerId: opts.entry?.provider_id ?? null,
     externalId: opts.entry?.external_id ?? null,
