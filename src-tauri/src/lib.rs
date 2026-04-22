@@ -509,7 +509,7 @@ async fn create_conversation(
     vendor: String,
     store: tauri::State<'_, Store>,
     bus: tauri::State<'_, std::sync::Arc<turns::EventBus>>,
-) -> Result<(), String> {
+) -> Result<i64, String> {
     let id = store
         .create_conversation(provider_id, external_id, display_name, vendor)
         .await
@@ -521,7 +521,7 @@ async fn create_conversation(
         .map_err(|e| e.to_string())?;
 
     bus.send(chat::BusEvent::ConversationCreated { conversation_id: id });
-    Ok(())
+    Ok(id)
 }
 
 #[tauri::command]

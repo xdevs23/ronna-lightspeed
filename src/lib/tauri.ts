@@ -128,7 +128,7 @@ export const frequentModels = (limit: number, excludeIds: number[]) =>
 // --- Chat commands ---
 
 export const createConversation = (entry: ModelEntry) =>
-  invoke<void>('create_conversation', {
+  invoke<number>('create_conversation', {
     providerId: entry.provider_id,
     externalId: entry.external_id,
     displayName: entry.display_name,

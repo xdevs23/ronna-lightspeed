@@ -17,6 +17,8 @@ pub struct ModelOverride {
     pub external_id: Option<String>,
     pub display_name: Option<String>,
     pub vendor: Option<String>,
+    /// `None` = inherit from source. `Some(empty)` = clear. `Some(non-empty)` = set.
+    pub search_provider_key: Option<String>,
 }
 
 /// How the fork should carry the target user-message group forward.
@@ -121,55 +123,30 @@ impl Store {
         override_vendor: Option<String>,
         override_search_provider_key: Option<String>,
     ) -> Result<i64, StoreError> {
+        let model = ModelOverride {
+            provider_id: override_provider_id,
+            external_id: override_external_id,
+            display_name: override_display_name,
+            vendor: override_vendor,
+            search_provider_key: override_search_provider_key,
+        };
         self.run(move |conn| {
-            let fork_model_id = match (&override_provider_id, &override_external_id) {
-                (Some(pid), Some(eid)) => {
-                    let name = override_display_name.as_deref().unwrap_or(eid);
-                    let vendor = override_vendor.as_deref().unwrap_or("");
-                    resolve_model(conn, pid, eid, name, vendor)?
-                }
-                _ => {
-                    conn.query_row(
-                        "SELECT model_id FROM conversations WHERE id = ?1",
-                        [source_id],
-                        |row| row.get(0),
-                    )?
-                }
-            };
-
-            let tx = conn.transaction()?;
+            let model_id = resolve_model_for_fork(conn, source_id, &model)?;
 
             // None = inherit from source. Empty string = clear. Non-empty = set.
-            let search_key: Option<String> = match &override_search_provider_key {
+            let search_key: Option<String> = match &model.search_provider_key {
                 Some(k) if k.is_empty() => None,
                 Some(k) => Some(k.clone()),
-                None => tx.query_row(
+                None => conn.query_row(
                     "SELECT search_provider_key FROM conversations WHERE id = ?1",
                     [source_id],
                     |row| row.get(0),
                 )?,
             };
 
-            tx.execute(
-                "INSERT INTO conversations (parent_id, model_id, search_provider_key) VALUES (?1, ?2, ?3)",
-                rusqlite::params![source_id, fork_model_id, search_key],
-            )?;
-            let fork_id = tx.last_insert_rowid();
-
-            let cutoff: i64 = tx.query_row(
-                "SELECT id FROM conversation_blocks WHERE conversation_id = ?1 AND block_id = ?2",
-                (source_id, up_to_block_id),
-                |row| row.get(0),
-            )?;
-
-            tx.execute(
-                "INSERT INTO conversation_blocks (conversation_id, block_id)
-                 SELECT ?1, block_id FROM conversation_blocks
-                 WHERE conversation_id = ?2 AND id <= ?3
-                 ORDER BY id",
-                (fork_id, source_id, cutoff),
-            )?;
-
+            let tx = conn.transaction()?;
+            let fork_id = insert_conversation(&tx, Some(source_id), model_id, search_key)?;
+            copy_junction_up_to(&tx, source_id, fork_id, up_to_block_id)?;
             tx.commit()?;
             Ok(fork_id)
         }).await

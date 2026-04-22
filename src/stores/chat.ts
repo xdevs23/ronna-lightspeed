@@ -111,22 +111,44 @@ export const useChatStore = defineStore('chat', () => {
     loadBranchPoints(id)
   })
 
+  // When conversations are deleted (from any source), clean up orphaned
+  // caches and fall back the active selection so the UI never points at
+  // a conversation that no longer exists.
+  watch(conversations, (list) => {
+    const ids = new Set(list.map((c) => c.id))
+    for (const id of blockCache.keys()) {
+      if (!ids.has(id)) blockCache.delete(id)
+    }
+    for (const id of streamStatuses.keys()) {
+      if (!ids.has(id)) streamStatuses.delete(id)
+    }
+    for (const id of streamErrors.keys()) {
+      if (!ids.has(id)) streamErrors.delete(id)
+    }
+    for (const id of conversationStates.keys()) {
+      if (!ids.has(id)) conversationStates.delete(id)
+    }
+    for (const id of branchPoints.keys()) {
+      if (!ids.has(id)) branchPoints.delete(id)
+    }
+    if (activeConversationId.value && !ids.has(activeConversationId.value)) {
+      activeConversationId.value = list[0]?.id ?? null
+    }
+  })
+
   function selectConversation(id: number) {
     activeConversationId.value = id
   }
 
-  async function create(entry: ModelEntry) {
-    await tauri.createConversation(entry)
+  async function create(entry: ModelEntry): Promise<number> {
+    return await tauri.createConversation(entry)
   }
 
   async function remove(conversationId: number) {
     await tauri.deleteConversation(conversationId)
-    conversations.value = conversations.value.filter((c) => c.id !== conversationId)
-    blockCache.delete(conversationId)
-    streamStatuses.delete(conversationId)
-    if (activeConversationId.value === conversationId) {
-      activeConversationId.value = conversations.value[0]?.id ?? null
-    }
+    // ConversationsChanged drives the list refetch reactively.
+    // Cache cleanup and active-conversation fallback are handled by the
+    // conversations watcher below.
   }
 
   // Promotes an already-saved draft to user blocks and starts the turn loop.

@@ -845,6 +845,7 @@ pub(crate) async fn fork_and_send(
         external_id,
         display_name,
         vendor,
+        search_provider_key: None,
     };
     let continuation = match (edit, new_thread.unwrap_or(false)) {
         (Some(blocks), false) => Continuation::Edit(blocks),

@@ -148,16 +148,16 @@ async function onSearchSelect(key: string | null) {
 
 async function onSubmit() {
   activate()
+  let convId = chat.activeConversationId
   if (!chat.activeConversation) {
-    await chat.create(activeModel.value!)
+    convId = await chat.create(activeModel.value!)
     if (pendingSearchProvider.value) {
-      await tauri.setConversationSearchProvider(chat.activeConversationId!, pendingSearchProvider.value)
-      chat.updateConversation(chat.activeConversationId!, { search_provider_key: pendingSearchProvider.value })
+      await tauri.setConversationSearchProvider(convId, pendingSearchProvider.value)
       pendingSearchProvider.value = null
     }
   }
   await composerRef.value?.saveNow()
-  await chat.submitDraft(chat.activeConversationId!)
+  await chat.submitDraft(convId!)
   composerRef.value?.reset()
 }
 
