@@ -58,7 +58,15 @@ Cross-reference of DECISIONS.md against the actual codebase. Each entry states t
 
 ### 6. `create_conversation` and `fork_conversation` return data from mutations
 
-**Resolution:** Both commands now return `Result<(), String>` and emit `ConversationCreated { conversation_id }` on the bus. Frontend orchestration (parent block resolution, text extraction, search key copying, conversation list mutation) moved to a new `fork_and_send` backend command. Frontend fork operations are single fire-and-forget calls. The `conversation_created` bus event handler refetches the conversation list and activates the new conversation. `ForkOpts` / background fork feature removed (frontend concern that leaked into the mutation path). Commit `TODO`.
+**Resolution:** Both commands now return `Result<(), String>` and emit `ConversationCreated { conversation_id }` on the bus. Frontend orchestration (parent block resolution, text extraction, search key copying, conversation list mutation) moved to a new `fork_and_send` backend command. Frontend fork operations are single fire-and-forget calls. The `conversation_created` bus event handler refetches the conversation list and activates the new conversation. `ForkOpts` / background fork feature removed (frontend concern that leaked into the mutation path). Commit `98f3093`.
+
+### 9. Fork orchestration collapsed into single-transaction Continuation
+
+**Decision (spirit of DECISIONS.md — IPC Command Pattern, Reactive Scheduler):** mutations should be atomic writes the scheduler observes as one change; frontend should not stitch multiple store calls together.
+
+**Code (prior state):** Fork went through `resolve_source_text` + `resolve_fork_point` helpers in `turns.rs` that re-queried the DB, then called `fork_with_continuation` which did multiple sequential operations with its own ad-hoc text-reconstruction logic. The "user message" was modelled as a single block and quote targets for new-thread forks shared rows with the source — deleting the source broke the fork's quotes.
+
+**Resolution:** `Store::fork_continuation(source_id, block_id, Continuation, ModelOverride)` runs the entire fork in one transaction. A typed `Continuation` enum (`Rerun` | `Edit(Vec<InputBlock>)` | `NewThread`) dispatches three cleanly-separated cases. User messages are modelled as role-contiguous block groups (the composer's natural shape). `NewThread` deep-copies quote targets as *detached blocks* — rows with no junction entry, reachable only by id — so source deletion cannot orphan the fork's quotes. `BlockContent` + `BlockCloner` abstractions eliminate per-block-type SQL scatter. `ConversationsChanged` bus event + `spawn_conversations_watcher` + `watch(activeConversationId)` replace imperative conversation list mutations. See DECISIONS.md → "Fork Architecture". Commit `eeaa7be`.
 
 ---
 

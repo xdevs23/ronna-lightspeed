@@ -463,11 +463,13 @@ The DB is always consistent. WAL is append-only, so partial writes cannot corrup
 
 #### Core Tables
 
-- `blocks` — primary conversational unit (id, role, block_type, created_at)
-- `conversation_blocks` — junction table enabling forking (block can belong to multiple conversations)
+- `blocks` — primary conversational unit (id, role, block_type, created_at). Rows may or may not have junction entries; see "detached blocks" below.
+- `conversation_blocks` — junction table enabling forking (block can belong to multiple conversations via multiple junction rows). `ON DELETE CASCADE` on conversation_id — removing a conversation sweeps its junction rows but not the underlying blocks.
 - `block_text`, `block_quote`, `block_code`, `block_tool_call`, `block_tool_result`, `block_thinking` — type-specific content tables
 - `conversations` — with parent_id for forking, model_id, search_provider_key
 - `code_executions` — status derived from exit_code: IS NULL = pending, = 0 = success, > 0 = failed
+
+**Detached blocks.** A block row with no `conversation_blocks` entry. Reachable only through another block's id reference (e.g. a quote's `start_block_id` / `end_block_id`). Conversation-level cascade cannot touch it; GC collects blocks that are unreferenced *and* unjunctioned. Used by `NewThread` forks to preserve quote targets independent of the source conversation's lifetime.
 
 ---
 
@@ -789,3 +791,61 @@ Deno asks for next snippet
 - **HEAD is metadata, GET is content.** HEAD gives Content-Length for UI display (file size). GET gives Content-Type for handler selection + the body stream.
 - **The stream owns the connection.** The HTTP response body stream stays open as long as the handler is reading. Backpressure propagates to the TCP connection.
 - **MIME handlers are stateless.** Given a MIME type and a reader, they produce text. They don't know about downloads, caching, or the SDK.
+
+## Fork Architecture
+
+Conversations branch by creating a new conversation row with an optional `parent_id` and selectively copying junction rows from the source. The challenge is preserving semantic correctness across three structurally different fork shapes without leaking into imperative orchestration across multiple store calls.
+
+### Role-Contiguous User Message Groups
+
+A "user message" is not one block — it's every block a user submitted in a single turn. The composer can emit multiple `InputBlock`s (text + quote + text) that land as sibling rows in `blocks`, all with `role = user`, all created in sequence. The visual message bubble spans the whole group.
+
+Fork operations target the group, not a single block. The frontend passes any `block_id` inside the group; the store walks blocks in conversation order and finds the role-contiguous window containing the anchor. That window is the unit of work.
+
+### Three Continuation Modes
+
+Forks come in three shapes, expressed as a typed `Continuation` enum in `store/conversations.rs`:
+
+```rust
+pub enum Continuation {
+    Rerun,                    // share the group as-is, regenerate assistant response
+    Edit(Vec<InputBlock>),    // replace the group with edited content
+    NewThread,                // detach from parent; deep-copy the group
+}
+```
+
+Each case has distinct copy semantics:
+
+| Mode | Parent | Group | Prefix |
+|------|--------|-------|--------|
+| Rerun | source | junction copy (shared rows) | junction copy up to and including group end |
+| Edit | source | newly-inserted `InputBlock`s | junction copy strictly before group start |
+| NewThread | none | deep-copied rows + system prompt | — |
+
+Rerun and Edit share the underlying block rows with the source by adding junction rows — the blocks themselves are unmodified. NewThread produces a parentless conversation with fully independent rows; deleting the source cannot disturb it.
+
+### Single-Transaction Atomicity
+
+The entire fork runs in one SQL transaction inside `Store::fork_continuation`. The scheduler's `update_hook` observer sees one batched change and wakes exactly once on the final shape — no half-created conversations, no interleaved actors, no orchestration spanning multiple store calls.
+
+The IPC command (`fork_and_send`) is a thin adapter that maps frontend arguments onto `Continuation` + `ModelOverride` and invokes the single store method. Frontend callers are fire-and-forget; `ConversationCreated` and `ConversationsChanged` bus events drive the UI forward.
+
+### Detached Blocks
+
+Quote blocks reference other blocks by id (`start_block_id`, `end_block_id`) and are resolved at render time — the quoted text is never inlined at insert. A `NewThread` fork can inherit a quote whose target block lives in the source conversation. If the source is later deleted, the target's junction cascade removes the underlying row, leaving the fork's quote pointing at nothing.
+
+**Detached blocks** solve this: a row in `blocks` with no entry in `conversation_blocks`. Reachable only through another block's id reference, immune to conversation-level cascade. `NewThread` deep-copies every block the group's quotes touch as detached rows; the fork's quotes survive regardless of what happens to the source. GC reclaims them only when both junction and reference counts reach zero.
+
+### Abstraction Layer
+
+Cloning blocks requires type-aware traversal — each content table has different columns. Two abstractions keep cloning legible:
+
+- **`BlockContent`** (`store/block_content.rs`) — a typed enum (`Text`, `Quote`, `Code`, …) capturing the content row of a single block. Methods: `read(conn, block_id, block_type)`, `write(conn, new_block_id)`, `remap(&HashMap<i64, i64>)`. The remap rewrites internal block-id references; only `Quote` carries any today.
+
+- **`BlockCloner`** (`store/block_cloner.rs`) — deep-copies blocks while accumulating a source→destination id remap. `clone_linked(src, dst_conv)` clones and links via junction; `clone_detached(src)` clones with no junction entry. Quote targets are cloned first so the remap is populated before the group's quote blocks are cloned with rewritten references.
+
+The orchestrator (`deep_copy_group_into`) reads like an outline — a handful of lines rather than hundreds of per-type SQL. New block types are modelled by extending one enum.
+
+### ConversationsChanged Watcher
+
+Any insert/update/delete on the `conversations` table triggers a `ConversationsChanged` bus event via `spawn_conversations_watcher`. The frontend refetches its list reactively — no imperative list mutations, no race between mutation and bus delivery. Combined with `watch(activeConversationId)` that lazy-loads blocks and branch points on switch, the frontend holds no orchestration state for conversation selection.
