@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 use tauri::Manager;
 
@@ -140,7 +140,7 @@ struct ConversationActor {
     mailbox: tokio::sync::mpsc::UnboundedReceiver<BusEvent>,
     write_latched: WriteSignal<bool>,
     read_latched: ReadSignal<bool>,
-    blocks_ready: Arc<tokio::sync::Notify>,
+    blocks_ready: tokio::sync::mpsc::UnboundedReceiver<()>,
     provider_tx: Option<ProviderTx>,
     streaming: bool,
 }
@@ -149,6 +149,7 @@ impl ConversationActor {
     async fn run(mut self) {
         tracing::info!(conversation_id = self.id, "conversation actor started");
         loop {
+            let mut ready = false;
             tokio::select! {
                 event = self.mailbox.recv() => {
                     match event {
@@ -156,9 +157,12 @@ impl ConversationActor {
                         None => break,
                     }
                 }
-                _ = self.blocks_ready.notified() => {
-                    self.handle_blocks_ready().await;
+                Some(()) = self.blocks_ready.recv() => {
+                    ready = true;
                 }
+            }
+            if ready {
+                self.handle_blocks_ready().await;
             }
         }
         tracing::info!(conversation_id = self.id, "conversation actor stopped");
@@ -202,6 +206,12 @@ impl ConversationActor {
                 });
                 return;
             }
+        }
+
+        // Verify the store actually sees the promoted blocks before unlatching.
+        match store.list_blocks(self.id).await {
+            Ok(blocks) => tracing::info!(conversation_id = self.id, count = blocks.len(), "post-promote list_blocks"),
+            Err(e) => tracing::error!(conversation_id = self.id, error = %e, "post-promote list_blocks failed"),
         }
 
         self.write_latched.set(false);
@@ -292,32 +302,53 @@ impl ConversationActor {
     /// Lazy-bind the provider if needed, then send the stream request.
     async fn handle_blocks_ready(&mut self) {
         if self.streaming {
+            tracing::debug!(conversation_id = self.id, "handle_blocks_ready: already streaming");
             return;
         }
 
         let provider_tx = match self.ensure_provider().await {
             Some(tx) => tx,
-            None => return,
+            None => {
+                tracing::warn!(conversation_id = self.id, "handle_blocks_ready: no provider available");
+                return;
+            }
         };
 
         let store = self.app.state::<Store>();
-        let blocks = store.list_blocks(self.id).await.unwrap_or_default();
+        let blocks = match store.list_blocks(self.id).await {
+            Ok(b) => b,
+            Err(e) => {
+                tracing::error!(conversation_id = self.id, error = %e, "handle_blocks_ready: list_blocks failed");
+                return;
+            }
+        };
         if blocks.is_empty() {
+            tracing::warn!(conversation_id = self.id, "handle_blocks_ready: list_blocks returned empty");
             return;
         }
 
         let conv = match store.find_conversation(self.id).await {
             Ok(Some(c)) => c,
-            _ => return,
+            Ok(None) => {
+                tracing::warn!(conversation_id = self.id, "handle_blocks_ready: conversation not found");
+                return;
+            }
+            Err(e) => {
+                tracing::warn!(conversation_id = self.id, error = ?e, "handle_blocks_ready: find_conversation failed");
+                return;
+            }
         };
 
         let tool_defs = self.app.state::<tools::ToolRegistry>().definitions();
 
-        let _ = provider_tx.send(ProviderRequest::Stream {
+        if let Err(e) = provider_tx.send(ProviderRequest::Stream {
             blocks,
             model: crate::llm::ModelSelector::Specific(conv.model.external_id),
             tools: tool_defs,
-        });
+        }) {
+            tracing::error!(conversation_id = self.id, error = ?e, "handle_blocks_ready: provider channel closed");
+            return;
+        }
         self.streaming = true;
 
         tracing::info!(conversation_id = self.id, "sent stream request to provider");
@@ -415,7 +446,7 @@ async fn run_scheduler(
     conv_id: i64,
     app: tauri::AppHandle,
     read_latched: ReadSignal<bool>,
-    blocks_ready: Arc<tokio::sync::Notify>,
+    blocks_ready: tokio::sync::mpsc::UnboundedSender<()>,
 ) {
     let store = app.state::<Store>();
     let db_changes = store.changes.clone();
@@ -433,8 +464,8 @@ async fn run_scheduler(
                 .unwrap_or_default();
 
             if !unanswered.is_empty() {
-                tracing::info!(conversation_id = conv_id, count = unanswered.len(), "scheduler: blocks ready");
-                blocks_ready.notify_one();
+                tracing::info!(conversation_id = conv_id, count = unanswered.len(), block_ids = ?unanswered, "scheduler: blocks ready");
+                let _ = blocks_ready.send(());
             }
         }
     }
@@ -476,13 +507,13 @@ impl PerConversationActor for ConversationActor {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let (read_latched, write_latched) = create_signal(true);
 
-        let blocks_ready = Arc::new(tokio::sync::Notify::new());
+        let (blocks_ready_tx, blocks_ready_rx) = tokio::sync::mpsc::unbounded_channel();
 
         let scheduler = tokio::spawn(run_scheduler(
             id,
             app.clone(),
             read_latched.clone(),
-            blocks_ready.clone(),
+            blocks_ready_tx,
         ));
         let tool_handles = tools::spawn_pipeline(id, app.clone(), read_latched.clone());
         let state_broadcaster = tokio::spawn(run_state_broadcaster(
@@ -503,7 +534,7 @@ impl PerConversationActor for ConversationActor {
             mailbox: rx,
             write_latched,
             read_latched,
-            blocks_ready,
+            blocks_ready: blocks_ready_rx,
             provider_tx: None,
             streaming: false,
         };
@@ -702,11 +733,20 @@ fn spawn_block_watcher(app: tauri::AppHandle) {
                     change.rowid
                 };
 
-                if let Ok(Some(conversation_id)) = store.conversation_for_block(block_id).await {
-                    bus.send(BusEvent::BlocksChanged {
-                        conversation_id,
-                        block_id,
-                    });
+                match store.conversation_for_block(block_id).await {
+                    Ok(Some(conversation_id)) => {
+                        tracing::info!(conversation_id, block_id, change_table = %change.table, change_rowid = change.rowid, "block watcher: BlocksChanged");
+                        bus.send(BusEvent::BlocksChanged {
+                            conversation_id,
+                            block_id,
+                        });
+                    }
+                    Ok(None) => {
+                        tracing::warn!(block_id, change_table = %change.table, change_rowid = change.rowid, "block watcher: no conversation found for block");
+                    }
+                    Err(e) => {
+                        tracing::warn!(block_id, change_table = %change.table, change_rowid = change.rowid, error = %e, "block watcher: conversation_for_block failed");
+                    }
                 }
             }
         });

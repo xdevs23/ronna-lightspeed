@@ -129,7 +129,8 @@ impl Store {
                         | "block_tool_call" | "block_tool_result" | "block_status"
                         | "block_tool_activity" | "block_search_result"
                         | "block_search_complete"
-                        | "pending_tool_calls" => push(action as i32, table, rowid),
+                        | "pending_tool_calls"
+                        | "conversations" => push(action as i32, table, rowid),
                         _ => {}
                     }
                 },

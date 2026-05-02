@@ -1,27 +1,23 @@
-# Next Up
+# Ronna Lightspeed — Current Work
 
-## Architectural pass: structural enforcement of the reactive pattern
+## Status (2026-05-01)
 
-Context: commits `98f3093` + `eeaa7be` shaped the fork/create flow into fire-and-forget mutations with reactive ingestion, but the pattern lives in *convention* not *structure*. The goal now is to make the shape of the code itself refuse the wrong pattern — inspired by the context-receiver / `Write<T>` / `Query<T>` split in the cashew backend.
+### Completed
+- **Cleanup commit** (`refactor(cleanup): DRY fork_conversation, fire-and-forget remove, fix onSubmit race`)
+  - DRY `Store::fork_conversation` against `insert_conversation` + `copy_junction_up_to` helpers
+  - Made `chat.remove()` fire-and-forget; added reactive `watch(conversations, ...)` to clean up orphaned caches
+  - Fixed `ChatView.vue::onSubmit` race by making `create_conversation` return the new id synchronously (no longer races `ConversationCreated` bus event)
 
-Ground rules decided with the user:
-- Events stay in-memory. Rejected: backing the reactor table with SQLite rows (misuses the database).
-- The guidance propagates through code shape, not just DECISIONS.md. Rules alone drift; structural enforcement doesn't.
+### Fixed: Messages Don't Start Streaming
 
-Specific directions to explore (not yet committed):
-- Split mutation vs. query surfaces so mutations structurally cannot return data.
-- Make the reactive path the only way to observe state downstream of a mutation.
-- Introduce capability types so IPC commands can only emit intent, never hold actor refs or call schedulers.
+**Root cause**: Schema drift — the database was missing the `block_tool_activity` table (from migration v6), causing `list_blocks` to fail with a hard SQL error. The old code masked this with `unwrap_or_default()`, making it look like "list_blocks returned empty".
 
-## Deferred cleanups from the fork pass
+**Fixes applied**:
+1. **v9 recovery migration** — `CREATE TABLE IF NOT EXISTS` for `block_tool_activity`, `block_search_result`, and `block_search_complete` repairs databases that have the version marker but are missing the v6 tables.
+2. **Stopped masking `list_blocks` errors** — `handle_blocks_ready` now explicitly matches `Ok/Err` instead of `unwrap_or_default()`.
+3. **`ConversationActor::run` select! pattern fixed** — `Some(()) = self.blocks_ready.recv()` prevents a busy-loop if the scheduler dies.
+4. **`Notify` → `UnboundedChannel<()>` replacement** — Applied to both `ConversationActor` (`turns.rs`) and metadata fulfillment actor (`metadata.rs`).
+5. **`conversations` table added to `update_hook`** — `ConversationsChanged` was never emitted because the hook ignored the `conversations` table.
+6. **Frontend `onSubmit` gate fixed** — Changed from `!chat.activeConversation` to `!convId` to avoid spurious duplicate conversation creation when the list is transiently stale.
 
-- `Store::fork_conversation` (legacy, used only by `forkSwitchSearchProvider`) duplicates the conversation-insert logic the new helpers encapsulate. DRY against `insert_conversation` / `copy_junction_up_to`.
-- `chat.ts::remove()` still does imperative list filtering. Now that `ConversationsChanged` refetches, this can become fire-and-forget.
-- `ChatView.vue::onSubmit` reads `chat.activeConversationId` right after `await chat.create()`. Relies on `ConversationCreated` arriving before the next line executes. Tighten when the create flow is revisited.
-
-## GUI verification pending
-
-Unit tests cover all three `Continuation` paths including the detached-block quote-survival invariant. No runtime webkit2gtk verification of the UI for:
-- Edit submits all blocks in a user group (not just one)
-- NewThread with a quote, delete source, confirm quote text still renders
-- Conversation list reactively updates on create/delete via `ConversationsChanged`
+**Verified**: Runtime test shows streaming starts correctly, chat populates, and conversation list updates reactively.

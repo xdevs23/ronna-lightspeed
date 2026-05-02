@@ -43,10 +43,16 @@ pub(super) fn load_blocks_for_conversation(
          WHERE cb.conversation_id = ?1
          ORDER BY b.created_at, b.id"
     ))?;
-    let blocks: Vec<Block> = stmt
+    let rows: Vec<rusqlite::Result<Block>> = stmt
         .query_map([conversation_id], row_to_block)?
-        .filter_map(|r| r.ok())
         .collect();
+    let mut blocks = Vec::with_capacity(rows.len());
+    for row in rows {
+        match row {
+            Ok(block) => blocks.push(block),
+            Err(e) => tracing::warn!(conversation_id, error = %e, "row_to_block failed — skipping block"),
+        }
+    }
     Ok(resolve_quotes(conn, blocks))
 }
 

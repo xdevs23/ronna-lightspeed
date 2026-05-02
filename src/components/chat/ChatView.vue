@@ -149,7 +149,11 @@ async function onSearchSelect(key: string | null) {
 async function onSubmit() {
   activate()
   let convId = chat.activeConversationId
-  if (!chat.activeConversation) {
+  // Use the raw ID as the gate, not the computed conversation object.
+  // The list can be transiently stale after create_conversation emits
+  // ConversationCreated but before ConversationsChanged refreshes it.
+  // Using activeConversation would spuriously create duplicate conversations.
+  if (!convId) {
     convId = await chat.create(activeModel.value!)
     if (pendingSearchProvider.value) {
       await tauri.setConversationSearchProvider(convId, pendingSearchProvider.value)

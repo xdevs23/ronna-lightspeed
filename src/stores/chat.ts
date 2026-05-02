@@ -104,9 +104,16 @@ export const useChatStore = defineStore('chat', () => {
   // React to active-conversation changes: lazy-load blocks + branch points.
   // Triggers regardless of how the id was set (user click, fork event, etc.).
   watch(activeConversationId, async (id) => {
+    console.log('[chat] activeConversationId changed', id)
     if (!id) return
     if (!blockCache.has(id)) {
-      blockCache.set(id, await tauri.listBlocks(id))
+      try {
+        const blocks = await tauri.listBlocks(id)
+        console.log('[chat] initial listBlocks', id, 'count', blocks.length)
+        blockCache.set(id, blocks)
+      } catch (e) {
+        console.warn('[chat] initial listBlocks failed', id, e)
+      }
     }
     loadBranchPoints(id)
   })
@@ -234,7 +241,9 @@ export const useChatStore = defineStore('chat', () => {
 
   async function refreshBlocks(convId: number) {
     try {
-      blockCache.set(convId, await tauri.listBlocks(convId))
+      const blocks = await tauri.listBlocks(convId)
+      console.log('[chat] refreshBlocks', convId, 'count', blocks.length)
+      blockCache.set(convId, blocks)
     } catch (e) {
       console.warn('[chat] refreshBlocks failed for conversation', convId, e)
     }
@@ -243,6 +252,7 @@ export const useChatStore = defineStore('chat', () => {
   // --- Event handling ---
 
   function handleBusEvent(event: BusEvent) {
+    console.log('[chat] bus event', event.type, 'conv', (event as any).conversation_id ?? '-')
     switch (event.type) {
       case 'conversation_created': {
         activeConversationId.value = event.conversation_id

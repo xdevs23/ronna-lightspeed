@@ -68,14 +68,14 @@ pub fn spawn_fulfillment(
     conv_id: i64,
     app: tauri::AppHandle,
 ) -> (tokio::task::JoinHandle<()>, tokio::task::JoinHandle<()>) {
-    let request_ready = Arc::new(tokio::sync::Notify::new());
+    let (request_ready_tx, request_ready_rx) = tokio::sync::mpsc::unbounded_channel();
 
     let scheduler = tokio::spawn(run_fulfillment_scheduler(
         conv_id,
         app.clone(),
-        request_ready.clone(),
+        request_ready_tx,
     ));
-    let actor = tokio::spawn(run_fulfillment_actor(conv_id, app, request_ready));
+    let actor = tokio::spawn(run_fulfillment_actor(conv_id, app, request_ready_rx));
 
     (scheduler, actor)
 }
@@ -84,7 +84,7 @@ pub fn spawn_fulfillment(
 async fn run_fulfillment_scheduler(
     conv_id: i64,
     app: tauri::AppHandle,
-    request_ready: Arc<tokio::sync::Notify>,
+    request_ready: tokio::sync::mpsc::UnboundedSender<()>,
 ) {
     let store = app.state::<Store>();
     let db_changes = store.changes.clone();
@@ -95,7 +95,7 @@ async fn run_fulfillment_scheduler(
         if store.has_metadata(conv_id, "title_request").await.unwrap_or(false)
             && !store.has_metadata(conv_id, "title_response").await.unwrap_or(false)
         {
-            request_ready.notify_one();
+            let _ = request_ready.send(());
         }
     }
 }
@@ -106,13 +106,15 @@ async fn run_fulfillment_scheduler(
 async fn run_fulfillment_actor(
     conv_id: i64,
     app: tauri::AppHandle,
-    request_ready: Arc<tokio::sync::Notify>,
+    mut request_ready: tokio::sync::mpsc::UnboundedReceiver<()>,
 ) {
     let mut provider_tx: Option<ProviderTx> = None;
     let mut streaming = false;
 
     loop {
-        request_ready.notified().await;
+        if request_ready.recv().await.is_none() {
+            break;
+        }
 
         if streaming {
             continue;
