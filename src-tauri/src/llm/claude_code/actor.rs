@@ -127,15 +127,16 @@ async fn handle_stream(
 
     let ps = process.as_mut().unwrap();
 
-    let _ = resp_tx.send(ProviderResponse::Event(StreamEvent::ProviderStatus {
-        label: "Submitting message…".into(),
-    }));
-
     let stdin_lines = build_stdin_messages(blocks, ps.sent_block_id);
     if stdin_lines.is_empty() {
         warn!(conversation_id, "no new blocks to send");
+        let _ = resp_tx.send(ProviderResponse::Done);
         return;
     }
+
+    let _ = resp_tx.send(ProviderResponse::Event(StreamEvent::ProviderStatus {
+        label: "Submitting message…".into(),
+    }));
 
     let max_block_id = blocks.iter().map(|b| b.id).max().unwrap_or(0);
 

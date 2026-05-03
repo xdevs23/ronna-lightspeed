@@ -493,10 +493,12 @@ impl Store {
                    AND NOT EXISTS (
                        SELECT 1 FROM blocks b2
                        JOIN conversation_blocks cb2 ON cb2.block_id = b2.id
-                       JOIN block_text bt2 ON bt2.block_id = b2.id
                        WHERE cb2.conversation_id = ?1
-                         AND bt2.role = 'assistant'
                          AND b2.id > b.id
+                         AND (
+                             EXISTS (SELECT 1 FROM block_text bt WHERE bt.block_id = b2.id AND bt.role = 'assistant')
+                             OR EXISTS (SELECT 1 FROM block_thinking bth WHERE bth.block_id = b2.id AND bth.role = 'assistant')
+                         )
                    )
                  ORDER BY b.id ASC"
             )?;

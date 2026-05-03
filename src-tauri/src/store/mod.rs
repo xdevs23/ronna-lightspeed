@@ -731,4 +731,46 @@ mod tests {
         let id3 = s.resolve_model("p2".into(), "gpt-4".into(), "GPT-4".into(), "OpenAI".into()).await.unwrap();
         assert_ne!(id1, id3);
     }
+
+    #[tokio::test]
+    async fn unanswered_blocks_counts_thinking_as_answer() {
+        let s = store();
+        let c1 = make_conv(&s, "p1", "model").await;
+        let now = now_iso8601();
+
+        // User message alone is unanswered
+        s.insert_text_block(c1, Role::User, "Hello".into()).await.unwrap();
+        let unanswered = s.get_unanswered_blocks(c1).await.unwrap();
+        assert_eq!(unanswered.len(), 1, "user message without assistant response should be unanswered");
+
+        // Assistant thinking block answers the user message
+        s.insert_thinking_block(c1, Role::Assistant).await.unwrap();
+        s.append_to_latest_block(c1, Role::Assistant, "thinking".into(), "hmm".into(), now.clone()).await.unwrap();
+        let unanswered = s.get_unanswered_blocks(c1).await.unwrap();
+        assert!(unanswered.is_empty(), "assistant thinking should answer user message");
+    }
+
+    #[tokio::test]
+    async fn unanswered_blocks_tool_result_answered_by_thinking() {
+        let s = store();
+        let c1 = make_conv(&s, "p1", "model").await;
+        let now = now_iso8601();
+
+        // User message + assistant text (so user is answered)
+        s.insert_text_block(c1, Role::User, "Hello".into()).await.unwrap();
+        s.insert_text_block(c1, Role::Assistant, "Hi".into()).await.unwrap();
+
+        // Tool result without later assistant response is unanswered
+        s.insert_tool_call_block(c1, Role::Assistant, "tc1".into(), "execute_code".into(), "{}".into()).await.unwrap();
+        s.complete_tool_call_block(c1, "tc1".into(), "result".into(), 3).await.unwrap();
+        let unanswered = s.get_unanswered_blocks(c1).await.unwrap();
+        assert_eq!(unanswered.len(), 1, "tool_result without later assistant response should be unanswered");
+        assert_eq!(unanswered[0], 4, "tool_result block should be unanswered");
+
+        // Assistant thinking block answers the tool_result
+        s.insert_thinking_block(c1, Role::Assistant).await.unwrap();
+        s.append_to_latest_block(c1, Role::Assistant, "thinking".into(), "analyzing...".into(), now).await.unwrap();
+        let unanswered = s.get_unanswered_blocks(c1).await.unwrap();
+        assert!(unanswered.is_empty(), "assistant thinking should answer tool_result");
+    }
 }
