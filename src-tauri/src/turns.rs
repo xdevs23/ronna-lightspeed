@@ -270,6 +270,10 @@ impl ConversationActor {
     fn handle_stream_done(&mut self, stop_reason: Option<StopReason>) {
         match stop_reason {
             Some(StopReason::ToolUse) => {
+                // Stream ends but conversation isn't over — tools need to execute.
+                // Release the streaming lock so the next BlocksReady (after
+                // tool_result is inserted) can start a new stream.
+                self.streaming = false;
                 tracing::info!(conversation_id = self.id, "stream done (tool_use), awaiting tool results");
             }
             _ => {
@@ -315,6 +319,25 @@ impl ConversationActor {
         };
 
         let store = self.app.state::<Store>();
+
+        // Don't start a stream while tool calls are still pending — Anthropic
+        // rejects requests where a tool_use has no matching tool_result.
+        match store.find_pending_tool_calls(self.id).await {
+            Ok(pending) if !pending.is_empty() => {
+                tracing::debug!(
+                    conversation_id = self.id,
+                    count = pending.len(),
+                    "handle_blocks_ready: pending tool calls, deferring stream"
+                );
+                return;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::error!(conversation_id = self.id, error = %e, "handle_blocks_ready: find_pending_tool_calls failed");
+                return;
+            }
+        }
+
         let blocks = match store.list_blocks(self.id).await {
             Ok(b) => b,
             Err(e) => {
@@ -900,5 +923,10 @@ pub(crate) async fn fork_and_send(
         .map_err(|e| e.to_string())?;
 
     bus.send(BusEvent::ConversationCreated { conversation_id: fork_id });
+    // Forks are born with blocks already in the DB; the actor needs to be
+    // unlatched so the scheduler can detect unanswered blocks and start
+    // streaming. (Normal empty conversations rely on DraftPromoted/BlocksAppended
+    // to unlatch; forks skip that step.)
+    bus.send(BusEvent::UnlatchRequested { conversation_id: fork_id });
     Ok(())
 }

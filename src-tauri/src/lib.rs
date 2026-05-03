@@ -597,6 +597,9 @@ async fn fork_conversation(
         .map_err(|e| e.to_string())?;
 
     bus.send(chat::BusEvent::ConversationCreated { conversation_id: fork_id });
+    // Forks are born with blocks already in the DB; unlatch so the scheduler
+    // can detect unanswered blocks and start streaming.
+    bus.send(chat::BusEvent::UnlatchRequested { conversation_id: fork_id });
     Ok(())
 }
 
