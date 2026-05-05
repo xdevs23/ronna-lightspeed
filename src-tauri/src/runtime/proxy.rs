@@ -339,11 +339,20 @@ impl Subscription for SearchSubscription {
         let done = self.cursor >= self.results.len();
 
         if done {
-            self.completed = true;
-            let _ = self.store.insert_search_complete_block(
+            match self.store.insert_search_complete_block(
                 self.conversation_id,
                 self.activity_block_id,
-            ).await;
+            ).await {
+                Ok(_) => self.completed = true,
+                Err(e) => {
+                    tracing::error!(
+                        conversation_id = self.conversation_id,
+                        activity_block_id = self.activity_block_id,
+                        error = %e,
+                        "search_complete insertion failed"
+                    );
+                }
+            }
         }
 
         Ok((value, done))
@@ -357,7 +366,14 @@ impl Drop for SearchSubscription {
             let conv_id = self.conversation_id;
             let activity_id = self.activity_block_id;
             tokio::spawn(async move {
-                let _ = store.insert_search_complete_block(conv_id, activity_id).await;
+                if let Err(e) = store.insert_search_complete_block(conv_id, activity_id).await {
+                    tracing::error!(
+                        conversation_id = conv_id,
+                        activity_block_id = activity_id,
+                        error = %e,
+                        "search_complete insertion failed (drop)"
+                    );
+                }
             });
         }
     }

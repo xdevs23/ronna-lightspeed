@@ -126,7 +126,8 @@ impl Store {
                     match table {
                         "blocks" | "conversation_blocks" | "code_executions"
                         | "block_text" | "block_thinking" | "block_code"
-                        | "block_tool_call" | "block_tool_result" | "block_status"
+                        | "block_tool_call" | "block_tool_result" | "block_tool_error"
+                        | "block_status"
                         | "block_tool_activity" | "block_search_result"
                         | "block_search_complete"
                         | "pending_tool_calls"
