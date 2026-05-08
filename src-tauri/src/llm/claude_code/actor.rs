@@ -34,7 +34,7 @@ pub(super) enum StdinMessage {
 #[derive(serde::Serialize)]
 pub(super) struct StdinUserContent {
     pub role: &'static str,
-    pub content: serde_json::Value,
+    pub content: String,
 }
 
 // ─── Process state ───────────────────────────────────────────────────────
@@ -130,7 +130,6 @@ async fn handle_stream(
     let stdin_lines = build_stdin_messages(blocks, ps.sent_block_id);
     if stdin_lines.is_empty() {
         warn!(conversation_id, "no new blocks to send");
-        let _ = resp_tx.send(ProviderResponse::Done);
         return;
     }
 
@@ -386,17 +385,13 @@ fn build_stdin_messages(blocks: &[Block], sent_block_id: i64) -> Vec<String> {
     };
 
     let mut messages = Vec::new();
-    let mut content_parts: Vec<serde_json::Value> = Vec::new();
+    let mut user_text_parts: Vec<String> = Vec::new();
 
-    let flush_message = |parts: &mut Vec<serde_json::Value>, out: &mut Vec<String>| {
+    let flush_user_text = |parts: &mut Vec<String>, out: &mut Vec<String>| {
         if parts.is_empty() {
             return;
         }
-        let content = if parts.len() == 1 && parts[0]["type"] == "text" {
-            parts[0]["text"].clone()
-        } else {
-            serde_json::Value::Array(parts.drain(..).collect())
-        };
+        let content = parts.join("\n\n");
         let msg = StdinMessage::User {
             message: StdinUserContent {
                 role: "user",
@@ -417,47 +412,26 @@ fn build_stdin_messages(blocks: &[Block], sent_block_id: i64) -> Vec<String> {
         };
         match block.block_type.as_str() {
             "text" => {
-                content_parts.push(serde_json::json!({
-                    "type": "text",
-                    "text": escape_delimiters(str_field("content")),
-                }));
+                user_text_parts.push(escape_delimiters(str_field("content")));
             }
-            "tool_result" => {
-                let tool_call_id = str_field("tool_call_id");
-                let result = str_field("content");
-                content_parts.push(serde_json::json!({
-                    "type": "tool_result",
-                    "tool_use_id": tool_call_id,
-                    "content": [{ "type": "text", "text": result }],
-                }));
-            }
-            "tool_error" => {
-                let tool_call_id = str_field("tool_call_id");
-                let error = str_field("error");
-                content_parts.push(serde_json::json!({
-                    "type": "tool_result",
-                    "tool_use_id": tool_call_id,
-                    "is_error": true,
-                    "content": [{ "type": "text", "text": error }],
-                }));
-            }
+            // Tool results flow through MCP natively — CC receives them
+            // as MCP tool call responses, not as stdin messages.
+            "tool_result" | "tool_error" => {}
             "quote" => {
-                content_parts.push(serde_json::json!({
-                    "type": "text",
-                    "text": super::super::render::render_quote(str_field("text")),
-                }));
+                user_text_parts
+                    .push(super::super::render::render_quote(str_field("text")));
             }
             "code" => {
                 let lang = block.fields.get("language").and_then(|v| v.as_str());
-                content_parts.push(serde_json::json!({
-                    "type": "text",
-                    "text": super::super::render::render_code(lang, str_field("content")),
-                }));
+                user_text_parts.push(super::super::render::render_code(
+                    lang,
+                    str_field("content"),
+                ));
             }
             _ => {}
         }
     }
-    flush_message(&mut content_parts, &mut messages);
+    flush_user_text(&mut user_text_parts, &mut messages);
 
     messages
 }

@@ -249,6 +249,14 @@ async fn handle_stream_event(
                 stop_reason: Some(stop_reason),
             });
 
+            if stop_reason == crate::llm::types::StopReason::ToolUse {
+                bus.send(BusEvent::StreamStatus {
+                    conversation_id: conv_id,
+                    label: "Running tools…".into(),
+                    subtitle: None,
+                });
+            }
+
             if stop_reason == crate::llm::types::StopReason::MaxTokens {
                 let _ = store
                     .insert_status_block(

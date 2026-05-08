@@ -225,6 +225,12 @@ impl ConversationActor {
         match store.insert_user_blocks(self.id, blocks).await {
             Ok(ids) => {
                 tracing::info!(conversation_id = self.id, count = ids.len(), "user blocks inserted");
+                for block_id in ids {
+                    bus.send(BusEvent::BlocksChanged {
+                        conversation_id: self.id,
+                        block_id,
+                    });
+                }
             }
             Err(e) => {
                 tracing::error!(conversation_id = self.id, error = %e, "block insert failed");
