@@ -2,6 +2,7 @@ pub mod anthropic;
 pub mod claude_code;
 pub mod config;
 pub mod http_store;
+pub mod kimi;
 pub mod openai;
 pub mod provider_module;
 pub mod providers;
@@ -39,6 +40,7 @@ pub async fn build_registry(
     registry.register(Box::new(anthropic::AnthropicModule::new(tx.clone()).await));
     registry.register(Box::new(openai::OpenAiModule::new(tx.clone()).await));
     registry.register(Box::new(openai::OpenRouterModule::new(tx.clone()).await));
+    registry.register(Box::new(kimi::KimiModule::new(tx.clone()).await));
     registry.register(Box::new(claude_code::ClaudeCodeModule::new(mcp, tx).await));
     registry
 }

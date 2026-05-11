@@ -21,11 +21,16 @@ const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
 
 /// Derive the effective role for message grouping. Roleless tool_result/tool_error
 /// blocks map to Tool (rendered as user messages per API contract).
+/// Streaming blocks are ephemeral — they are replaced by final blocks and must
+/// never be sent to the LLM API. Skipping them here prevents empty assistant
+/// messages when a streaming_tool_call exists but its tool_call counterpart
+/// has not yet been inserted.
 fn effective_role(block: &Block) -> Option<ChatRole> {
-    block.role.or(match block.block_type.as_str() {
+    match block.block_type.as_str() {
+        "streaming" | "streaming_tool_call" | "streaming_thinking" => None,
         "tool_result" | "tool_error" => Some(ChatRole::Tool),
-        _ => None,
-    })
+        _ => block.role,
+    }
 }
 
 /// Convert Ronna blocks into Anthropic messages with native tool support.
@@ -96,7 +101,10 @@ fn render_group(blocks: &[Block]) -> MessageContent {
                     content: str_field(block, "error").to_string(),
                 })
             }
-            "thinking" | "status" | "streaming" | "streaming_tool_call" | "streaming_thinking" => None,
+            "thinking" | "streaming_thinking" => Some(ContentPart::Text {
+                text: str_field(block, "content").to_string(),
+            }),
+            "status" | "streaming" | "streaming_tool_call" => None,
             "quote" => Some(ContentPart::Text {
                 text: super::render::render_quote(str_field(block, "text")),
             }),

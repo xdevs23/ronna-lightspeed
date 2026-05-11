@@ -77,11 +77,16 @@ fn render_block(block: &Block) -> Option<String> {
 
 /// Derive the effective role for message grouping. Roleless tool_result/tool_error
 /// blocks map to Tool (rendered as user messages per API contract).
+/// Streaming blocks are ephemeral — they are replaced by final blocks and must
+/// never be sent to the LLM API. Skipping them here prevents empty assistant
+/// messages when a streaming_tool_call exists but its tool_call counterpart
+/// has not yet been inserted.
 fn effective_role(block: &Block) -> Option<ChatRole> {
-    block.role.or(match block.block_type.as_str() {
+    match block.block_type.as_str() {
+        "streaming" | "streaming_tool_call" | "streaming_thinking" => None,
         "tool_result" | "tool_error" => Some(ChatRole::Tool),
-        _ => None,
-    })
+        _ => block.role,
+    }
 }
 
 /// Group contiguous blocks by role into LLM messages, rendering each group
@@ -161,9 +166,13 @@ fn render_group(blocks: &[Block]) -> MessageContent {
                     str_field(block, "content"),
                 ),
             }),
+            // Include thinking content as text so the API sees the model's reasoning.
+            "thinking" | "streaming_thinking" => Some(super::types::ContentPart::Text {
+                text: str_field(block, "content").to_string(),
+            }),
             // Skip streaming and internal blocks
-            "streaming" | "streaming_tool_call" | "streaming_thinking" | "thinking"
-                | "status" | "tool_activity" | "search_result" | "search_complete" => {
+            "streaming" | "streaming_tool_call" | "status" | "tool_activity"
+                | "search_result" | "search_complete" => {
                 None
             }
             unknown => {
