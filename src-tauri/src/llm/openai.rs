@@ -26,6 +26,14 @@ pub struct OpenAiProvider {
     extra_headers: HeaderMap,
 }
 
+fn retry_after(response: &reqwest::Response) -> Option<u64> {
+    response
+        .headers()
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok())
+}
+
 impl OpenAiProvider {
     pub fn new(api_key: String, base_url: Option<String>) -> Self {
         Self::with_headers(api_key, base_url, DEFAULT_BASE_URL, HeaderMap::new())
@@ -203,6 +211,11 @@ impl LlmProvider for OpenAiProvider {
 
         if !response.status().is_success() {
             let status = response.status().as_u16();
+            if status == 429 {
+                return Err(LlmError::RateLimited {
+                    retry_after_secs: retry_after(&response),
+                });
+            }
             let text = response.text().await.unwrap_or_default();
             warn!(status, body = %text, "list_models failed");
             return Err(LlmError::Api {
@@ -278,6 +291,15 @@ impl LlmProvider for OpenAiProvider {
 
                         if !response.status().is_success() {
                             let status = response.status().as_u16();
+                            if status == 429 {
+                                let empty: Inner = Box::pin(stream::empty());
+                                return Some((
+                                    Err(LlmError::RateLimited {
+                                        retry_after_secs: retry_after(&response),
+                                    }),
+                                    Phase::Streaming(empty),
+                                ));
+                            }
                             let text = response.text().await.unwrap_or_default();
                             warn!(status, body = %text, "openai stream failed");
                             let empty: Inner = Box::pin(stream::empty());

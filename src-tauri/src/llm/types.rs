@@ -173,6 +173,9 @@ pub enum LlmError {
     #[error("api error {status}: {message}")]
     Api { status: u16, message: String },
 
+    #[error("rate limited")]
+    RateLimited { retry_after_secs: Option<u64> },
+
     #[error("json parse error: {0}")]
     Json(#[from] serde_json::Error),
 

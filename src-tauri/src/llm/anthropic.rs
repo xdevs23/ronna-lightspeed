@@ -130,6 +130,14 @@ pub struct AnthropicProvider {
     base_url: String,
 }
 
+fn retry_after(response: &reqwest::Response) -> Option<u64> {
+    response
+        .headers()
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok())
+}
+
 impl AnthropicProvider {
     pub fn new(api_key: String, base_url: Option<String>) -> Self {
         Self {
@@ -216,6 +224,11 @@ impl LlmProvider for AnthropicProvider {
 
         if !response.status().is_success() {
             let status = response.status().as_u16();
+            if status == 429 {
+                return Err(LlmError::RateLimited {
+                    retry_after_secs: retry_after(&response),
+                });
+            }
             let text = response.text().await.unwrap_or_default();
             warn!(status, body = %text, "list_models failed");
             return Err(LlmError::Api {
@@ -293,6 +306,15 @@ impl LlmProvider for AnthropicProvider {
 
                         if !response.status().is_success() {
                             let status = response.status().as_u16();
+                            if status == 429 {
+                                let empty = Box::pin(stream::empty()) as Inner;
+                                return Some((
+                                    Err(LlmError::RateLimited {
+                                        retry_after_secs: retry_after(&response),
+                                    }),
+                                    Phase::Streaming(empty),
+                                ));
+                            }
                             let text = response.text().await.unwrap_or_default();
                             warn!(status, body = %text, "anthropic stream failed");
                             let empty = Box::pin(stream::empty()) as Inner;

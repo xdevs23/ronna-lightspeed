@@ -1,9 +1,11 @@
 use std::future::Future;
 use std::pin::Pin;
+use std::time::Duration;
 
 use futures::StreamExt;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
+use tracing::warn;
 
 use crate::store::StoreError;
 
@@ -11,7 +13,7 @@ use crate::search::SearchProvider;
 
 use super::types::{
     EventStream, LlmError, ModelInfo, ModelSelector, ProviderRequest, ProviderResponse, ProviderRx,
-    ProviderTx, ToolDefinition,
+    ProviderTx, StreamEvent, ToolDefinition,
 };
 
 /// Provider-specific context passed to stream operations.
@@ -201,7 +203,48 @@ where
                 let token = CancellationToken::new();
                 active = Some(token.clone());
 
-                match open_stream(blocks, model, tools).await {
+                // Retry loop for rate-limited requests.
+                const MAX_RETRIES: u32 = 5;
+                const MIN_BACKOFF_SECS: u64 = 2;
+                const MAX_BACKOFF_SECS: u64 = 300; // 5 minutes
+                let mut attempt = 0;
+                let mut backoff_secs = MIN_BACKOFF_SECS;
+
+                let result = loop {
+                    attempt += 1;
+                    match open_stream(blocks.clone(), model.clone(), tools.clone()).await {
+                        Ok(events) => break Ok(events),
+                        Err(LlmError::RateLimited { retry_after_secs }) => {
+                            if attempt > MAX_RETRIES {
+                                warn!(
+                                    attempts = MAX_RETRIES,
+                                    "rate limited, giving up after max retries"
+                                );
+                                break Err(LlmError::RateLimited { retry_after_secs });
+                            }
+
+                            // Respect the provider's Retry-After header when present,
+                            // otherwise fall back to exponential backoff.
+                            let wait = retry_after_secs.unwrap_or(backoff_secs);
+
+                            let _ = resp_tx.send(ProviderResponse::Event(
+                                StreamEvent::ProviderStatus {
+                                    label: format!("Rate limited, retrying in {}s…", wait),
+                                },
+                            ));
+
+                            tokio::select! {
+                                _ = token.cancelled() => break Err(LlmError::Config("interrupted".into())),
+                                _ = tokio::time::sleep(Duration::from_secs(wait)) => {},
+                            }
+
+                            backoff_secs = (backoff_secs * 2).min(MAX_BACKOFF_SECS);
+                        }
+                        Err(other) => break Err(other),
+                    }
+                };
+
+                match result {
                     Ok(events) => {
                         tokio::spawn(pump_stream(events, resp_tx.clone(), token));
                     }
