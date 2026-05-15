@@ -43,6 +43,20 @@ Never hold a `MutexGuard` across an `.await` point. `std::sync::MutexGuard` is `
 
 ## Frontend
 
+### Empty Assistant Message 400
+
+When rendering blocks to provider messages, `streaming`, `streaming_tool_call`, and `streaming_thinking` blocks must be excluded from `effective_role` grouping. If they are treated as assistant blocks, the resulting message has no content parts, causing a 400 error: "the message at position N with role 'assistant' must not be empty."
+
+This affects both `anthropic::blocks_to_messages` and `render::blocks_to_messages`. Kimi uses the render module, not the Anthropic-specific one.
+
+### Thinking Blocks in Render Pipeline
+
+`thinking` blocks must be rendered as `ContentPart::Text` in the message pipeline. If they are silently dropped or rendered as a non-text type, the provider receives an empty assistant message and rejects the request.
+
+### Provider-Specific Render Paths
+
+Not all providers use the same block-to-message conversion. Anthropic uses `anthropic::blocks_to_messages` directly; Kimi and other Anthropic-compatible providers go through `render::blocks_to_messages`. A fix in one path does not automatically fix the other. When adding a new provider, verify which render path it uses.
+
 ### Reactive Map Updates
 
 Vue's reactivity system doesn't track mutations inside `Map` or `Set` by default. The model catalog store uses `shallowRef(new Map())` and replaces the entire map on updates (`new Map(old)` + set + assign). This triggers reactivity correctly. Direct `.set()` on a reactive map does work with `shallowReactive`, but `shallowRef` requires full replacement.

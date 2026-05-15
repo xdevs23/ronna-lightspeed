@@ -588,6 +588,8 @@ A global `IN_FLIGHT` static tracks tool calls being executed per conversation (`
 
 Ronna does **not run models** - it **calls them** via APIs. Two interfaces: OpenAI-compatible and Anthropic-compatible. This covers virtually all providers since most have adopted one of these two formats.
 
+**Kimi for Coding** is an Anthropic-compatible provider that reuses the same `AnthropicProvider` — its Messages API is wire-compatible. The only provider-specific logic is base URL normalization (`https://api.kimi.com/coding`) and model listing (fetched from `https://models.dev/api.json` since Kimi's `/v1/models` returns 404).
+
 ### External Agent Runtime Integration (Future)
 
 Ronna should be **extensible** to integrate with external agent runtimes like Claude Code's teammate functionality. In this model, Ronna handles orchestration and inter-agent communication, while the agent itself runs inside another tool. Not v1, but the architecture should not preclude it.

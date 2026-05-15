@@ -21,3 +21,24 @@
 6. **Frontend `onSubmit` gate fixed** — Changed from `!chat.activeConversation` to `!convId` to avoid spurious duplicate conversation creation when the list is transiently stale.
 
 **Verified**: Runtime test shows streaming starts correctly, chat populates, and conversation list updates reactively.
+
+## Status (2026-05-15)
+
+### Completed
+- **Kimi for Coding provider** (`feat(kimi):`)
+  - Created `src-tauri/src/llm/kimi.rs` — `KimiModule` reusing `AnthropicProvider`
+  - Registered in `llm/mod.rs::build_registry()`
+  - Frontend: added `'kimi-for-coding'` to `ProviderType`, `PROVIDER_VENDORS`, `HttpProviderForm` vendor hints
+  - Fixed `list_models` 404: fetches from `https://models.dev/api.json`, parses `kimi-for-coding.models`, static fallback (kimi-k2-thinking, k2p5, kimi-k2.6)
+  - Fixed double `/v1` URL: `DEFAULT_BASE_URL = "https://api.kimi.com/coding"` + `normalize_base_url()` strips trailing `/v1`
+- **Fixed empty assistant message 400** in both `anthropic.rs` AND `render.rs`
+  - `effective_role` skips `streaming` | `streaming_tool_call` | `streaming_thinking` blocks
+  - Kimi uses `render::blocks_to_messages`, not the Anthropic-specific one
+- **Thinking blocks rendered as ContentPart::Text** in both `render.rs` implementations (reasoning sent to API)
+- **Rate-limit retry** (`feat(retry):`)
+  - Added `LlmError::RateLimited { retry_after_secs: Option<u64> }`
+  - `anthropic.rs` + `openai.rs` detect 429, parse `Retry-After` header
+  - `run_http_bind_loop` retries up to 5x: uses Retry-After as-is when present, else exponential backoff (2s→4s→8s→…, cap 300s)
+  - Emits `StreamEvent::ProviderStatus { label: "Rate limited, retrying in Ns…" }`
+  - Respects `CancellationToken` for immediate cancel on user interrupt
+

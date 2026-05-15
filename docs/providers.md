@@ -39,9 +39,23 @@ No changes to `lib.rs` commands, store, or registry needed.
 
 ## Provider-Specific Details
 
-### Anthropic / OpenAI / OpenRouter
+### Anthropic / OpenAI / OpenRouter / Kimi for Coding
 
 HTTP SSE streaming via `reqwest` + `eventsource_stream`. Config tables store `api_key` and optional `base_url`. OpenRouter adds `HTTP-Referer` and `X-Title` headers. All three share the same wire format differences handled internally.
+
+**Kimi for Coding** reuses the `AnthropicProvider` — it is wire-compatible with the Anthropic Messages API. Differences:
+- Base URL is `https://api.kimi.com/coding` (not `https://api.anthropic.com`); trailing `/v1` is normalized away since the endpoint already contains it
+- `list_models` fetches from `https://models.dev/api.json` (Kimi's `/v1/models` returns 404) with a static fallback
+- Supports the same SSE streaming, thinking blocks, and tool use as Anthropic
+
+### Rate-Limit Retry
+
+HTTP providers detect HTTP 429 (Rate Limited) responses. When a rate limit is hit:
+- The provider parses the `Retry-After` header (seconds) if present
+- The `run_http_bind_loop` retries up to 5 times with exponential backoff
+- Uses `Retry-After` as-is when provided, otherwise backs off 2s → 4s → 8s → ... capped at 300s
+- Emits `StreamEvent::ProviderStatus { label: "Rate limited, retrying in Ns..." }` so the UI shows progress
+- Respects `CancellationToken` — a user interrupt cancels retries immediately
 
 ### Claude Code
 

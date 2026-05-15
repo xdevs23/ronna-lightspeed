@@ -66,3 +66,7 @@ Every provider module's `stream()` method receives a `StreamContext` (config, me
 - An optional `session_id` for stateful providers (Claude Code CLI)
 
 The caller in `lib.rs` consumes the stream generically — it doesn't know or care whether events came from HTTP SSE (Anthropic/OpenAI) or NDJSON over stdout (Claude Code CLI). The `StreamEvent` enum is the universal currency.
+
+### Rate-Limit Resilience
+
+HTTP providers (`run_http_bind_loop`) transparently handle 429 Rate Limited responses. The retry loop (up to 5 attempts) uses the provider's `Retry-After` header when available, falling back to exponential backoff (2s → 4s → 8s … capped at 300s). Status events inform the UI of retry progress. The caller sees the stream as if the first request succeeded — no special handling needed.
