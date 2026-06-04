@@ -42,3 +42,17 @@
   - Emits `StreamEvent::ProviderStatus { label: "Rate limited, retrying in Ns…" }`
   - Respects `CancellationToken` for immediate cancel on user interrupt
 
+## Status (2026-06-04)
+
+### Kimi rearchitected: OpenAI-compatible + OAuth
+
+Supersedes the 2026-05-15 Kimi notes above (which described an Anthropic-compatible reuse and `models.dev` discovery — both no longer true).
+
+- **Own `KimiProvider`** speaking OpenAI chat-completions at `https://api.kimi.com/coding/v1`, with kimi-cli emulation headers (`X-Msh-*`, `User-Agent`). `list_models` hits `{base_url}/models`. (`refactor(kimi):`)
+- **OAuth device flow** (`kimi_oauth.rs`) against `auth.kimi.com`; tokens in `provider_kimi_oauth` (`kimi_store.rs`, replaces the old `provider_kimi` table via domain migration). Frontend `KimiAuthDialog.vue`.
+- **Token refresh persisted** — Kimi rotates refresh tokens, so refreshed access/refresh/expiry are written back in bind/stream paths and in `model_selector_action`; discarding them broke the next refresh (was causing recurring 401s).
+- **Sign-in button surfaced correctly** — `model_selector_action` does a real refresh to decide, not a local-timestamp check (401 can happen with a fresh-looking `expires_at`).
+- **`reasoning_content` on tool-call turns** — `kimi::blocks_to_wire_messages` keeps `streaming_thinking` in its assistant group and falls back to it for reasoning; grouping steps over skippable blocks so a turn isn't split. `StreamEvent::ThinkingEnd` now finalizes `streaming_thinking` → `thinking` in ingestion. Fixes the 400 "thinking is enabled but reasoning_content is missing." Covered by tests in `kimi.rs`.
+- SSE pipeline deduped into `execute_request`; legacy `stream()` routes through `stream_from_blocks`. `bind()` gained `provider_id` so providers can persist credentials.
+- Docs corrected: `providers.md`, `pitfalls.md`, `DECISIONS.md`, `store.md`. (`fix:` + `docs:`)
+

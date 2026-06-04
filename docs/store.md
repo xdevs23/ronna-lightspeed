@@ -50,7 +50,7 @@ Each block type has its own content table, keyed by `block_id` FK to `message_bl
 | `block_code` | `code` | language, content |
 | `block_tool_call` | `tool_call` | tool_call_id, name, input |
 | `block_tool_result` | `tool_result` | tool_call_id, content |
-| `block_thinking` | `thinking` | content |
+| `block_thinking` | `thinking`, `streaming_thinking` | content |
 
 ### Draft Tables
 
@@ -73,6 +73,7 @@ Drafts are mutable composer state, separate from immutable messages:
 | `provider_openrouter` | OpenRouter-specific config |
 | `provider_claude_code` | Claude Code CLI config (source, flake_url, binary_path, etc.) |
 | `provider_claude_code_sessions` | Conversation ↔ CLI session mapping |
+| `provider_kimi_oauth` | Kimi OAuth tokens (access_token, refresh_token, expires_at, base_url) |
 | `provider_cache` | Per-message per-provider wire representation cache |
 
 ### Other Tables
