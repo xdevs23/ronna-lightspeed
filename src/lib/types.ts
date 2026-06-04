@@ -123,6 +123,14 @@ export interface ClaudeCodeConfig {
   auth_status?: ClaudeCodeAuthStatus
 }
 
+// Kimi provider config (OAuth-based)
+export interface KimiConfig {
+  base_url?: string | null
+  access_token?: string | null
+  refresh_token?: string | null
+  expires_at?: number | null
+}
+
 export interface ClaudeCodeProbe {
   cli_path: string | null
   nix_available: boolean

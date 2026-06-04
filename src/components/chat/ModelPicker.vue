@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, onMounted, nextTick } from 'vue'
+import { ref, computed, onMounted, nextTick, watch } from 'vue'
 import type { ModelEntry } from '@/lib/types'
 import { recentModels, frequentModels } from '@/lib/tauri'
 import { useModelCatalog } from '@/stores/models'
@@ -9,6 +9,7 @@ import type { ModelPhase } from '@/stores/models'
 import ModelRow from './ModelRow.vue'
 import VirtualList from '@/components/shared/VirtualList.vue'
 import PopoverTransition from '@/components/shared/PopoverTransition.vue'
+import { invoke } from '@tauri-apps/api/core'
 
 const props = defineProps<{
   selected?: ModelEntry | null
@@ -34,6 +35,50 @@ const frequents = ref<ModelEntry[]>([])
 const loadedOnce = ref(false)
 
 const phase = computed((): ModelPhase => catalog.modelPhase(props.selected ?? null))
+
+const providerError = computed(() => {
+  if (!props.selected) return undefined
+  return catalog.providerError(props.selected.provider_id)
+})
+
+// Provider-decided action for the model selector error state.
+const selectorAction = ref<{ label: string; disabled: boolean; loading: boolean } | null>(null)
+const fetchingAction = ref(false)
+
+async function fetchSelectorAction() {
+  if (!props.selected || phase.value !== 'error') {
+    selectorAction.value = null
+    return
+  }
+  fetchingAction.value = true
+  try {
+    const action = await invoke<{ label: string; disabled: boolean; loading: boolean } | null>(
+      'get_model_selector_action',
+      { providerId: props.selected.provider_id },
+    )
+    selectorAction.value = action
+  } catch {
+    selectorAction.value = null
+  } finally {
+    fetchingAction.value = false
+  }
+}
+
+watch(() => [props.selected?.provider_id, phase.value], fetchSelectorAction, { immediate: true })
+
+async function handleActionClick() {
+  if (!props.selected || !selectorAction.value) return
+  selectorAction.value = { ...selectorAction.value, disabled: true, loading: true }
+  try {
+    await invoke('on_model_selector_action_clicked', {
+      providerId: props.selected.provider_id,
+    })
+    // Backend will emit a BusEvent to show the dialog.
+    // The button stays in loading state until the provider updates.
+  } catch {
+    selectorAction.value = { ...selectorAction.value, disabled: false, loading: false }
+  }
+}
 
 const triggerLabel = computed(() => {
   if (phase.value === 'provider_missing') {
@@ -177,10 +222,23 @@ onMounted(() => {
           class="text-[10px] text-on-surface-raised-muted truncate hidden sm:inline"
         >{{ triggerLabel.provider }}</span>
 
-        <AlertTriangle
-          v-if="phase === 'error'"
-          class="w-3 h-3 text-error ml-0.5 shrink-0"
-        />
+        <button
+          v-if="phase === 'error' && selectorAction"
+          :disabled="selectorAction.disabled || fetchingAction"
+          @click.stop="handleActionClick"
+          class="ml-0.5 shrink-0 flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-medium bg-error/10 text-error hover:bg-error/20 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+        >
+          <Loader2 v-if="selectorAction.loading || fetchingAction" class="w-3 h-3 animate-spin" />
+          <AlertTriangle v-else class="w-3 h-3" />
+          {{ selectorAction.label }}
+        </button>
+        <span
+          v-else-if="phase === 'error'"
+          :title="providerError || 'Model failed to load'"
+          class="ml-0.5 shrink-0 cursor-help"
+        >
+          <AlertTriangle class="w-3 h-3 text-error" />
+        </span>
         <Loader2
           v-else-if="phase === 'pending'"
           class="w-3 h-3 text-on-surface-raised-muted animate-spin ml-0.5 shrink-0"

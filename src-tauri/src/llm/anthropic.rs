@@ -561,7 +561,7 @@ impl ProviderModule for AnthropicModule {
         Box::pin(async move { self.store.summary(provider_id).await })
     }
 
-    fn bind(&self, _conversation_id: i64, config: serde_json::Value) -> (ProviderTx, ProviderRx) {
+    fn bind(&self, _conversation_id: i64, _provider_id: String, config: serde_json::Value) -> (ProviderTx, ProviderRx) {
         let (req_tx, req_rx) = tokio::sync::mpsc::unbounded_channel();
         let (resp_tx, resp_rx) = tokio::sync::mpsc::unbounded_channel();
 

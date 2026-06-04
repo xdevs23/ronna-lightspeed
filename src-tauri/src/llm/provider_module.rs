@@ -85,8 +85,9 @@ pub trait ProviderModule: Send + Sync {
     /// The channel is scoped to one conversation. Dropping the sender tears
     /// down the provider's internal tasks. `conversation_id` is used by
     /// providers that maintain per-conversation state (e.g., CC subprocess
-    /// sessions); HTTP providers ignore it.
-    fn bind(&self, conversation_id: i64, config: Value) -> (ProviderTx, ProviderRx);
+    /// sessions); HTTP providers ignore it. `provider_id` is used for
+    /// persisting refreshed credentials (e.g., OAuth token rotation).
+    fn bind(&self, conversation_id: i64, provider_id: String, config: Value) -> (ProviderTx, ProviderRx);
 
     /// Open a streaming connection to the LLM. The caller packs all needed
     /// data into `StreamContext`; the provider doesn't touch the DB here.
@@ -134,6 +135,20 @@ pub trait ProviderModule: Send + Sync {
     }
 
 
+    // --- Auth (optional) ---
+
+    /// Start an OAuth-style device flow. Returns auth metadata (verification
+    /// URI, user code, etc.) that the frontend displays to the user.
+    fn auth_start(&self, _config: Value) -> BoxFuture<'_, Result<Value, LlmError>> {
+        Box::pin(async { Err(LlmError::Config("auth not supported".into())) })
+    }
+
+    /// Poll the auth provider for tokens after the user has approved the
+    /// device code. Returns updated config with tokens.
+    fn auth_poll(&self, _config: Value, _poll_data: Value) -> BoxFuture<'_, Result<Value, LlmError>> {
+        Box::pin(async { Err(LlmError::Config("auth not supported".into())) })
+    }
+
     // --- Search (optional) ---
 
     /// Return a search provider backed by this provider instance, if the
@@ -146,6 +161,34 @@ pub trait ProviderModule: Send + Sync {
     ) -> Option<std::sync::Arc<dyn SearchProvider>> {
         None
     }
+
+    // --- Model selector action (optional) ---
+
+    /// Return the action to display in the model selector when this provider
+    /// instance is in an error state. `None` means no action button.
+    fn model_selector_action(
+        &self,
+        _provider_id: String,
+    ) -> BoxFuture<'_, Result<Option<ModelSelectorAction>, LlmError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    /// Called when the user clicks the model selector action button.
+    /// Returns provider-specific data (e.g. auth metadata) or null.
+    fn on_model_selector_action_clicked(
+        &self,
+        _provider_id: String,
+    ) -> BoxFuture<'_, Result<Option<Value>, LlmError>> {
+        Box::pin(async { Ok(None) })
+    }
+}
+
+/// Action configuration for the model selector error state.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ModelSelectorAction {
+    pub label: String,
+    pub disabled: bool,
+    pub loading: bool,
 }
 
 // ─── bind() helpers for HTTP-based providers ────────────────────────────────

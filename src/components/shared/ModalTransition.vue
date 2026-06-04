@@ -29,7 +29,7 @@ defineEmits<{
           leave-from-class="opacity-100 scale-100"
           leave-to-class="opacity-0 scale-95"
         >
-          <div v-if="open">
+          <div v-if="open" class="relative z-10">
             <slot />
           </div>
         </Transition>

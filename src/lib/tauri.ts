@@ -74,6 +74,9 @@ export const listProviderInstances = () =>
 export const getProviderConfig = (providerId: string) =>
   invoke<unknown>('get_provider_config', { providerId })
 
+export const saveProviderConfig = (providerId: string, config: unknown) =>
+  invoke<void>('save_provider_config', { providerId, config })
+
 export const saveProviderInstance = (
   id: string,
   typeId: string,
@@ -95,6 +98,12 @@ export function providerPreflight(
   channel.onmessage = onProgress
   return invoke<void>('provider_preflight', { providerId, onProgress: channel })
 }
+
+export const startProviderAuth = (providerType: string, config: unknown) =>
+  invoke<Record<string, unknown>>('start_provider_auth', { providerType, config })
+
+export const pollProviderAuth = (providerType: string, config: unknown, pollData: unknown) =>
+  invoke<Record<string, unknown>>('poll_provider_auth', { providerType, config, pollData })
 
 // --- Search provider commands ---
 

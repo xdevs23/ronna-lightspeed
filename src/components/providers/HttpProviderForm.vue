@@ -4,7 +4,7 @@ import type { HttpProviderConfig } from '@/lib/types'
 
 const props = defineProps<{
   modelValue: HttpProviderConfig
-  vendor: 'anthropic' | 'openai' | 'openrouter' | 'kimi-for-coding'
+  vendor: 'anthropic' | 'openai' | 'openrouter'
 }>()
 
 const emit = defineEmits<{

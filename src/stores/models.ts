@@ -16,6 +16,7 @@ export type ModelPhase =
 export const useModelCatalog = defineStore('modelCatalog', () => {
   const providerModels = shallowRef(new Map<string, ModelEntry[]>())
   const providerState = shallowRef(new Map<string, ProviderLoadState>())
+  const providerErrors = shallowRef(new Map<string, string>())
   const providersFetched = ref(false)
 
   const models = computed<ModelEntry[]>(() => {
@@ -40,6 +41,18 @@ export const useModelCatalog = defineStore('modelCatalog', () => {
     providerState.value = next
   }
 
+  function setError(id: string, message: string) {
+    const next = new Map(providerErrors.value)
+    next.set(id, message)
+    providerErrors.value = next
+  }
+
+  function clearError(id: string) {
+    const next = new Map(providerErrors.value)
+    next.delete(id)
+    providerErrors.value = next
+  }
+
   function setModels(id: string, entries: ModelEntry[]) {
     const next = new Map(providerModels.value)
     next.set(id, entries)
@@ -58,14 +71,17 @@ export const useModelCatalog = defineStore('modelCatalog', () => {
 
   async function loadProvider(provider: ProviderInstance) {
     setState(provider.id, 'loading')
+    clearError(provider.id)
     try {
       const infos = await listModels(provider.id)
       setModels(provider.id, toEntries(provider, infos))
       setState(provider.id, 'ready')
       console.info(`[catalog] provider ready: ${provider.name} (${provider.id}) — ${infos.length} models`)
     } catch (e) {
+      const message = e instanceof Error ? e.message : String(e)
       console.error(`[catalog] loadProvider failed: ${provider.name} (${provider.id})`, e)
       setState(provider.id, 'error')
+      setError(provider.id, message)
     }
   }
 
@@ -102,11 +118,16 @@ export const useModelCatalog = defineStore('modelCatalog', () => {
     await Promise.allSettled(pending.map(loadProvider))
   }
 
+  function providerError(id: string): string | undefined {
+    return providerErrors.value.get(id)
+  }
+
   function invalidate() {
     providerModels.value = new Map()
     providerState.value = new Map()
+    providerErrors.value = new Map()
     providersFetched.value = false
   }
 
-  return { models, loadingCount, modelPhase, load, invalidate }
+  return { models, loadingCount, modelPhase, providerError, load, invalidate }
 })

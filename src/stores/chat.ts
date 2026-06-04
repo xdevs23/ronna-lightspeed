@@ -20,6 +20,9 @@ export const useChatStore = defineStore('chat', () => {
   /** Bumped on each SearchProvidersChanged event. Components watch this to reload. */
   const searchProvidersVersion = ref(0)
 
+  // Provider dialog request from backend
+  const showProviderDialog = ref<{ providerId: string; providerType: string; dialog: string } | null>(null)
+
   const activeConversation = computed(() =>
     activeConversationId.value
       ? conversations.value.find((c) => c.id === activeConversationId.value) ?? null
@@ -321,6 +324,15 @@ export const useChatStore = defineStore('chat', () => {
         break
       }
 
+      case 'show_provider_dialog': {
+        showProviderDialog.value = {
+          providerId: event.provider_id,
+          providerType: event.provider_type,
+          dialog: event.dialog,
+        }
+        break
+      }
+
     }
   }
 
@@ -353,6 +365,7 @@ export const useChatStore = defineStore('chat', () => {
     unlinkFromParent,
     updateConversation,
     searchProvidersVersion,
+    showProviderDialog,
     handleBusEvent,
   }
 })

@@ -185,7 +185,13 @@ async fn handle_stream_event(
         }
 
         StreamEvent::ThinkingEnd => {
-            *current_thinking_block = None;
+            if let Some(block_id) = current_thinking_block.take() {
+                if let Ok(Some(content)) = store.get_thinking_block_content(block_id).await {
+                    if !content.is_empty() {
+                        let _ = store.insert_thinking_block_with_content(conv_id, Role::Assistant, content).await;
+                    }
+                }
+            }
         }
 
         // ── Data integrity final persist ─────────────────────────

@@ -248,7 +248,7 @@ async fn ensure_provider(
         .await
         .ok()??;
 
-    let (tx, rx) = module.bind(conv_id, config);
+    let (tx, rx) = module.bind(conv_id, conv.model.provider_id.clone(), config);
 
     let streaming = Arc::new(std::sync::atomic::AtomicBool::new(false));
     tokio::spawn(run_fulfillment_ingestion(

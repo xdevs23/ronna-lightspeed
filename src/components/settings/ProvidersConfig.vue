@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, watch, nextTick } from 'vue'
-import type { ProviderInstance, ProviderType, HttpProviderConfig, ClaudeCodeConfig } from '@/lib/types'
+import type { ProviderInstance, ProviderType, HttpProviderConfig, ClaudeCodeConfig, KimiConfig } from '@/lib/types'
 import {
   listProviderInstances,
   saveProviderInstance,
@@ -14,6 +14,7 @@ import ActionButton from '@/components/shared/ActionButton.vue'
 import PopoverTransition from '@/components/shared/PopoverTransition.vue'
 import ModalTransition from '@/components/shared/ModalTransition.vue'
 import HttpProviderForm from '@/components/providers/HttpProviderForm.vue'
+import KimiProviderForm from '@/components/providers/KimiProviderForm.vue'
 import ClaudeCodeForm from '@/components/providers/ClaudeCodeForm.vue'
 
 const catalog = useModelCatalog()
@@ -51,14 +52,14 @@ const PROVIDER_VENDORS: { id: ProviderType; label: string; description: string }
   { id: 'anthropic', label: 'Anthropic', description: 'Claude models via Messages API' },
   { id: 'openai', label: 'OpenAI', description: 'GPT, o-series, or any compatible API' },
   { id: 'openrouter', label: 'OpenRouter', description: 'Unified access to hundreds of models' },
-  { id: 'kimi-for-coding', label: 'Kimi for Coding', description: 'Kimi K2 models via Anthropic-compatible API' },
+  { id: 'kimi-for-coding', label: 'Kimi for Coding', description: 'Kimi K2 models via OAuth device flow' },
   { id: 'claude_code', label: 'Claude Code', description: 'Claude CLI with tool use and agentic coding' },
 ]
 
 const vendorLabel = (type: ProviderType) =>
   PROVIDER_VENDORS.find((v) => v.id === type)?.label ?? type
 
-function defaultConfig(type: ProviderType): HttpProviderConfig | ClaudeCodeConfig {
+function defaultConfig(type: ProviderType): HttpProviderConfig | ClaudeCodeConfig | KimiConfig {
   if (type === 'claude_code') {
     return {
       source: 'auto_detect',
@@ -67,6 +68,9 @@ function defaultConfig(type: ProviderType): HttpProviderConfig | ClaudeCodeConfi
       use_subscription: true,
       api_key: null,
     }
+  }
+  if (type === 'kimi-for-coding') {
+    return { base_url: null, access_token: null, refresh_token: null, expires_at: null }
   }
   return { api_key: '', base_url: null }
 }
@@ -81,6 +85,11 @@ const canSave = computed(() => {
     if (cc.source === 'absolute_path' && !cc.binary_path?.trim()) return false
     if (!cc.use_subscription && !cc.api_key?.trim()) return false
     return true
+  }
+
+  if (type === 'kimi-for-coding') {
+    const kc = config as KimiConfig
+    return !!kc.access_token?.trim()
   }
 
   const http = config as HttpProviderConfig
@@ -304,11 +313,16 @@ async function removeProvider(id: string) {
           </div>
 
           <!-- Dynamic config form -->
+          <KimiProviderForm
+            v-if="editing.type === 'kimi-for-coding'"
+            :model-value="(editing.config as KimiConfig)"
+            @update:model-value="editing.config = $event"
+          />
           <HttpProviderForm
-            v-if="editing.type !== 'claude_code'"
+            v-else-if="editing.type !== 'claude_code'"
             :model-value="(editing.config as HttpProviderConfig)"
             @update:model-value="editing.config = $event"
-            :vendor="(editing.type as 'anthropic' | 'openai' | 'openrouter' | 'kimi-for-coding')"
+            :vendor="(editing.type as 'anthropic' | 'openai' | 'openrouter')"
           />
           <ClaudeCodeForm
             v-else

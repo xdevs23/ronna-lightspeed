@@ -20,6 +20,7 @@ import ThinkingBlock from './ThinkingBlock.vue'
 import ToolCallBlock from './ToolCallBlock.vue'
 import ToolResultBlock from './ToolResultBlock.vue'
 import SearchActivityBlock from './SearchActivityBlock.vue'
+import { getProviderDialog } from '@/composables/useProviderDialogs'
 
 const chat = useChatStore()
 const settings = useSettingsStore()
@@ -32,6 +33,23 @@ const { selection, clear: clearSelection } = useTextSelection(scrollEl)
 const editingBlockId = ref<number | null>(null)
 const forkMenuBlockId = ref<number | null>(null)
 const renderedToolResults = ref(new Set<string>())
+
+// Provider dialog from backend event
+const activeDialog = computed(() => {
+  const req = chat.showProviderDialog
+  if (!req) return null
+  const component = getProviderDialog(req.providerType, req.dialog)
+  return component ? { component, providerId: req.providerId } : null
+})
+
+function closeProviderDialog() {
+  chat.showProviderDialog = null
+}
+
+function onDialogSuccess() {
+  catalog.load()
+  closeProviderDialog()
+}
 
 const activeModel = computed((): ModelEntry | null =>
   chat.activeConversation?.model ?? settings.chatModelEntry,
@@ -523,6 +541,16 @@ function hasToolCall(toolCallId: string): boolean {
       @model-select="onModelSelect"
       @search-select="onSearchSelect"
       @toggle-follow="toggle"
+    />
+
+    <!-- Provider dialog -->
+    <component
+      :is="activeDialog?.component"
+      v-if="activeDialog"
+      :provider-id="activeDialog.providerId"
+      :open="true"
+      @close="closeProviderDialog"
+      @success="onDialogSuccess"
     />
   </div>
 </template>

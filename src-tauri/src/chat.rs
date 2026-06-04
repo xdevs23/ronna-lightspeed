@@ -217,6 +217,14 @@ pub enum BusEvent {
     /// virtual providers rebuilt after ProvidersChanged).
     /// Frontend reloads search provider list.
     SearchProvidersChanged {},
+
+    /// Provider requested a dialog to be shown.
+    /// Frontend looks up the registered dialog for this provider_type and dialog name.
+    ShowProviderDialog {
+        provider_id: String,
+        provider_type: String,
+        dialog: String,
+    },
 }
 
 /// The outcome of a tool call, as stored in the DB.
@@ -248,7 +256,8 @@ impl BusEvent {
             Self::UnlatchAll { .. }
             | Self::ConversationsChanged { .. }
             | Self::ProvidersChanged { .. }
-            | Self::SearchProvidersChanged { .. } => None,
+            | Self::SearchProvidersChanged { .. }
+            | Self::ShowProviderDialog { .. } => None,
         }
     }
 }

@@ -121,6 +121,28 @@ async fn get_provider_config(
 }
 
 #[tauri::command]
+async fn save_provider_config(
+    provider_id: String,
+    config: serde_json::Value,
+    store: tauri::State<'_, Store>,
+    registry: tauri::State<'_, Deferred<ProviderRegistry>>,
+) -> Result<(), String> {
+    let registry = registry.get().await;
+    let instance = store
+        .find_provider_instance(provider_id.clone())
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("provider {provider_id} not found"))?;
+
+    let module = registry
+        .get(&instance.provider_type)
+        .ok_or_else(|| format!("unknown provider type: {}", instance.provider_type))?;
+
+    module.save_config(provider_id, config).await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn save_provider_instance(
     id: String,
     type_id: String,
@@ -288,6 +310,75 @@ async fn provider_preflight(
         .map_err(|e| e.to_string())?;
 
     Ok(())
+}
+
+#[tauri::command]
+async fn start_provider_auth(
+    provider_type: String,
+    config: serde_json::Value,
+    registry: tauri::State<'_, Deferred<ProviderRegistry>>,
+) -> Result<serde_json::Value, String> {
+    let registry = registry.get().await;
+    let module = registry
+        .get(&provider_type)
+        .ok_or_else(|| format!("unknown provider type: {}", provider_type))?;
+
+    module.auth_start(config).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn poll_provider_auth(
+    provider_type: String,
+    config: serde_json::Value,
+    poll_data: serde_json::Value,
+    registry: tauri::State<'_, Deferred<ProviderRegistry>>,
+) -> Result<serde_json::Value, String> {
+    let registry = registry.get().await;
+    let module = registry
+        .get(&provider_type)
+        .ok_or_else(|| format!("unknown provider type: {}", provider_type))?;
+
+    module.auth_poll(config, poll_data).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn get_model_selector_action(
+    provider_id: String,
+    store: tauri::State<'_, Store>,
+    registry: tauri::State<'_, Deferred<ProviderRegistry>>,
+) -> Result<Option<llm::provider_module::ModelSelectorAction>, String> {
+    let registry = registry.get().await;
+    let instance = store
+        .find_provider_instance(provider_id.clone())
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("provider {} not found", provider_id))?;
+
+    let module = registry
+        .get(&instance.provider_type)
+        .ok_or_else(|| format!("unknown provider type: {}", instance.provider_type))?;
+
+    module.model_selector_action(provider_id).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn on_model_selector_action_clicked(
+    provider_id: String,
+    store: tauri::State<'_, Store>,
+    registry: tauri::State<'_, Deferred<ProviderRegistry>>,
+) -> Result<Option<serde_json::Value>, String> {
+    let registry = registry.get().await;
+    let instance = store
+        .find_provider_instance(provider_id.clone())
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("provider {} not found", provider_id))?;
+
+    let module = registry
+        .get(&instance.provider_type)
+        .ok_or_else(|| format!("unknown provider type: {}", instance.provider_type))?;
+
+    module.on_model_selector_action_clicked(provider_id).await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -687,6 +778,7 @@ pub fn run() {
     builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
+        .plugin(tauri_plugin_shell::init())
         .setup(|app| {
             platform::ensure_directories(app)?;
 
@@ -722,7 +814,7 @@ pub fn run() {
             app.manage(deferred_manager);
             app.manage(deferred_search);
             app.manage(deferred_file_store);
-            app.manage(bus);
+            app.manage(bus.clone());
             app.manage(tool_registry);
             app.manage(mcp_server.clone());
 
@@ -736,7 +828,7 @@ pub fn run() {
                 let mcp = handle.state::<std::sync::Arc<runtime::mcp::McpServer>>();
 
                 tracing::info!("deferred init: building registry");
-                let registry = llm::build_registry((*mcp).clone(), tx).await;
+                let registry = llm::build_registry((*mcp).clone(), tx, handle.clone()).await;
                 tracing::info!("deferred init: registry built");
 
                 let manager = SessionManager::load(&store).await;
@@ -812,6 +904,7 @@ pub fn run() {
             probe_provider,
             list_provider_instances,
             get_provider_config,
+            save_provider_config,
             save_provider_instance,
             delete_provider_instance,
             list_models,
@@ -853,6 +946,10 @@ pub fn run() {
             turns::unlatch_all,
             turns::subscribe_event_bus,
             log_frontend,
+            start_provider_auth,
+            poll_provider_auth,
+            get_model_selector_action,
+            on_model_selector_action_clicked,
         ])
         .run(tauri::generate_context!())
         .expect("failed to run Ronna Lightspeed");

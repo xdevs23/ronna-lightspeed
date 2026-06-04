@@ -490,7 +490,7 @@ impl ProviderModule for ClaudeCodeModule {
         Box::pin(async { Ok(probe_system()) })
     }
 
-    fn bind(&self, conversation_id: i64, config: serde_json::Value) -> (ProviderTx, ProviderRx) {
+    fn bind(&self, conversation_id: i64, _provider_id: String, config: serde_json::Value) -> (ProviderTx, ProviderRx) {
         let (req_tx, req_rx) = mpsc::unbounded_channel();
         let (resp_tx, resp_rx) = mpsc::unbounded_channel();
 

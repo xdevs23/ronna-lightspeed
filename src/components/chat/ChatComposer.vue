@@ -201,6 +201,7 @@ defineExpose({ insertQuote, setBlocks, saveNow, reset })
         <ModelPicker
           :selected="activeModel"
           :locked="!!conversationId"
+          :error="error"
           @select="emit('model-select', $event)"
         />
         <SearchPicker

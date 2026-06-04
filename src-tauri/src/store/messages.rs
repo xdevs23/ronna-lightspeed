@@ -124,6 +124,22 @@ impl Store {
         }).await
     }
 
+    pub async fn insert_thinking_block_with_content(
+        &self,
+        conversation_id: i64,
+        role: Role,
+        content: String,
+    ) -> Result<i64, StoreError> {
+        self.run(move |conn| {
+            let block_id = insert_block(conn, conversation_id, "thinking")?;
+            conn.execute(
+                "INSERT INTO block_thinking (block_id, role, content) VALUES (?1, ?2, ?3)",
+                params![block_id, role.as_str(), content],
+            )?;
+            Ok(block_id)
+        }).await
+    }
+
     pub async fn insert_tool_call_block(
         &self,
         conversation_id: i64,
@@ -187,6 +203,21 @@ impl Store {
         self.run(move |conn| {
             conn.query_row(
                 "SELECT input FROM block_streaming_tool_call WHERE block_id = ?1",
+                [block_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
+        }).await
+    }
+
+    pub async fn get_thinking_block_content(
+        &self,
+        block_id: i64,
+    ) -> Result<Option<String>, StoreError> {
+        self.run(move |conn| {
+            conn.query_row(
+                "SELECT content FROM block_thinking WHERE block_id = ?1",
                 [block_id],
                 |row| row.get(0),
             )

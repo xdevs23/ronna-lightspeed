@@ -50,7 +50,7 @@ fn opt_str_field<'a>(block: &'a Block, key: &str) -> Option<&'a str> {
 /// should be excluded (thinking, status, streaming).
 fn render_block(block: &Block) -> Option<String> {
     match block.block_type.as_str() {
-        "text" => Some(render_text(str_field(block, "content"))),
+        "text" | "system_prompt" => Some(render_text(str_field(block, "content"))),
         "quote" => Some(render_quote(str_field(block, "text"))),
         "code" => Some(render_code(
             opt_str_field(block, "language"),

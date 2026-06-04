@@ -3,6 +3,8 @@ pub mod claude_code;
 pub mod config;
 pub mod http_store;
 pub mod kimi;
+pub mod kimi_oauth;
+pub mod kimi_store;
 pub mod openai;
 pub mod provider_module;
 pub mod providers;
@@ -35,12 +37,13 @@ pub(crate) trait LlmProvider: Send + Sync {
 pub async fn build_registry(
     mcp: std::sync::Arc<crate::runtime::mcp::McpServer>,
     tx: crate::store::StoreTx,
+    app_handle: tauri::AppHandle,
 ) -> ProviderRegistry {
     let mut registry = ProviderRegistry::new();
     registry.register(Box::new(anthropic::AnthropicModule::new(tx.clone()).await));
     registry.register(Box::new(openai::OpenAiModule::new(tx.clone()).await));
     registry.register(Box::new(openai::OpenRouterModule::new(tx.clone()).await));
-    registry.register(Box::new(kimi::KimiModule::new(tx.clone()).await));
+    registry.register(Box::new(kimi::KimiModule::new(tx.clone(), app_handle).await));
     registry.register(Box::new(claude_code::ClaudeCodeModule::new(mcp, tx).await));
     registry
 }

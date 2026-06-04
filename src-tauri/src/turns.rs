@@ -447,7 +447,7 @@ impl ConversationActor {
         config["work_dir"] =
             serde_json::Value::String(work_dir.to_string_lossy().into_owned());
 
-        let (provider_tx, provider_rx) = module.bind(self.id, config);
+        let (provider_tx, provider_rx) = module.bind(self.id, conv.model.provider_id.clone(), config);
 
         crate::ingestion::spawn_channel(
             self.id,
