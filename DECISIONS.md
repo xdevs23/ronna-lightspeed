@@ -588,7 +588,7 @@ A global `IN_FLIGHT` static tracks tool calls being executed per conversation (`
 
 Ronna does **not run models** - it **calls them** via APIs. Two interfaces: OpenAI-compatible and Anthropic-compatible. This covers virtually all providers since most have adopted one of these two formats.
 
-**Kimi for Coding** is an Anthropic-compatible provider that reuses the same `AnthropicProvider` — its Messages API is wire-compatible. The only provider-specific logic is base URL normalization (`https://api.kimi.com/coding`) and model listing (fetched from `https://models.dev/api.json` since Kimi's `/v1/models` returns 404).
+**Kimi for Coding** is an **OpenAI-compatible** provider with its own `KimiProvider` (it emulates the kimi-cli client: `X-Msh-*` headers, OpenAI chat-completions wire format at `https://api.kimi.com/coding/v1`). It authenticates via **OAuth device flow** against `auth.kimi.com` rather than a static API key, with rotating refresh tokens that must be persisted on every refresh. Thinking is preserved as `reasoning_content` via a Kimi-specific wire renderer. See `docs/providers.md` for the full provider and OAuth behavior.
 
 ### External Agent Runtime Integration (Future)
 

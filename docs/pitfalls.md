@@ -45,17 +45,28 @@ Never hold a `MutexGuard` across an `.await` point. `std::sync::MutexGuard` is `
 
 ### Empty Assistant Message 400
 
-When rendering blocks to provider messages, `streaming`, `streaming_tool_call`, and `streaming_thinking` blocks must be excluded from `effective_role` grouping. If they are treated as assistant blocks, the resulting message has no content parts, causing a 400 error: "the message at position N with role 'assistant' must not be empty."
+An assistant message with no `content` and no `tool_calls` is rejected: "the message at position N with role 'assistant' must not be empty." The trap is unfinalized `streaming`/`streaming_tool_call` blocks — their content is carried by their finalized `text`/`tool_call` siblings, so if they're treated as standalone assistant blocks the resulting message is empty.
 
-This affects both `anthropic::blocks_to_messages` and `render::blocks_to_messages`. Kimi uses the render module, not the Anthropic-specific one.
+The rule is **not** "exclude every streaming block." `reasoning_content` (see below) is a *rider* on a message, never a payload that justifies emitting one — guard emission on `content || tool_calls`, and let reasoning attach only when the message is already valid. A lone thinking/`streaming_thinking` block must produce no message at all.
+
+### `reasoning_content` Missing on Tool-Call Turns (Kimi 400)
+
+Kimi rejects a request when thinking is enabled but an assistant tool-call message lacks `reasoning_content`: "thinking is enabled but reasoning_content is missing in assistant tool call message at index N."
+
+Two interacting causes, both in `kimi::blocks_to_wire_messages`:
+
+1. **Dropped reasoning.** If `streaming_thinking` is excluded from `effective_role`, an interrupted/un-finalized turn loses its only reasoning record. Keep `streaming_thinking` in the assistant group and use it as a fallback when no finalized `thinking` sibling exists. Priority: finalized `thinking` → `streaming_thinking` → empty string (thinking on) → omit (thinking off).
+2. **Split turn.** The grouping loop must step *over* skippable (`None`-role) blocks within a same-role run, not terminate on them. A `streaming_tool_call` sitting between a `streaming_thinking` and its `tool_call` would otherwise split one assistant turn into two messages, stranding the reasoning on the wrong one.
+
+Finalization belongs in ingestion: `StreamEvent::ThinkingEnd` converts the `streaming_thinking` block into a real `thinking` block (mirroring what Claude Code does via `ContentFinal { FinalContentBlock::Thinking }`). New conversations get a finalized block; the wire-renderer fallback covers pre-finalization data.
 
 ### Thinking Blocks in Render Pipeline
 
-`thinking` blocks must be rendered as `ContentPart::Text` in the message pipeline. If they are silently dropped or rendered as a non-text type, the provider receives an empty assistant message and rejects the request.
+`thinking` blocks must be rendered as text content in the message pipeline (`ContentPart::Text` in the generic render path, `reasoning_content` for Kimi). If they are silently dropped, the provider receives an empty assistant message and rejects the request.
 
 ### Provider-Specific Render Paths
 
-Not all providers use the same block-to-message conversion. Anthropic uses `anthropic::blocks_to_messages` directly; Kimi and other Anthropic-compatible providers go through `render::blocks_to_messages`. A fix in one path does not automatically fix the other. When adding a new provider, verify which render path it uses.
+Not all providers use the same block-to-message conversion. Anthropic uses `anthropic::blocks_to_messages`. Kimi has its **own** `kimi::blocks_to_wire_messages` (it must preserve thinking as `reasoning_content`, which the generic path merges into text). Other OpenAI-compatible providers go through `render::blocks_to_messages`. A fix in one path does not automatically fix the others. When adding a new provider, verify which render path it uses.
 
 ### Reactive Map Updates
 

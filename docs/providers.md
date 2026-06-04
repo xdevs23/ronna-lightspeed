@@ -41,12 +41,21 @@ No changes to `lib.rs` commands, store, or registry needed.
 
 ### Anthropic / OpenAI / OpenRouter / Kimi for Coding
 
-HTTP SSE streaming via `reqwest` + `eventsource_stream`. Config tables store `api_key` and optional `base_url`. OpenRouter adds `HTTP-Referer` and `X-Title` headers. All three share the same wire format differences handled internally.
+HTTP SSE streaming via `reqwest` + `eventsource_stream`. Config tables store `api_key` and optional `base_url` (Kimi instead stores OAuth tokens — see below). OpenRouter adds `HTTP-Referer` and `X-Title` headers. Wire-format differences are handled internally per provider.
 
-**Kimi for Coding** reuses the `AnthropicProvider` — it is wire-compatible with the Anthropic Messages API. Differences:
-- Base URL is `https://api.kimi.com/coding` (not `https://api.anthropic.com`); trailing `/v1` is normalized away since the endpoint already contains it
-- `list_models` fetches from `https://models.dev/api.json` (Kimi's `/v1/models` returns 404) with a static fallback
-- Supports the same SSE streaming, thinking blocks, and tool use as Anthropic
+**Kimi for Coding** has its own `KimiProvider` (not a reuse of Anthropic) speaking the **OpenAI-compatible** chat-completions wire format with kimi-cli emulation headers. Details:
+- Base URL defaults to `https://api.kimi.com/coding/v1`; `normalize_base_url` ensures a single trailing `/v1`. Chat hits `{base_url}/chat/completions`, models hit `{base_url}/models`
+- Sends `X-Msh-*` headers (`X-Msh-Platform: kimi_cli`, version, device name/model/id) plus a kimi-cli `User-Agent` to match the official client
+- Has its own `blocks_to_wire_messages` — thinking must be preserved as `reasoning_content`, which the generic render path would otherwise merge into text (see pitfalls.md)
+- Thinking is controlled per-request (`thinking` + `reasoning_effort`); when enabled, every assistant message must carry `reasoning_content` or the API 400s
+
+#### OAuth (device flow)
+
+Kimi authenticates via OAuth device flow against `auth.kimi.com`, not a static API key. `kimi_oauth.rs` owns the flow; `kimi_store.rs` persists `access_token` / `refresh_token` / `expires_at`.
+
+- **Sign in**: `start_device_auth` → user visits the verification URI → `poll_device_token` exchanges the device code for tokens. Driven from the frontend via `KimiAuthDialog.vue`.
+- **Refresh**: `ensure_fresh_token` refreshes when the stored `expires_at` is near; `do_refresh_token` exchanges the refresh token. **Refreshed tokens (access + rotated refresh + new expiry) must be persisted** — Kimi rotates refresh tokens, so discarding the new one breaks the *next* refresh. This persistence happens in the bind/stream paths and in `model_selector_action`.
+- **Expiry vs. invalidity**: a token can be rejected (401) even when `expires_at` looks fresh (server revocation, clock skew). `model_selector_action` therefore does a *real* refresh to decide whether to surface the "Sign in" button — it does not trust the local timestamp alone. On `invalid_grant` the refresh returns `SessionExpired` and the button is shown.
 
 ### Rate-Limit Retry
 
