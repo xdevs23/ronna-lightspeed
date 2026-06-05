@@ -10,7 +10,7 @@ A fork is a single `Store::fork_continuation(source, at_block, Continuation, mod
 - **`Edit(blocks)`** — fork up to a point, replace the user input with edited blocks.
 - **`NewThread`** — start a detached conversation (no parent) from a point.
 
-**Why one transaction:** forking was once frontend orchestration — several store calls stitched together with ad-hoc text reconstruction — which could leave a half-built fork if anything failed mid-sequence, and duplicated logic the scheduler should own. Collapsing it into one atomic store operation means the scheduler observes a fork as a single coherent change, and the three cases stay cleanly separated instead of branching through shared mutation code. See AUDIT.md item 9 and DECISIONS.md → "Fork Architecture".
+**Why one transaction:** forking was once frontend orchestration — several store calls stitched together with ad-hoc text reconstruction — which could leave a half-built fork if anything failed mid-sequence, and duplicated logic the scheduler should own. Collapsing it into one atomic store operation means the scheduler observes a fork as a single coherent change, and the three cases stay cleanly separated instead of branching through shared mutation code. See DECISIONS.md → "Fork Architecture".
 
 **Why a typed enum over flags:** the three forks differ in what they do with the branch-point input, not in degree. An enum makes the cases exhaustive and self-documenting; boolean flags (`edit`, `newThread`, `background`) allowed nonsensical combinations.
 

@@ -12,13 +12,13 @@ There is no message abstraction. A conversation is an ordered list of **blocks**
 
 A conversation's "active vs. idle" status is **inferred from block data** — e.g. a `tool_call` with no matching `tool_result` means work is pending. There is no `state`/`inactive_reason` column (they existed once and were dropped). "Latching" — suppressing auto-resumption of an interrupted conversation on restart — is **in-memory, session-scoped** signal per conversation actor, never persisted.
 
-**Why:** the blocks already encode whether a conversation is mid-turn; a separate status column is a second source of truth that can disagree with them. Latching is a property of *this* app run, not of the data, so persisting it would be wrong on the next launch. See AUDIT.md items 2 and 8.
+**Why:** the blocks already encode whether a conversation is mid-turn; a separate status column is a second source of truth that can disagree with them. Latching is a property of *this* app run, not of the data, so persisting it would be wrong on the next launch. See DECISIONS.md → "Conversation State — Derived, Not Stored".
 
 ## Titles and other derived facts live in `metadata`
 
 Conversation titles are not a column on `conversations`. They are produced by the same blocks → provider → events → blocks cycle as chat (a policy watcher requests a title, a fulfillment actor generates one) and stored in a generic `metadata` table.
 
-**Why:** a title is generated content with its own lifecycle (volatile until confirmed, regenerated on edit). Treating it as just another reactive output — rather than a special column with bespoke update paths — means it reuses the whole streaming/actor machinery instead of duplicating it. See AUDIT.md item 5.
+**Why:** a title is generated content with its own lifecycle (volatile until confirmed, regenerated on edit). Treating it as just another reactive output — rather than a special column with bespoke update paths — means it reuses the whole streaming/actor machinery instead of duplicating it. See DECISIONS.md → "Metadata Architecture".
 
 ## Schema evolution
 
