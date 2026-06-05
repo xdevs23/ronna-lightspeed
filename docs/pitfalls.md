@@ -39,7 +39,7 @@ The verbose stream-json output produces NDJSON with event types `system`, `rate_
 
 ### Async + Mutex Boundaries
 
-Never hold a `MutexGuard` across an `.await` point. `std::sync::MutexGuard` is `!Send` — even if the compiler allowed it (it won't), you'd deadlock the tokio runtime. Extract all data from the store **before** the async boundary (provider `stream()` call), then pass owned data forward.
+Never hold a `MutexGuard` across an `.await` point. `std::sync::MutexGuard` is `!Send` — even if the compiler allowed it (it won't), you'd deadlock the tokio runtime. Extract all data from the store **before** the async boundary (the provider engagement), then pass owned data forward.
 
 ## Frontend
 

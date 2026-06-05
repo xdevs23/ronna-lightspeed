@@ -1,113 +1,46 @@
 # Data Store
 
-## Concurrency Model
+## Blocks are the only content unit
 
-The store wraps a `Mutex<Connection>`. SQLite in WAL mode supports concurrent reads, but rusqlite's `Connection` is `!Send` — the mutex serializes access.
+There is no message abstraction. A conversation is an ordered list of **blocks** (`text`, `thinking`, `tool_call`, `tool_result`, `code`, status, search results, …); a block belongs to one or more conversations through the `conversation_blocks` junction.
 
-### `with_conn` Pattern
+**Why no message rows:** a "message" is just a contiguous run of blocks of one role — a presentation grouping, not a storage unit. Modelling it as a row forced every feature (forking, tool loops, partial edits, thinking finalization) to reconcile two granularities. Blocks-only means one granularity everywhere, and the wire-message grouping happens at render time in each provider.
 
-Public API: `store.with_conn(|conn| { ... })`. The mutex is acquired once, the closure runs, the lock is released. Callers never see the `MutexGuard`.
+**Why a junction (not `conversation_id` on the block):** forking. Two conversations can reference the exact same block row. A fork copies junction rows, never block content — so it is cheap and content is never duplicated. Deleting a conversation drops its junction rows; blocks still referenced elsewhere survive (`ON DELETE CASCADE` on the junction, with orphan GC for blocks nothing points to).
 
-This exists to prevent deadlocks. The earlier pattern exposed `MutexGuard` via `store.connection()`, which allowed callers to hold the lock while calling other store methods that also tried to lock — instant deadlock with `std::sync::Mutex` (non-reentrant). The closure pattern makes this impossible: the lock scope is exactly the closure body.
+## State is derived, not stored
 
-Most store methods still use the internal `self.conn()` directly (they're leaf operations that don't call other store methods). `with_conn` is for **callers outside the store** (mainly `lib.rs` Tauri commands) that need to do multiple store operations under a single lock.
+A conversation's "active vs. idle" status is **inferred from block data** — e.g. a `tool_call` with no matching `tool_result` means work is pending. There is no `state`/`inactive_reason` column (they existed once and were dropped). "Latching" — suppressing auto-resumption of an interrupted conversation on restart — is **in-memory, session-scoped** signal per conversation actor, never persisted.
 
-## SQLite Pragmas
+**Why:** the blocks already encode whether a conversation is mid-turn; a separate status column is a second source of truth that can disagree with them. Latching is a property of *this* app run, not of the data, so persisting it would be wrong on the next launch. See AUDIT.md items 2 and 8.
 
-Applied on every connection open (see THE_RIGHT_WAY.md §15):
+## Titles and other derived facts live in `metadata`
 
-| Pragma | Value | Why |
-|--------|-------|-----|
-| `journal_mode` | `WAL` | Readers never block writers |
-| `synchronous` | `NORMAL` | Fsync only on checkpoint, not per-commit |
-| `foreign_keys` | `ON` | Referential integrity enforced |
-| `busy_timeout` | `5000` | Wait up to 5s on lock contention |
-| `cache_size` | `-8000` | 8 MB page cache |
+Conversation titles are not a column on `conversations`. They are produced by the same blocks → provider → events → blocks cycle as chat (a policy watcher requests a title, a fulfillment actor generates one) and stored in a generic `metadata` table.
 
-Status changes are microsecond WAL appends (free). Streaming text is batched ~500ms. Only power failure (not app crash) can lose the last ~1s.
+**Why:** a title is generated content with its own lifecycle (volatile until confirmed, regenerated on edit). Treating it as just another reactive output — rather than a special column with bespoke update paths — means it reuses the whole streaming/actor machinery instead of duplicating it. See AUDIT.md item 5.
 
-## Schema
+## Schema evolution
 
-Clean-slate design (THE_RIGHT_WAY.md §14). No migration history from the old database.
+Two mechanisms, by scope:
 
-### Core Tables
+- **`user_version`** — the core schema's linear migration counter (PRAGMA-backed). Forward-only steps.
+- **`domain_migrations`** — per-domain versioning for things a provider module owns (e.g. Kimi swapping its config table when it moved from API-key to OAuth). Lets a module evolve its own tables without touching the core counter, preserving provider isolation.
 
-| Table | Purpose |
-|-------|---------|
-| `conversations` | State machine: `active` / `inactive(reason)`. Title with volatile flag. FK to models. |
-| `messages` | Role + status lifecycle. No content column — content lives in blocks. |
-| `chat_messages` | Junction table: many-to-many conversations ↔ messages (enables forking). |
-| `message_blocks` | Ordered typed blocks within a message (position + block_type). |
+**Why two:** core and provider schemas change for unrelated reasons. A single global counter would force a core migration bump every time one provider rev'd its storage, coupling modules that should be independent.
 
-### Block Content Tables
+## Provider config storage
 
-Each block type has its own content table, keyed by `block_id` FK to `message_blocks`:
+`provider_instances` holds identity only (id, type, name). Each provider type keeps its own config table so secrets and shape stay provider-specific: `provider_anthropic`, `provider_openai`, `provider_openrouter`, `provider_claude_code` (+ a sessions table for CLI session reuse), and `provider_kimi_oauth` (OAuth tokens, not an API key).
 
-| Table | Block type | Columns |
-|-------|-----------|---------|
-| `block_text` | `text` | content |
-| `block_quote` | `quote` | quoted_message_id, substring_start, substring_end |
-| `block_code` | `code` | language, content |
-| `block_tool_call` | `tool_call` | tool_call_id, name, input |
-| `block_tool_result` | `tool_result` | tool_call_id, content |
-| `block_thinking` | `thinking`, `streaming_thinking` | content |
+**Why per-provider tables:** config shape differs fundamentally (API key vs. binary path vs. rotating OAuth tokens). One wide nullable table would be a provider-aware schema in shared code — the exact coupling the `ProviderModule` boundary exists to prevent.
 
-### Draft Tables
+## Concurrency
 
-Drafts are mutable composer state, separate from immutable messages:
+The connection is behind a mutex (rusqlite `Connection` is `!Send`); WAL mode keeps reads from blocking writes. The one rule worth stating: **never hold the lock across calls that re-enter the store** — that deadlocks a non-reentrant mutex. The `with_conn(closure)` API exists so multi-step callers scope the lock to one closure instead of juggling a guard. See [pitfalls.md](./pitfalls.md).
 
-| Table | Purpose |
-|-------|---------|
-| `drafts` | One per conversation, tracks updated_at |
-| `draft_blocks` | Ordered blocks within a draft |
-| `draft_block_text` | Text content for draft blocks |
-| `draft_block_quote` | Quote references for draft blocks |
+## Models survive delisting
 
-### Provider Tables
+`models` is an upsert keyed by `(external_id, provider_id)`, kept even after a provider stops listing a model, so historical conversations still resolve their model and the picker can rank by recency/frequency.
 
-| Table | Purpose |
-|-------|---------|
-| `provider_instances` | Shared registry: id, type, name |
-| `provider_anthropic` | Anthropic-specific config (api_key, base_url) |
-| `provider_openai` | OpenAI-specific config |
-| `provider_openrouter` | OpenRouter-specific config |
-| `provider_claude_code` | Claude Code CLI config (source, flake_url, binary_path, etc.) |
-| `provider_claude_code_sessions` | Conversation ↔ CLI session mapping |
-| `provider_kimi_oauth` | Kimi OAuth tokens (access_token, refresh_token, expires_at, base_url) |
-| `provider_cache` | Per-message per-provider wire representation cache |
-
-### Other Tables
-
-| Table | Purpose |
-|-------|---------|
-| `projects` | Tracked project directories |
-| `sessions` | Agent orchestration session metadata |
-| `models` | Normalized model metadata, survives provider delisting |
-
-## Conversation State Machine
-
-Conversations have a `state` column (`active` / `inactive`) and an `inactive_reason` column (`stop`, `interrupted`, `error`, `latch`).
-
-On app startup, `latch_active_conversations()` sets all active conversations to `inactive(latch)` to prevent unwanted agent resumption.
-
-## Message Status Lifecycle
-
-Messages have a `status` column that drives the turn loop:
-
-**User messages:** `staged` → `sending` → `sent`
-
-**Assistant messages:** `created` → `waiting_for_response` → `receiving_response` → `complete`
-
-Additional columns: `progress_status` (string enum for i18n), `progress_subtitle` (provider context), `stop_reason` (end_turn / tool_use / max_tokens).
-
-## Block Loading
-
-Messages are loaded as headers first, then blocks are batch-loaded via a single LEFT JOIN query across all block content tables. The block type determines which content columns are populated — only one content table contributes per row.
-
-## Message Storage Model
-
-Messages and conversations have a many-to-many relationship via `chat_messages`. When forking, only junction rows are copied — message rows and their blocks are shared. Orphaned messages are cleaned up by `gc_orphan_messages()`.
-
-## Model Resolution
-
-`resolve_model()` is an upsert into the `models` table with `(external_id, provider_id)` uniqueness. Model metadata survives provider delisting. `recent_models` and `frequent_models` join through conversations and messages for ranked picker suggestions.
+**Why:** a conversation pinned to a model must remain meaningful even if the provider drops it from `list_models`.

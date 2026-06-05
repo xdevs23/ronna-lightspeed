@@ -1,36 +1,25 @@
 # Conversation Forking
 
-## Data Model
+Forking shares blocks via the `conversation_blocks` junction — see [store.md](./store.md) for why blocks are shared and junction rows copied. This doc covers the fork-specific decisions.
 
-Conversations form a tree via `parent_id` (self-referential FK with `ON DELETE SET NULL`). Forking creates a new conversation that shares message rows with the source up to a specific point.
+## One transaction, one typed intent
 
-The junction table `chat_messages` is the key enabler. Messages are standalone rows — forking copies only junction entries, not message content. Two conversations sharing the same message row reference the exact same `messages.id`. This means:
+A fork is a single `Store::fork_continuation(source, at_block, Continuation, model_override)` call that runs the entire operation in one transaction. The kind of fork is a typed `Continuation`:
 
-- Forking is O(n) in shared message count, not O(n * content_size)
-- Message content is never duplicated in the database
-- Deleting a conversation removes its junction rows but the shared messages survive (other conversations still reference them)
+- **`Rerun`** — fork up to a point, re-send the same input (regenerate).
+- **`Edit(blocks)`** — fork up to a point, replace the user input with edited blocks.
+- **`NewThread`** — start a detached conversation (no parent) from a point.
 
-## Fork Operations (Frontend)
+**Why one transaction:** forking was once frontend orchestration — several store calls stitched together with ad-hoc text reconstruction — which could leave a half-built fork if anything failed mid-sequence, and duplicated logic the scheduler should own. Collapsing it into one atomic store operation means the scheduler observes a fork as a single coherent change, and the three cases stay cleanly separated instead of branching through shared mutation code. See AUDIT.md item 9 and DECISIONS.md → "Fork Architecture".
 
-The chat store exposes several fork variants, all built on `forkAndSend()`:
+**Why a typed enum over flags:** the three forks differ in what they do with the branch-point input, not in degree. An enum makes the cases exhaustive and self-documenting; boolean flags (`edit`, `newThread`, `background`) allowed nonsensical combinations.
 
-- **`editAndFork(messageId, newContent)`** — fork at the message before `messageId`, send `newContent` as a new user message. Used for "edit and regenerate."
-- **`forkDuplicate(messageId)`** — fork at the message before `messageId`, re-send the original message. Used for "regenerate with same input."
-- **`forkSwitchModel(messageId, model)`** — fork with a different model, re-send the original message. Used for "try with a different model."
-- **`forkNewThread(messageId)`** — create a fresh conversation (no parent), send the original message. Used for "start new thread from this message."
+## Quote targets are deep-copied for new threads
 
-All variants support `{ background: true }` to fork without switching to the new conversation.
+When a `NewThread` fork carries a quote that points back into the source conversation, the quoted block is copied as a **detached block** — a block row with no junction entry, reachable only by id.
 
-## Branch Points
+**Why:** a new thread has no parent, so it must not depend on the source surviving. If the quote kept pointing at the source's block, deleting the source would orphan the new thread's quote. Detaching makes the fork self-contained.
 
-The UI shows branch indicators on messages where forks diverge. `branch_points(conversation_id)` computes this by:
+## Branch points drive the UI
 
-1. Finding all child conversations (`parent_id = conversation_id`)
-2. For each child, finding the last junction row whose `message_id` also exists in the parent's junction table (the divergence point)
-3. Grouping by that message ID with a count
-
-This gives the UI: "message X has 2 branches, message Y has 1 branch."
-
-## Unlinking
-
-`unlink_conversation(id)` sets `parent_id = NULL`, detaching a fork from its parent. The shared messages remain — it's just a metadata change. Used when the user wants to treat a fork as an independent conversation.
+Conversations form a tree via `parent_id` (`ON DELETE SET NULL`). `branch_points` reports, per source block, how many child conversations diverge there, so the UI can show branch indicators. `unlink_conversation` clears `parent_id` to promote a fork to an independent conversation — a metadata-only change; shared blocks are untouched.

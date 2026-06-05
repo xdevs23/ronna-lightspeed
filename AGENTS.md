@@ -33,7 +33,7 @@ Common code (lib.rs, store/mod.rs, llm/mod.rs) **MUST NOT** contain any provider
 
 - `llm/anthropic.rs` — Anthropic-specific
 - `llm/openai.rs` — OpenAI/OpenRouter-specific
-- `llm/claude_code.rs` — Claude Code CLI-specific
+- `llm/claude_code/` — Claude Code CLI-specific
 - `llm/kimi.rs` — Kimi for Coding-specific
 - `llm/provider_module.rs` — the shared trait definition
 - `llm/registry.rs` — generic type-keyed lookup

@@ -8,21 +8,11 @@ The flake produces three outputs:
 - **`apps.default`** — runnable app reference
 - **`devShells.default`** — development environment with all native deps
 
-## Build Pipeline
+## Build is split into three derivations for caching
 
-The build is split into three derivations to maximize caching:
+`bunCache` (fixed-output, keyed on `bun.lock`) → `frontend` (Vite build) → `packages.default` (Rust, with the built frontend copied in for Tauri).
 
-### 1. `bunCache` (fixed-output)
-
-Fetches Bun/npm dependencies into a content-addressed cache. Uses `bun install --frozen-lockfile`. The output hash changes only when `bun.lock` changes.
-
-### 2. `frontend`
-
-Builds Vue + Tailwind to static assets via Vite. Copies the bun cache, installs deps, runs `vue-tsc --noEmit` (type check), then `vite build`. Output is the `dist/` directory.
-
-### 3. `packages.default` (Rust)
-
-Uses `buildRustPackage` from nixpkgs. The `preBuild` hook copies the pre-built frontend into `../dist` where Tauri expects it. `wrapGAppsHook4` handles GTK/GIO environment wrapping automatically.
+**Why three and not one:** each layer changes for a different reason. Dependency fetches (the slow, network-bound step) are cached independently of frontend source, which is cached independently of Rust source. A one-shot derivation would re-fetch and re-build everything on any change. The fixed-output bun cache is what lets dependency resolution stay cached across unrelated edits.
 
 ## devShell vs nix build: The Viewport Bug
 

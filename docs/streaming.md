@@ -1,72 +1,41 @@
 # Streaming Architecture
 
-## IPC Channel Pipeline
+## Provider Bus: turns don't exist
 
-Chat streaming uses Tauri IPC Channels, not `app.emit()`. This is a hard requirement — `app.emit()` silently drops events on webkit2gtk (the WebView engine on Linux). The channel is created on the frontend, passed to the Tauri command, and the backend pushes all deltas through it.
+There is no "send message, await response" turn function. Conversation progress is **data-driven**: the frontend mutates blocks, a scheduler observes that some blocks are unanswered, and a provider is engaged to produce the next blocks. The cycle is **blocks → provider → events → blocks**, and it closes on itself — a tool call the model emits becomes a block, whose result becomes another block, which the scheduler again sees as unanswered.
 
-```
-Frontend                          Backend
-────────                          ───────
-Channel<ChatDelta> created
-       │
-       ├──invoke("send_chat_message", { channel })──►
-       │                               │
-       │                     persist user message
-       │                     ◄── channel.send(message delta)
-       │                     ◄── channel.send(title delta)
-       │                               │
-       │                     tokio::spawn(stream task)
-       │                               │
-       │                     ◄── channel.send(status: "waiting")
-       │                     resolve provider, build context
-       │                     open provider stream
-       │                               │
-       │                     ◄── channel.send(text deltas...)
-       │                               │
-       │                     persist assistant message
-       │                     ◄── channel.send(message delta)
-       │                     ◄── channel.send(done: true)
-       │
-  handleDelta() processes each event
-```
+**Why:** procedural turn-taking couples the UI to request lifecycle and breaks the moment work outlives the request (interrupts, background completion, tool loops, multi-step agents). Modelling everything as reactions to block state means the same machinery handles a one-shot reply, a tool loop, and a reload mid-stream with no special cases.
 
-## Decoupled Lifecycle
+## bind(), not stream()
 
-The `send_chat_message` command returns **immediately** after persisting the user message. The entire stream lifecycle — provider resolution, connection, event consumption, response persistence — runs in a detached `tokio::spawn` task. The frontend is never blocked waiting for provider response.
+A provider is engaged via `bind()`, which returns a **channel pair** (`ProviderTx` / `ProviderRx`) the conversation actor owns for the life of the exchange. The actor pushes requests in and reads `ProviderResponse`s out; an ingestion reader persists those responses as blocks.
 
-If the frontend disconnects (navigation, reload), the backend still completes the stream and persists the response. The next time the conversation is loaded, the message is there.
+**Why a channel pair, not a function returning a stream:** the relationship is bidirectional and long-lived. The actor must be able to interrupt, and stateful providers (Claude Code CLI) keep a session alive across many request/response rounds. A channel pair models that; a `stream(request) -> events` call does not. The legacy `stream()` method survives only for callers that haven't migrated and should not be extended.
 
-## Delta Protocol
+**Why per-conversation:** each conversation actor binds independently, so streams are naturally isolated — no shared multiplexing layer, no cross-conversation routing logic.
 
-Every delta carries `conversation_id` to multiplex streams across conversations. The frontend's `handleDelta` dispatches by conversation ID. Fields are optional — each delta carries exactly one concern:
+## Provider responses are a universal currency
 
-| Field     | When sent                    | Purpose                           |
-|-----------|------------------------------|-----------------------------------|
-| `message` | After user/assistant persist | Full ChatMessage object from DB   |
-| `title`   | After auto-title from first msg | Updated conversation title      |
-| `status`  | Phase transitions            | `sending` / `waiting` / `responding` |
-| `text`    | During generation            | Incremental text chunk            |
-| `error`   | On failure                   | Error message string              |
-| `done`    | Stream complete              | Signals cleanup, may include usage |
+Every provider — HTTP SSE (Anthropic, OpenAI, Kimi) or NDJSON-over-stdout (Claude Code CLI) — funnels into the same `StreamEvent` vocabulary wrapped in `ProviderResponse`. The ingestion reader is provider-agnostic.
 
-## Frontend Buffering
+**Why:** the cost of normalizing at the provider boundary is paid once, inside each module; everything downstream (persistence, UI, tool dispatch) stays generic. This is the same isolation principle as the `ProviderModule` trait — provider-specific knowledge never leaks past the module.
 
-Raw text deltas arrive faster than Vue can re-render. The chat store uses a double-buffer strategy:
+## Backend owns the lifecycle
 
-- **`pending`** (non-reactive `Map`) — accumulates raw text at wire speed
-- **`streamBuffer`** (reactive `Map`) — flushed from pending on a 60ms timer
+Once engaged, the stream runs to completion in the backend regardless of the frontend. If the UI navigates away or reloads, blocks are still written; reopening the conversation shows them.
 
-This decouples the delta ingestion rate from the render rate. The timer coalesces multiple deltas into a single reactive update, preventing render thrashing.
+**Why:** correctness must not depend on a client staying connected. State lives in the store, not in an in-flight request — the same property that makes conversations reloadable and forkable.
 
-## Provider Stream Contract
+## Frontend learns via the event bus, not the response
 
-Every provider module's `stream()` method receives a `StreamContext` (config, messages, model, session ID) and returns a `StreamOutput` containing:
+The frontend does not consume provider deltas directly. It subscribes **once** to a typed `EventBus` (a single IPC channel) and reacts to coarse `BusEvent`s — "blocks changed," "stream status," "stream done." On a change event it refetches the affected blocks from the store.
 
-- An async `EventStream` that yields `Result<StreamEvent, LlmError>`
-- An optional `session_id` for stateful providers (Claude Code CLI)
+**Why refetch instead of streaming deltas to the client:** the store is the single source of truth. Pushing deltas to the UI would create a second, parallel copy of conversation state that can drift. Coarse invalidation + refetch keeps the UI a pure projection of persisted state — deterministic and reloadable — at the cost of slightly more reads, which SQLite serves trivially.
 
-The caller in `lib.rs` consumes the stream generically — it doesn't know or care whether events came from HTTP SSE (Anthropic/OpenAI) or NDJSON over stdout (Claude Code CLI). The `StreamEvent` enum is the universal currency.
+> webkit2gtk note: the bus uses an IPC `Channel`, never `app.emit()`, which silently drops events on Linux. See [pitfalls.md](./pitfalls.md).
 
-### Rate-Limit Resilience
+## Rate-limit resilience
 
-HTTP providers (`run_http_bind_loop`) transparently handle 429 Rate Limited responses. The retry loop (up to 5 attempts) uses the provider's `Retry-After` header when available, falling back to exponential backoff (2s → 4s → 8s … capped at 300s). Status events inform the UI of retry progress. The caller sees the stream as if the first request succeeded — no special handling needed.
+HTTP providers absorb 429s internally (retry with `Retry-After` or capped exponential backoff) and surface progress as status events. The conversation actor sees an uninterrupted exchange.
+
+**Why inside the provider:** retry is a wire-protocol concern. Lifting it into shared code would make every caller aware of a detail only HTTP providers have.

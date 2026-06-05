@@ -1,68 +1,40 @@
 # Frontend Architecture
 
-## State Management
+The UI is a **projection of persisted state**, not an owner of it. It mutates blocks through Tauri commands and reacts to coarse `BusEvent`s by refetching — it never holds conversation state that the backend doesn't. See [streaming.md](./streaming.md) for why.
 
-Pinia stores, each with a focused responsibility:
+## Model catalog loads per-provider, independently
 
-- **`chat`** — conversations, messages, stream state. Owns the delta handler and buffering logic
-- **`models`** — per-provider model catalog. Loads providers in parallel, tracks per-provider readiness
-- **`sessions`** — agent session state (draft/running/stopped)
-- **`agents`** — agent messages and actions within sessions
-- **`projects`** — tracked project list
-- **`settings`** — user preferences (theme, etc.)
+Each provider's model list loads concurrently; each transitions through its own phase (`loading` → `ready` | `error`). Fast providers (HTTP, ~200ms) populate the picker immediately while slow ones (Claude Code involves an LLM call, ~3s) resolve in the background, and models from ready providers are selectable while others are still loading.
 
-### Model Catalog (Async Loading)
+**Why per-provider phases instead of one global "models loaded":** one slow or misconfigured provider would otherwise block the entire picker. Independent phases also let the picker surface a provider-specific recovery action — e.g. Kimi whose OAuth token has expired shows a "Sign in" affordance instead of silently appearing empty.
 
-Model listing happens per-provider in parallel. The `useModelCatalog` store fires `listModels()` for all provider instances concurrently via `Promise.allSettled()`. Each provider transitions through `loading` → `ready` | `error` independently.
+## Block-based composer
 
-Fast providers (Anthropic ~200ms, OpenAI ~200ms) populate the model picker immediately. Slow providers (Claude Code ~3s, involves an LLM call) load in the background — the UI shows a loading badge until they resolve. Models from resolved providers are visible and selectable while others are still loading.
+The composer is a Notion/Gutenberg-style array of self-contained blocks (text, quote). It renders blocks in order and delegates all type-specific behavior to the block component — there is **no type-conditional logic in the composer itself**.
 
-The send button is gated on `catalog.isProviderReady(providerId)` — you can't send a message to a provider whose model list hasn't loaded yet (the provider might be misconfigured).
+**Why:** new block types should be added by writing a component, not by extending a switch in the composer. The composer's only job is ordering and orchestration.
 
-## Block-Based Composer
+### webkit2gtk constraints
 
-The composer uses a Notion/Gutenberg-style block model. Each block is a self-contained component that owns its layout:
+The Linux WebView lags mainstream engines, which forces two non-obvious choices:
 
-- **`ComposerTextBlock`** — plain text input with auto-resize
-- **`ComposerQuoteBlock`** — quoted text from assistant messages
+- **Textarea auto-resize uses a hidden-div overlay**, not `field-sizing: content` (unsupported) and not the `scrollHeight` hack (couples width to height). A sibling `<div>` mirrors the content invisibly to size the container.
+- **Events reach the frontend only via IPC `Channel`**, never `app.emit()` (silently dropped). This is why the whole bus is channel-based — see [pitfalls.md](./pitfalls.md).
 
-Blocks are managed as an array. The composer renders blocks in order and delegates all type-specific behavior to the block component. There is **no type-conditional logic** in the composer itself — blocks are pluggable.
+### Block deletion safety
 
-### Auto-Resize (webkit2gtk Workaround)
+Plain Backspace never deletes a block; only `Ctrl+Backspace` does.
 
-`field-sizing: content` is not supported in webkit2gtk. The JS `scrollHeight` hack causes width-to-height coupling issues. The working solution is a **hidden div overlay**: a sibling `<div>` mirrors the textarea content with `whitespace-pre-wrap break-words invisible`, sizing the container. The textarea is `absolute inset-0 w-full h-full`.
+**Why:** a single stray keystroke at a block boundary should not destroy structured input. Destruction requires an explicit modifier.
 
-### Block Deletion Safety
+### Gutter positioning
 
-Plain Backspace is never destructive on blocks — only `Ctrl+Backspace` deletes text blocks. This prevents accidental deletion while editing.
+Drag handles and dismiss buttons live **outside** the composer's focus-ring container.
 
-### Gutter Positioning
+**Why:** inside the ring they add visual clutter and steal hit-targets from text editing.
 
-Drag handles and dismiss buttons are positioned **outside** the composer's ring container, not inside it. This prevents visual clutter and avoids interfering with text editing hit targets.
+## Theme system
 
-## Quote-Reply Flow
+Design tokens live in `style.css`'s Tailwind 4 `@theme` block as semantic CSS variables (`bg`, `surface`, `border`, `text-*`), with `:root` for light and `.dark` overriding for dark. Fonts (Adwaita Sans, Iosevka) are bundled locally.
 
-1. User selects text in an assistant message
-2. `SelectionPopover` appears floating near the selection
-3. User clicks "Quote" — selected text is inserted as a `ComposerQuoteBlock`
-4. On send, quote blocks are serialized as markdown `> quoted text` before the user's message
-
-## Tauri IPC Layer
-
-`src/lib/tauri.ts` wraps all Tauri `invoke()` calls with typed functions. Two patterns:
-
-- **Simple commands**: `invoke<ReturnType>('command_name', { params })` — straightforward RPC
-- **Streaming commands**: Create a `Channel<T>`, set `channel.onmessage`, pass channel to invoke. Backend pushes events through the channel.
-
-`sendChatMessage` and `providerPreflight` both use the channel pattern.
-
-## Theme System
-
-Design tokens live in `src/style.css`'s `@theme` block (Tailwind 4 syntax). Semantic color names (`bg`, `surface`, `border`, `text-primary`, etc.) are CSS custom properties with light/dark overrides:
-
-- `:root` defines light theme values
-- `.dark` class overrides them
-
-The `@theme` block maps CSS vars to Tailwind utility classes: `--color-bg: var(--bg)` makes `bg-bg` a valid Tailwind class. Brand colors use the `ronna-*` scale (50–900, indigo-blue).
-
-Typography: `Adwaita Sans` for body text, `Iosevka` for code. Both are bundled as local font files — no external font loading.
+**Why semantic tokens + local fonts:** components reference intent (`surface`, `text-muted`), not raw colors, so theming is a variable swap rather than a component edit. Bundling fonts avoids a network dependency and FOUT on a desktop app that must work offline.
