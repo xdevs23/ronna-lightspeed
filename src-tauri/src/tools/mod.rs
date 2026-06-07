@@ -206,7 +206,7 @@ pub fn spawn_pipeline(conv_id: i64, app: tauri::AppHandle, latched: ReadSignal<b
 async fn run_executor(conv_id: i64, app: tauri::AppHandle, latched: ReadSignal<bool>) {
     let store = app.state::<Store>();
     let registry = app.state::<ToolRegistry>();
-    let db_changes = store.changes.clone();
+    let db_changes = store.changes.watcher();
 
     reactive! {
         db_changes.react();

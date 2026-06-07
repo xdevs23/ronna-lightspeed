@@ -8,6 +8,10 @@
 //! - [`DeferSignal`]: External change source with no owned value. Call
 //!   `.react()` to declare a dependency; the producer calls the trigger
 //!   closure to wake subscribers.
+//! - [`ChangeLog`]: Multi-consumer change broadcaster. Each consumer gets
+//!   an independent [`Consumer`] (payload) or watcher (wakeup-only) via
+//!   [`ChangeLog::consumer`]/[`ChangeLog::watcher`]; every change fans out
+//!   to all of them, so draining one never starves another.
 //! - [`reactive!`]: Macro that loops a closure, re-tracking dependencies
 //!   each iteration and awaiting any change before re-running.
 
@@ -179,17 +183,38 @@ pub struct ChangeEvent {
     pub rowid: i64,
 }
 
-/// A reactive dependency that buffers change metadata from an external
-/// source. Combines `DeferSignal` (wake subscribers) with a payload
-/// buffer (what changed). Used by the `reactive!(source)` macro form.
-pub struct ChangeLog {
+/// One consumer's private view of the change stream. Each holds its own
+/// event queue and wakeup, so consumers never steal each other's events:
+/// the producer fans every change into every live consumer's queue.
+struct ConsumerInner {
+    /// `None` for wakeup-only consumers (the `react()` form) that re-read
+    /// DB state themselves and never inspect the payload — they avoid an
+    /// unbounded queue. `Some` for `drain()` consumers that need the events.
+    buffer: Option<Mutex<Vec<ChangeEvent>>>,
+    /// Reactive scopes that have tracked this consumer; woken on each change.
     subscribers: Subscribers,
-    buffer: Arc<Mutex<Vec<ChangeEvent>>>,
+}
+
+/// A reactive dependency over an external change source. The `ChangeLog`
+/// is the producer/registry; each consumer obtains an independent
+/// [`Consumer`] via [`ChangeLog::consumer`] (payload) or
+/// [`ChangeLog::watcher`] (wakeup-only). The producer broadcasts every
+/// change to all live consumers.
+pub struct ChangeLog {
+    consumers: Arc<Mutex<Vec<Weak<ConsumerInner>>>>,
+}
+
+/// One consumer's handle to a [`ChangeLog`]. Not clonable: each consumer
+/// is independent by construction, so a buffer is never shared between two
+/// reactive loops. Drop the handle to unregister (the producer prunes it).
+pub struct Consumer {
+    inner: Arc<ConsumerInner>,
 }
 
 impl ChangeLog {
     /// Create a change log. The `setup` closure receives a push callback —
     /// call it with change metadata whenever the external source mutates.
+    /// Each push fans out to every registered consumer.
     ///
     /// ```ignore
     /// let db_changes = ChangeLog::new(|push| {
@@ -202,43 +227,77 @@ impl ChangeLog {
     where
         F: FnOnce(Arc<dyn Fn(i32, &str, i64) + Send + Sync>),
     {
-        let subscribers: Subscribers = Arc::new(Mutex::new(Vec::new()));
-        let buffer: Arc<Mutex<Vec<ChangeEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let consumers: Arc<Mutex<Vec<Weak<ConsumerInner>>>> = Arc::new(Mutex::new(Vec::new()));
         let push = {
-            let subs = Arc::clone(&subscribers);
-            let buf = Arc::clone(&buffer);
+            let consumers = Arc::clone(&consumers);
             Arc::new(move |action: i32, table: &str, rowid: i64| {
-                buf.lock().unwrap().push(ChangeEvent {
-                    action,
-                    table: table.to_owned(),
-                    rowid,
+                let mut list = consumers.lock().unwrap();
+                list.retain(|weak| {
+                    let Some(consumer) = weak.upgrade() else {
+                        return false;
+                    };
+                    if let Some(buffer) = &consumer.buffer {
+                        buffer.lock().unwrap().push(ChangeEvent {
+                            action,
+                            table: table.to_owned(),
+                            rowid,
+                        });
+                    }
+                    wake(&consumer.subscribers);
+                    true
                 });
-                wake(&subs);
             })
         };
         setup(push);
-        Self { subscribers, buffer }
+        Self { consumers }
     }
 
-    /// Drain accumulated changes and subscribe for future ones.
-    /// Called internally by `reactive!(source) { body }`.
+    /// Register a payload consumer with its own private event queue.
+    /// Use with the `reactive!(consumer, change, { … })` form.
+    pub fn consumer(&self) -> Consumer {
+        self.register(Some(Mutex::new(Vec::new())))
+    }
+
+    /// Register a wakeup-only consumer that re-reads DB state itself and
+    /// never inspects the payload. Avoids buffering. Use with the bare
+    /// `reactive! { consumer.react(); … }` form.
+    pub fn watcher(&self) -> Consumer {
+        self.register(None)
+    }
+
+    fn register(&self, buffer: Option<Mutex<Vec<ChangeEvent>>>) -> Consumer {
+        let inner = Arc::new(ConsumerInner {
+            buffer,
+            subscribers: Arc::new(Mutex::new(Vec::new())),
+        });
+        self.consumers.lock().unwrap().push(Arc::downgrade(&inner));
+        Consumer { inner }
+    }
+}
+
+impl Consumer {
+    /// Drain this consumer's accumulated changes and subscribe for future
+    /// ones. Called internally by `reactive!(consumer, change) { body }`.
+    /// Only valid on a [`ChangeLog::consumer`] handle.
     pub fn drain(&self) -> Vec<ChangeEvent> {
-        track(&self.subscribers);
-        std::mem::take(&mut *self.buffer.lock().unwrap())
+        track(&self.inner.subscribers);
+        match &self.inner.buffer {
+            Some(buffer) => std::mem::take(&mut *buffer.lock().unwrap()),
+            None => Vec::new(),
+        }
     }
 
-    /// Declare a dependency without consuming changes.
-    /// For loops that don't need the payload.
+    /// Declare a dependency without consuming changes. For loops that
+    /// re-read state themselves and only need to be woken.
     pub fn react(&self) {
-        track(&self.subscribers);
+        track(&self.inner.subscribers);
     }
 }
 
 impl Clone for ChangeLog {
     fn clone(&self) -> Self {
         Self {
-            subscribers: Arc::clone(&self.subscribers),
-            buffer: Arc::clone(&self.buffer),
+            consumers: Arc::clone(&self.consumers),
         }
     }
 }
@@ -255,10 +314,12 @@ impl Clone for ChangeLog {
 /// }
 /// ```
 ///
-/// **Change-driven** — body runs once per `ChangeEvent` from a `ChangeLog`.
-/// The caller names the loop variable:
+/// **Change-driven** — body runs once per `ChangeEvent` drained from a
+/// [`ChangeLog::consumer`]. Each consumer has its own queue, so this never
+/// steals events from another reactive loop. The caller names the variable:
 /// ```ignore
-/// reactive!(db_changes, change, {
+/// let changes = store.changes.consumer();
+/// reactive!(changes, change, {
 ///     if change.table == "message_blocks" {
 ///         // handle block change
 ///     }
@@ -440,5 +501,59 @@ mod tests {
         assert!(work_done.load(Ordering::SeqCst) >= 1);
 
         handle.abort();
+    }
+
+    /// A change must reach every payload consumer — draining one must not
+    /// starve another. This is the regression test for the fork bug where
+    /// the block watcher drained the shared buffer before the conversations
+    /// watcher could see the `conversations` insert.
+    #[test]
+    fn change_log_fans_out_to_all_consumers() {
+        let push_slot: Arc<Mutex<Option<Arc<dyn Fn(i32, &str, i64) + Send + Sync>>>> =
+            Arc::new(Mutex::new(None));
+        let slot = Arc::clone(&push_slot);
+        let log = ChangeLog::new(move |push| {
+            *slot.lock().unwrap() = Some(push);
+        });
+
+        let blocks = log.consumer();
+        let conversations = log.consumer();
+
+        let push = push_slot.lock().unwrap().clone().unwrap();
+        push(18, "conversations", 54);
+
+        // The order consumers drain in must not matter: both see the event.
+        let drained_blocks = blocks.drain();
+        let drained_conversations = conversations.drain();
+
+        assert_eq!(drained_blocks.len(), 1);
+        assert_eq!(drained_conversations.len(), 1);
+        assert_eq!(drained_conversations[0].table, "conversations");
+        assert_eq!(drained_conversations[0].rowid, 54);
+    }
+
+    /// Wakeup-only watchers don't accumulate a payload queue, and dropping
+    /// a consumer unregisters it so the producer prunes the dead entry.
+    #[test]
+    fn watcher_does_not_buffer_and_drop_unregisters() {
+        let push_slot: Arc<Mutex<Option<Arc<dyn Fn(i32, &str, i64) + Send + Sync>>>> =
+            Arc::new(Mutex::new(None));
+        let slot = Arc::clone(&push_slot);
+        let log = ChangeLog::new(move |push| {
+            *slot.lock().unwrap() = Some(push);
+        });
+
+        let watcher = log.watcher();
+        let consumer = log.consumer();
+        let push = push_slot.lock().unwrap().clone().unwrap();
+
+        push(18, "blocks", 1);
+        assert!(watcher.drain().is_empty()); // wakeup-only: never buffers
+        assert_eq!(consumer.drain().len(), 1);
+
+        // Dropping a consumer removes it from the producer's registry.
+        drop(consumer);
+        push(18, "blocks", 2);
+        assert_eq!(log.consumers.lock().unwrap().len(), 1); // only `watcher` remains
     }
 }

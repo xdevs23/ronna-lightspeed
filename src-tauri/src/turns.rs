@@ -478,7 +478,7 @@ async fn run_scheduler(
     blocks_ready: tokio::sync::mpsc::UnboundedSender<()>,
 ) {
     let store = app.state::<Store>();
-    let db_changes = store.changes.clone();
+    let db_changes = store.changes.watcher();
 
     reactive! {
         let latched = read_latched.get();
@@ -511,7 +511,7 @@ async fn run_state_broadcaster(
 ) {
     let store = app.state::<Store>();
     let bus = app.state::<std::sync::Arc<EventBus>>();
-    let db_changes = store.changes.clone();
+    let db_changes = store.changes.watcher();
 
     reactive! {
         let latched = read_latched.get();
@@ -636,7 +636,7 @@ pub(crate) fn spawn_reactor(app: tauri::AppHandle) {
 fn spawn_conversations_watcher(app: tauri::AppHandle) {
     let store = app.state::<crate::store::Store>();
     let bus = app.state::<std::sync::Arc<EventBus>>();
-    let db_changes = store.changes.clone();
+    let db_changes = store.changes.consumer();
     let bus = bus.inner().clone();
 
     tauri::async_runtime::spawn(async move {
@@ -729,7 +729,7 @@ fn spawn_settings_reactor(app: tauri::AppHandle) {
 fn spawn_block_watcher(app: tauri::AppHandle) {
     let store = app.state::<crate::store::Store>();
     let bus = app.state::<std::sync::Arc<EventBus>>();
-    let db_changes = store.changes.clone();
+    let db_changes = store.changes.consumer();
     let store = store.inner().clone();
     let bus = bus.inner().clone();
 

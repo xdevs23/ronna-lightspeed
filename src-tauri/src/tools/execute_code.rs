@@ -68,7 +68,7 @@ impl ToolHandler for ExecuteCodeHandler {
 /// writes results back as tool_result/tool_error blocks.
 async fn run_executor(conv_id: i64, app: tauri::AppHandle, latched: ReadSignal<bool>) {
     let store = app.state::<Store>();
-    let db_changes = store.changes.clone();
+    let db_changes = store.changes.watcher();
     let harness = runtime::harness_path(&app);
     let mut deno: Option<DenoRuntime> = None;
     let lsp = LspSdkHandler::new(harness);

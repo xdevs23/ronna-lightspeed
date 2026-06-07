@@ -30,7 +30,7 @@ const TITLE_DERIVE_MAX_BLOCKS: usize = 8;
 /// expresses intent by inserting request rows. Never talks to a provider.
 pub async fn run_policy_watcher(conv_id: i64, app: tauri::AppHandle) {
     let store = app.state::<Store>();
-    let db_changes = store.changes.clone();
+    let db_changes = store.changes.watcher();
 
     reactive! {
         db_changes.react();
@@ -87,7 +87,7 @@ async fn run_fulfillment_scheduler(
     request_ready: tokio::sync::mpsc::UnboundedSender<()>,
 ) {
     let store = app.state::<Store>();
-    let db_changes = store.changes.clone();
+    let db_changes = store.changes.watcher();
 
     reactive! {
         db_changes.react();
