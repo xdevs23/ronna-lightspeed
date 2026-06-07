@@ -8,6 +8,7 @@ import { useAutoSave } from '@/composables/useAutoSave'
 import { SendHorizontal, Square, ChevronsDown, Equal, GripVertical, X } from 'lucide-vue-next'
 import ActionButton from '@/components/shared/ActionButton.vue'
 import ModelPicker from './ModelPicker.vue'
+import ReasoningPicker from './ReasoningPicker.vue'
 import SearchPicker from './SearchPicker.vue'
 import ComposerTextBlock from './ComposerTextBlock.vue'
 import ComposerQuoteBlock from './ComposerQuoteBlock.vue'
@@ -31,6 +32,11 @@ const emit = defineEmits<{
 
 const blocks = ref<ComposerBlock[]>([textBlock()])
 const focusedId = ref(blocks.value[0]!.id)
+
+// Layer 2 will source `levels` from the model's provider-reported reasoning
+// capabilities and persist the selection per-conversation alongside the model.
+// For now the picker is wired but advertises no levels.
+const reasoning = ref<string | null>(null)
 
 const { dirty, saveNow } = useAutoSave(toRef(props, 'conversationId'), blocks)
 
@@ -195,62 +201,13 @@ defineExpose({ insertQuote, setBlocks, saveNow, reset })
 
 <template>
   <div class="shrink-0 px-6 pb-5 pt-2">
-    <!-- Model picker + search picker + actions -->
-    <div class="mb-2 flex items-center justify-between">
-      <div class="flex items-center gap-1 min-w-0">
-        <ModelPicker
-          :selected="activeModel"
-          :locked="!!conversationId"
-          :error="error"
-          @select="emit('model-select', $event)"
-        />
-        <SearchPicker
-          :selected="activeSearchProvider"
-          :locked="!!conversationId"
-          @select="emit('search-select', $event)"
-        />
-      </div>
-      <div class="flex items-center gap-1">
-        <ActionButton
-          v-if="isStreaming"
-          @click="emit('stop')"
-          class="shrink-0 flex items-center justify-center w-7 h-7 rounded-lg transition-all duration-150 bg-on-surface-muted/15 text-on-surface-secondary hover:bg-error/20 hover:text-error"
-        >
-          <Square class="w-3 h-3 fill-current" />
-        </ActionButton>
-        <ActionButton
-          v-else
-          @click="submit"
-          :disabled="!canSubmit"
-          class="shrink-0 flex items-center justify-center w-7 h-7 rounded-lg transition-all duration-150"
-          :class="[
-            canSubmit
-              ? 'bg-accent text-on-accent hover:bg-accent-hover'
-              : 'text-on-surface-muted opacity-30'
-          ]"
-        >
-          <SendHorizontal class="w-3.5 h-3.5" />
-        </ActionButton>
-        <button
-          @click="emit('toggle-follow')"
-          class="shrink-0 flex items-center justify-center w-7 h-7 rounded-lg transition-all duration-150 cursor-pointer"
-          :class="following
-            ? 'text-accent bg-accent/10 hover:bg-accent/15'
-            : 'text-on-surface-muted hover:text-on-surface-secondary hover:bg-hover-on-surface'"
-        >
-          <ChevronsDown v-if="following" class="w-3.5 h-3.5" />
-          <Equal v-else class="w-3.5 h-3.5" />
-        </button>
-      </div>
-    </div>
-
-    <!-- Composer -->
+    <!-- Composer: input blocks + in-box control toolbar share one ring -->
     <div
-      class="relative flex rounded-2xl bg-bg transition-shadow duration-300"
+      class="relative flex flex-col rounded-2xl bg-bg transition-shadow duration-300"
       :class="dirty ? 'ring-2 ring-white/10' : 'ring-1 ring-border-subtle focus-within:ring-border'"
     >
       <!-- Block area -->
-      <div class="flex-1 min-w-0 pl-4">
+      <div class="relative min-w-0 pl-4">
         <div class="h-3" aria-hidden="true" />
         <div
           v-for="(block, index) in blocks"
@@ -312,9 +269,65 @@ defineExpose({ insertQuote, setBlocks, saveNow, reset })
           v-if="drag.dragging.value && drag.dropIndex.value === blocks.length"
           class="h-0.5 mx-4 bg-accent rounded-full"
         />
-        <div class="h-3" aria-hidden="true" />
+        <div class="h-2" aria-hidden="true" />
       </div>
 
+      <!-- In-box control toolbar: model · reasoning · search | actions -->
+      <div class="flex items-center justify-between gap-2 px-2 pb-2 pt-1">
+        <div class="flex items-center min-w-0">
+          <ModelPicker
+            :selected="activeModel"
+            :locked="!!conversationId"
+            @select="emit('model-select', $event)"
+          />
+          <div class="self-center h-4 w-px bg-border-subtle mx-0.5 shrink-0" aria-hidden="true" />
+          <ReasoningPicker
+            :levels="[]"
+            :selected="reasoning"
+            :locked="!!conversationId"
+            @select="reasoning = $event"
+          />
+          <div class="self-center h-4 w-px bg-border-subtle mx-0.5 shrink-0" aria-hidden="true" />
+          <SearchPicker
+            :selected="activeSearchProvider"
+            :locked="!!conversationId"
+            @select="emit('search-select', $event)"
+          />
+        </div>
+
+        <div class="flex items-center gap-1 shrink-0">
+          <ActionButton
+            v-if="isStreaming"
+            @click="emit('stop')"
+            class="shrink-0 flex items-center justify-center w-7 h-7 rounded-lg transition-all duration-150 bg-on-surface-muted/15 text-on-surface-secondary hover:bg-error/20 hover:text-error"
+          >
+            <Square class="w-3 h-3 fill-current" />
+          </ActionButton>
+          <ActionButton
+            v-else
+            @click="submit"
+            :disabled="!canSubmit"
+            class="shrink-0 flex items-center justify-center w-7 h-7 rounded-lg transition-all duration-150"
+            :class="[
+              canSubmit
+                ? 'bg-accent text-on-accent hover:bg-accent-hover'
+                : 'text-on-surface-muted opacity-30'
+            ]"
+          >
+            <SendHorizontal class="w-3.5 h-3.5" />
+          </ActionButton>
+          <button
+            @click="emit('toggle-follow')"
+            class="shrink-0 flex items-center justify-center w-7 h-7 rounded-lg transition-all duration-150 cursor-pointer"
+            :class="following
+              ? 'text-accent bg-accent/10 hover:bg-accent/15'
+              : 'text-on-surface-muted hover:text-on-surface-secondary hover:bg-hover-on-surface'"
+          >
+            <ChevronsDown v-if="following" class="w-3.5 h-3.5" />
+            <Equal v-else class="w-3.5 h-3.5" />
+          </button>
+        </div>
+      </div>
     </div>
   </div>
 </template>
