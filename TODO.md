@@ -70,14 +70,28 @@ Per-conversation, model-scoped reasoning/effort selection, levels extracted live
 - Cleanup carried along: provider config reads deduped into `provider_from_config` (anthropic/openai) and reused `build_provider` (kimi).
 - Composer layout (earlier commit `dfc75c6`): controls moved into an in-box toolbar; `ReasoningPicker.vue` (capability-driven, hidden when no levels).
 
-**NOT verified in the running app** — translation is grounded in current provider docs + compiles, but no live wire capture confirms a selected level actually reaches the provider. First post-compaction step if validating: run the app, pick a level, confirm the request body (Anthropic `thinking`/`effort`, OpenAI `reasoning_effort`, Kimi `thinking`).
+**Verified live (2026-06-19)** on OpenRouter + Kimi K2.7 Code: selecting Medium streams a THINKING block before the tool calls. This also closed the OpenRouter reasoning-ingest gap — see the 2026-06-19 entry below. Anthropic/OpenAI/Kimi-native request bodies remain doc-grounded (compile + tests) but were not separately wire-captured.
+
+## Status (2026-06-19)
+
+### Completed: OpenRouter reasoning ingest + capability honesty (`fix(reasoning):`)
+
+The picker sent effort correctly, but the shared OpenAI/OpenRouter SSE parser dropped reasoning — OpenRouter streams it by default in `delta.reasoning` / `delta.reasoning_details`, and we only read `content`/`tool_calls`. So mandatory-reasoning models (e.g. `moonshotai/kimi-k2.7-code`) showed no THINKING block. Fixed entirely in `openai.rs`:
+
+- `parse_sse_chunk` ingests both reasoning forms (`reasoning_text` prefers `reasoning_details[].text`/`summary` over the flattened string, no double-emit) → `ThinkingDelta`. Read **unconditionally**; native OpenAI sends neither field so it's inert there (quirk, not a provider fork — user's explicit call).
+- `SseState { tool_buffer, reasoning_open }` emits exactly one `ThinkingEnd` at the reasoning→content/tool/finish boundary, so the streaming thinking block finalizes (`TextDelta` alone never closes it — see `ingestion.rs`).
+- `openrouter_reasoning` now reads the model's `reasoning.supported_efforts` (present → those levels via `ReasoningLevel::from_key`; null → Low/Med/High; object omitted → empty, no picker) instead of blanket-offering from `supported_parameters`.
+- 8 tests; `cargo test --lib` 104 passed. **Verified live** on OpenRouter + Kimi K2.7: Medium streams a THINKING block before the tool calls.
+- New reference doc **`docs/reasoning.md`** (per-provider matrix, the quirk, emission contract, OpenRouter-Responses-API answer). Pitfall + providers cross-links added.
+
+OpenRouter also confirmed to **have a Responses API (beta)** but it's not needed — its chat-completions surface normalizes reasoning across upstreams. The Chat-vs-Responses split below remains a *native-OpenAI* concern only.
 
 ### Deferred: reasoning ingest/echo + Responses API (NOT started)
 
 The pasted "how reasoning works across providers" summary describes a full subsystem beyond the picker. Scope decision was **picker now, subsystem later**. Outstanding:
 
 1. **Chat Completions vs Responses API split.** Codebase has ONLY a Chat Completions path (`openai.rs` builds `chat/completions`). No Responses client exists. OpenAI `-pro`/`-codex`/`gpt-oss` models are **Responses-only** → their reasoning effort can't be sent today. Needs: a client factory choosing per model via a base-slug capability map (same normalization as the level slug map), config override, graceful unknown=responses.
-2. **Reasoning ingest robustness.** Generalize extraction from responses: probe field names `reasoning_content`/`reasoning`/`thinking`/`thought`; handle list-shaped content (Mistral-style typed chunks incl. mixed transition chunk); count `usage.completion_tokens_details.reasoning_tokens` defensively. Today only Kimi preserves `reasoning_content` (`blocks_to_wire_messages`).
+2. **Reasoning ingest robustness.** _OpenRouter (`reasoning`/`reasoning_details`) and Kimi-native (`reasoning_content`) now ingest — see 2026-06-19 above._ Still to generalize: probe `thinking`/`thought` field names and other vendors; handle list-shaped content (Mistral-style typed chunks incl. mixed transition chunk); count `usage.completion_tokens_details.reasoning_tokens` defensively.
 3. **Echo reasoning back verbatim, symmetrically.** Verbatim CoT on the chat channel only if the model produced it; opaque/encrypted reasoning ITEM replayed verbatim on the Responses API (survives tool round-trips with no server state). Never fold reasoning into visible text; thinking blocks must never be text-rendered (raise, not stringify).
 4. **Neutral message layer** formalization so the core is format-blind (core builds/reads neutral types only; each renderer routes reasoning into its API's channel).
 

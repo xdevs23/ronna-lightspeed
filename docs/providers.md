@@ -23,6 +23,8 @@ Implement `ProviderModule`, register it in `build_registry()`, and add a Vue con
 
 HTTP SSE streaming via `reqwest` + `eventsource_stream`. Config tables store `api_key` and optional `base_url` (Kimi instead stores OAuth tokens — see below). OpenRouter adds `HTTP-Referer` and `X-Title` headers. Wire-format differences are handled internally per provider.
 
+Reasoning/thinking effort — how each provider advertises levels, sends effort, and streams reasoning back — has its own reference: [reasoning.md](./reasoning.md). Note in particular the OpenRouter ingest quirk (reasoning streamed in `delta.reasoning(_details)` on the shared OpenAI parser).
+
 **Kimi for Coding** has its own `KimiProvider` (not a reuse of Anthropic) speaking the **OpenAI-compatible** chat-completions wire format with kimi-cli emulation headers. Details:
 - Base URL defaults to `https://api.kimi.com/coding/v1`; `normalize_base_url` ensures a single trailing `/v1`. Chat hits `{base_url}/chat/completions`, models hit `{base_url}/models`
 - Sends `X-Msh-*` headers (`X-Msh-Platform: kimi_cli`, version, device name/model/id) plus a kimi-cli `User-Agent` to match the official client

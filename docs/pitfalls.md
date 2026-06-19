@@ -60,6 +60,17 @@ Two interacting causes, both in `kimi::blocks_to_wire_messages`:
 
 Finalization belongs in ingestion: `StreamEvent::ThinkingEnd` converts the `streaming_thinking` block into a real `thinking` block (mirroring what Claude Code does via `ContentFinal { FinalContentBlock::Thinking }`). New conversations get a finalized block; the wire-renderer fallback covers pre-finalization data.
 
+### OpenRouter Reasoning Dropped (Model "Doesn't Think")
+
+OpenRouter streams reasoning **by default** in `choices[].delta.reasoning` (flattened string) and `choices[].delta.reasoning_details` (typed array). The shared OpenAI/OpenRouter SSE parser originally read only `delta.content`/`delta.tool_calls`, so a model with mandatory reasoning (e.g. `moonshotai/kimi-k2.7-code`) produced *no* thinking blocks — the reasoning was silently dropped, even though the effort was sent.
+
+Two interacting details:
+
+1. **Ingest the fields.** `parse_sse_chunk` reads both reasoning forms (`reasoning_details[].text`/`summary` preferred over the flattened `reasoning`, no double-emit) and emits `ThinkingDelta`. This is read **unconditionally** — native OpenAI's chat/completions never sends those fields, so it's inert there (a quirk, not worth forking the parser per provider).
+2. **Close the block.** Ingestion finalizes a streaming thinking block only on `ThinkingEnd`; `TextDelta` does not. The parser threads `SseState.reasoning_open` and emits exactly one `ThinkingEnd` at the reasoning→content/tool/finish boundary, or the streaming-thinking block dangles unpersisted.
+
+Capability honesty: `openrouter_reasoning` reads the model's `reasoning.supported_efforts` (present → those levels; null → Low/Med/High; object omitted → no picker) instead of blanket-offering from `supported_parameters`. Full matrix in [reasoning.md](./reasoning.md).
+
 ### Thinking Blocks in Render Pipeline
 
 `thinking` blocks must be rendered as text content in the message pipeline (`ContentPart::Text` in the generic render path, `reasoning_content` for Kimi). If they are silently dropped, the provider receives an empty assistant message and rejects the request.
