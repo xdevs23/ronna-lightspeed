@@ -35,3 +35,5 @@ Thumbs.db
 
 # Local design docs
 THE_RIGHT_WAY.md
+
+.cache/
