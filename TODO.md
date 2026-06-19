@@ -56,3 +56,30 @@ Supersedes the 2026-05-15 Kimi notes above (which described an Anthropic-compati
 - SSE pipeline deduped into `execute_request`; legacy `stream()` routes through `stream_from_blocks`. `bind()` gained `provider_id` so providers can persist credentials.
 - Docs corrected: `providers.md`, `pitfalls.md`, `DECISIONS.md`, `store.md`. (`fix:` + `docs:`)
 
+## Status (2026-06-18)
+
+### Completed: Reasoning effort picker (`feat(reasoning):`, `feat(composer):`)
+
+Per-conversation, model-scoped reasoning/effort selection, levels extracted live from each provider's model definition (never hardcoded). Full vertical, compiles, 96/96 lib tests green. **See `DECISIONS.md` → "Reasoning Effort" for the architecture.** Key points:
+
+- `ReasoningLevel` enum (Off/Auto/Minimal/Low/Medium/High/XHigh/Max) is the canonical vocabulary; serializes lowercase for SQLite/IPC/frontend.
+- Capability rides on `ModelInfo`/`ModelEntry` (`ReasoningCapability`), populated during `list_models` — one fetch, no command, no cache. **Transport-only** (`skip_serializing_if`): live `list_all_models` carries it; persisted recents/frequents leave it empty; the picker enriches from the catalog by `external_id` (`catalog.reasoningFor`).
+- Extraction per provider: Anthropic `capabilities.effort` + `thinking.types.adaptive`; OpenRouter `supported_parameters`; OpenAI normalized base-slug map (`gpt-5.4`/`5.5` get xhigh); Kimi `supports_thinking_type`; Claude Code none.
+- Persistence: `conversations.reasoning` TEXT (migration v10, NULL = defer). Set at create; carried through fork via `ModelOverride.reasoning`; changing on a live conversation **forks** (like model/search). Enum↔key conversion only at the DB read (row mapper) and command boundaries.
+- Translation (exhaustive match per provider): Anthropic `thinking:{type:adaptive}` + top-level `effort`; OpenAI/OpenRouter `reasoning_effort`; Kimi `thinking` + effort (minimal→low, xhigh/max→high, ported from `pi-provider-kimi-code`).
+- Cleanup carried along: provider config reads deduped into `provider_from_config` (anthropic/openai) and reused `build_provider` (kimi).
+- Composer layout (earlier commit `dfc75c6`): controls moved into an in-box toolbar; `ReasoningPicker.vue` (capability-driven, hidden when no levels).
+
+**NOT verified in the running app** — translation is grounded in current provider docs + compiles, but no live wire capture confirms a selected level actually reaches the provider. First post-compaction step if validating: run the app, pick a level, confirm the request body (Anthropic `thinking`/`effort`, OpenAI `reasoning_effort`, Kimi `thinking`).
+
+### Deferred: reasoning ingest/echo + Responses API (NOT started)
+
+The pasted "how reasoning works across providers" summary describes a full subsystem beyond the picker. Scope decision was **picker now, subsystem later**. Outstanding:
+
+1. **Chat Completions vs Responses API split.** Codebase has ONLY a Chat Completions path (`openai.rs` builds `chat/completions`). No Responses client exists. OpenAI `-pro`/`-codex`/`gpt-oss` models are **Responses-only** → their reasoning effort can't be sent today. Needs: a client factory choosing per model via a base-slug capability map (same normalization as the level slug map), config override, graceful unknown=responses.
+2. **Reasoning ingest robustness.** Generalize extraction from responses: probe field names `reasoning_content`/`reasoning`/`thinking`/`thought`; handle list-shaped content (Mistral-style typed chunks incl. mixed transition chunk); count `usage.completion_tokens_details.reasoning_tokens` defensively. Today only Kimi preserves `reasoning_content` (`blocks_to_wire_messages`).
+3. **Echo reasoning back verbatim, symmetrically.** Verbatim CoT on the chat channel only if the model produced it; opaque/encrypted reasoning ITEM replayed verbatim on the Responses API (survives tool round-trips with no server state). Never fold reasoning into visible text; thinking blocks must never be text-rendered (raise, not stringify).
+4. **Neutral message layer** formalization so the core is format-blind (core builds/reads neutral types only; each renderer routes reasoning into its API's channel).
+
+Memory: [[reasoning-picker-findings]] has the grounded provider-capability research.
+
