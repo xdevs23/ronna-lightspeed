@@ -1,4 +1,5 @@
 mod execute_code;
+mod read_manual;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -84,6 +85,7 @@ impl ToolRegistry {
     pub fn with_builtins() -> Self {
         let mut reg = Self::new();
         reg.register("execute_code", execute_code::ExecuteCodeHandler);
+        reg.register("read_manual", read_manual::ReadManualHandler);
         reg
     }
 }

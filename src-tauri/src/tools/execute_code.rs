@@ -28,7 +28,9 @@ impl ToolHandler for ExecuteCodeHandler {
                           Do NOT import API modules — they are globals, not packages. Only `@std/*` packages may be imported. \
                           Results are collected via `export default { ... }` or `Ronna.submit({ ... }, priority?)`. \
                           Multiple submits are merged recursively in order of priority (ascending), then call order. \
-                          Call `Ronna.enumerate()` to list available modules, then `Ronna.lsp.inspect(Ronna.someModule.someMethod)` to inspect their types."
+                          To list available modules, RETURN the result: `Ronna.submit(Ronna.enumerate())` (a bare expression is discarded — the output is `{}`). \
+                          Then inspect a method's types with `Ronna.submit(Ronna.lsp.inspect(Ronna.web.search))` (pass the SDK reference, not a string). \
+                          If execute_code behaves unexpectedly (empty results, async surprises), call the `read_manual` tool to read the harness manual."
                 .into(),
             parameters: serde_json::json!({
                 "type": "object",

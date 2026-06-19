@@ -81,7 +81,13 @@ export function createRonna(): RonnaGlobal {
     },
 
     _collect(defaultExport: JsonValue | undefined): JsonObject {
-      if (defaultExport !== null && defaultExport !== undefined && typeof defaultExport === "object" && !Array.isArray(defaultExport)) {
+      if (defaultExport === null || defaultExport === undefined) {
+        if (submits.length === 0) {
+          diagnostics.push(
+            "nothing was returned — wrap the value you want back in export default, e.g. export default { modules: Ronna.enumerate() }, or call Ronna.submit()"
+          );
+        }
+      } else if (typeof defaultExport === "object" && !Array.isArray(defaultExport)) {
         rejectUndefined(defaultExport as Record<string, unknown>, "export default");
       }
       const entries: SubmitEntry[] = [
