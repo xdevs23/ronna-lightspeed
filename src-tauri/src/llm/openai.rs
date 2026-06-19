@@ -198,9 +198,9 @@ impl OpenAiProvider {
 }
 
 impl OpenAiProvider {
-    /// Fetch and parse the raw `/models` payload, retaining `supported_parameters`.
-    /// Shared by `list_models` (sparse projection) and OpenRouter reasoning
-    /// capability extraction.
+    /// Fetch and parse the raw `/models` payload, retaining each model's
+    /// `reasoning` object. Shared by `list_models` (sparse projection) and
+    /// OpenRouter reasoning capability extraction.
     async fn fetch_wire_models(&self) -> Result<Vec<WireModel>, LlmError> {
         let url = format!("{}/models", self.base_url);
         info!(url, "fetching model list");
@@ -234,7 +234,7 @@ impl OpenAiProvider {
 
     /// List models, deriving each one's reasoning capability via `reasoning`.
     /// OpenAI and OpenRouter share this provider but extract reasoning
-    /// differently (slug map vs `supported_parameters`), so the caller
+    /// differently (slug map vs the model's `reasoning` object), so the caller
     /// supplies the per-model mapper — keeping that difference at the module
     /// boundary rather than flagging the shared provider.
     async fn list_models_with(
@@ -261,20 +261,22 @@ impl OpenAiProvider {
     }
 }
 
-/// OpenRouter reasoning from a model's `supported_parameters`. OpenRouter
-/// normalizes effort and maps a requested level to the nearest the underlying
-/// model supports, so we offer the portable low/medium/high triad whenever
-/// reasoning is accepted.
+/// OpenRouter reasoning derived from a model's `reasoning` object:
+/// - object omitted → no effort selection exposed → empty capability (no picker).
+/// - `supported_efforts` present → offer exactly those levels.
+/// - `supported_efforts` null but the object exists → the gateway accepts any
+///   effort, so we offer the portable low/medium/high triad.
 fn openrouter_reasoning(model: &WireModel) -> ReasoningCapability {
     use ReasoningLevel::*;
-    let supports = model
-        .supported_parameters
-        .iter()
-        .any(|p| p == "reasoning" || p == "reasoning_effort");
-    if supports {
-        ReasoningCapability::new(vec![Low, Medium, High])
-    } else {
-        ReasoningCapability::default()
+    let Some(reasoning) = &model.reasoning else {
+        return ReasoningCapability::default();
+    };
+    match &reasoning.supported_efforts {
+        Some(efforts) => {
+            let levels = efforts.iter().filter_map(|e| ReasoningLevel::from_key(e)).collect();
+            ReasoningCapability::new(levels)
+        }
+        None => ReasoningCapability::new(vec![Low, Medium, High]),
     }
 }
 
@@ -352,19 +354,21 @@ impl LlmProvider for OpenAiProvider {
                         }
 
                         info!("openai stream connected");
-                        
-                        // Buffer for tool events - they're emitted after MessageEnd
-                        let tool_buffer: Vec<StreamEvent> = Vec::new();
-                        
+
+                        // Cross-chunk SSE state: tool events buffered until
+                        // MessageEnd, and whether a streaming thinking block is
+                        // open so the reasoning→content boundary can finalize it.
+                        let state = SseState::default();
+
                         let sse = response.bytes_stream().eventsource()
-                            .scan(tool_buffer, |buffer, result| {
+                            .scan(state, |state, result| {
                                 let events: Vec<Result<StreamEvent, LlmError>> = match result {
                                     Ok(event) if event.data == SSE_DONE => {
                                         // Drain any remaining tool events at stream end
-                                        buffer.drain(..).map(Ok).collect()
+                                        state.tool_buffer.drain(..).map(Ok).collect()
                                     }
                                     Ok(event) => {
-                                        parse_sse_chunk(&event.data, buffer)
+                                        parse_sse_chunk(&event.data, state)
                                     }
                                     Err(e) => {
                                         warn!("SSE stream error: {e}");
@@ -390,7 +394,38 @@ impl LlmProvider for OpenAiProvider {
     }
 }
 
-fn parse_sse_chunk(data: &str, tool_buffer: &mut Vec<StreamEvent>) -> Vec<Result<StreamEvent, LlmError>> {
+/// Cross-chunk SSE decoding state threaded through the stream `scan`.
+#[derive(Default)]
+struct SseState {
+    /// Tool events are buffered until `finish_reason` so they emit after MessageEnd.
+    tool_buffer: Vec<StreamEvent>,
+    /// A streaming thinking block is open and not yet finalized. Set when
+    /// reasoning is streamed, cleared by the ThinkingEnd emitted at the
+    /// reasoning→content boundary.
+    reasoning_open: bool,
+}
+
+/// Pull reasoning text out of a delta. OpenRouter sends it two ways: the
+/// flattened `reasoning` string and the richer `reasoning_details` array of
+/// typed objects (each carrying `text` or `summary`). A chunk usually has one
+/// or the other; if both appear we take `reasoning_details` (the richer form)
+/// and ignore the flattened duplicate. Native OpenAI emits neither, so this is
+/// inert there. Returns the concatenated reasoning text, empty if none.
+fn reasoning_text(delta: &Value) -> String {
+    if let Some(details) = delta["reasoning_details"].as_array() {
+        let mut text = String::new();
+        for detail in details {
+            let piece = detail["text"].as_str().or_else(|| detail["summary"].as_str());
+            if let Some(piece) = piece {
+                text.push_str(piece);
+            }
+        }
+        return text;
+    }
+    delta["reasoning"].as_str().unwrap_or_default().to_string()
+}
+
+fn parse_sse_chunk(data: &str, state: &mut SseState) -> Vec<Result<StreamEvent, LlmError>> {
     let value: Value = match serde_json::from_str(data) {
         Ok(v) => v,
         Err(_) => return vec![],
@@ -402,22 +437,43 @@ fn parse_sse_chunk(data: &str, tool_buffer: &mut Vec<StreamEvent>) -> Vec<Result
     };
     let delta = &choice["delta"];
 
-    // Text content passes through immediately
+    let mut events = vec![];
+
+    // Reasoning precedes content. Emit it first and mark the thinking block open.
+    let reasoning = reasoning_text(delta);
+    if !reasoning.is_empty() {
+        state.reasoning_open = true;
+        events.push(Ok(StreamEvent::ThinkingDelta { text: reasoning }));
+    }
+
+    // Text content. A reasoning→content boundary finalizes the thinking block.
     if let Some(content) = delta["content"].as_str()
         && !content.is_empty()
     {
-        return vec![Ok(StreamEvent::TextDelta {
+        if state.reasoning_open {
+            state.reasoning_open = false;
+            events.push(Ok(StreamEvent::ThinkingEnd));
+        }
+        events.push(Ok(StreamEvent::TextDelta {
             text: content.to_string(),
-        })];
+        }));
     }
 
-    // Tool calls are buffered until MessageEnd
+    if !events.is_empty() {
+        return events;
+    }
+
+    // Tool calls are buffered until MessageEnd. Their arrival also ends reasoning.
     if let Some(tool_calls) = delta["tool_calls"].as_array() {
+        if state.reasoning_open {
+            state.reasoning_open = false;
+            events.push(Ok(StreamEvent::ThinkingEnd));
+        }
         for tc in tool_calls {
             debug!(tool_call = ?tc, "openai tool_call chunk");
             if let Some(name) = tc["function"]["name"].as_str() {
                 let id = tc["id"].as_str().unwrap_or("").to_string();
-                tool_buffer.push(StreamEvent::ToolUseStart {
+                state.tool_buffer.push(StreamEvent::ToolUseStart {
                     id,
                     name: name.to_string(),
                 });
@@ -425,15 +481,15 @@ fn parse_sse_chunk(data: &str, tool_buffer: &mut Vec<StreamEvent>) -> Vec<Result
             if let Some(args) = tc["function"]["arguments"].as_str()
                 && !args.is_empty()
             {
-                tool_buffer.push(StreamEvent::ToolUseInputDelta {
+                state.tool_buffer.push(StreamEvent::ToolUseInputDelta {
                     json: args.to_string(),
                 });
             }
         }
-        return vec![];
+        return events;
     }
 
-    // Finish reason: emit MessageEnd first, then buffered tool events
+    // Finish reason: close reasoning, then MessageEnd, then buffered tool events.
     if let Some(reason) = choice["finish_reason"].as_str() {
         let stop_reason = match reason {
             "tool_calls" => StopReason::ToolUse,
@@ -441,13 +497,18 @@ fn parse_sse_chunk(data: &str, tool_buffer: &mut Vec<StreamEvent>) -> Vec<Result
             _ => StopReason::EndTurn,
         };
 
-        let mut events = vec![Ok(StreamEvent::MessageEnd {
+        if state.reasoning_open {
+            state.reasoning_open = false;
+            events.push(Ok(StreamEvent::ThinkingEnd));
+        }
+
+        events.push(Ok(StreamEvent::MessageEnd {
             usage: Usage::default(),
             stop_reason,
-        })];
+        }));
 
         // Emit buffered tool events after MessageEnd
-        for event in tool_buffer.drain(..) {
+        for event in state.tool_buffer.drain(..) {
             events.push(Ok(event));
         }
 
@@ -459,7 +520,7 @@ fn parse_sse_chunk(data: &str, tool_buffer: &mut Vec<StreamEvent>) -> Vec<Result
         return events;
     }
 
-    vec![]
+    events
 }
 
 // --- Wire types for OpenAI API serialization ---
@@ -525,11 +586,20 @@ struct WireModelsResponse {
 struct WireModel {
     id: String,
     name: Option<String>,
-    /// OpenRouter exposes which params a model accepts (e.g. "reasoning",
-    /// "reasoning_effort"). Absent on plain OpenAI, whose models endpoint
-    /// carries no capability data — that path uses a base-slug map instead.
+    /// OpenRouter's per-model reasoning descriptor. Absent on plain OpenAI,
+    /// whose models endpoint carries no capability data — that path uses a
+    /// base-slug map instead.
     #[serde(default)]
-    supported_parameters: Vec<String>,
+    reasoning: Option<WireModelReasoning>,
+}
+
+/// The `reasoning` object on an OpenRouter `/models` entry. Its presence means
+/// the model supports reasoning; `supported_efforts`, when populated, lists the
+/// exact effort levels the model exposes for selection.
+#[derive(Deserialize)]
+struct WireModelReasoning {
+    #[serde(default)]
+    supported_efforts: Option<Vec<String>>,
 }
 
 // --- Reasoning level helpers ---
@@ -863,10 +933,151 @@ impl ProviderModule for OpenRouterModule {
         config: Value,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<ModelInfo>, LlmError>> + Send + '_>> {
         Box::pin(async move {
-            // OpenRouter: reasoning derives from each model's supported_parameters.
+            // OpenRouter: reasoning derives from each model's `reasoning` object.
             provider_from_config(&config, "openrouter", OpenAiProvider::openrouter)?
                 .list_models_with(openrouter_reasoning)
                 .await
         })
+    }
+}
+
+#[cfg(test)]
+mod sse_reasoning_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn parse(chunk: Value, state: &mut SseState) -> Vec<StreamEvent> {
+        parse_sse_chunk(&chunk.to_string(), state)
+            .into_iter()
+            .map(|r| r.expect("chunk parses cleanly"))
+            .collect()
+    }
+
+    /// The flattened `delta.reasoning` string becomes a ThinkingDelta.
+    #[test]
+    fn reasoning_string_becomes_thinking_delta() {
+        let mut state = SseState::default();
+        let events = parse(
+            json!({ "choices": [{ "delta": { "reasoning": "pondering" } }] }),
+            &mut state,
+        );
+        assert!(matches!(events.as_slice(), [StreamEvent::ThinkingDelta { text }] if text == "pondering"));
+        assert!(state.reasoning_open);
+    }
+
+    /// The richer `delta.reasoning_details` array is concatenated (text, then
+    /// summary fallback) into a single ThinkingDelta; empty entries are skipped.
+    #[test]
+    fn reasoning_details_array_becomes_thinking_delta() {
+        let mut state = SseState::default();
+        let events = parse(
+            json!({ "choices": [{ "delta": { "reasoning_details": [
+                { "type": "reasoning.text", "text": "step one " },
+                { "type": "reasoning.summary", "summary": "step two" },
+                { "type": "reasoning.text", "text": "" },
+            ] } }] }),
+            &mut state,
+        );
+        assert!(matches!(events.as_slice(), [StreamEvent::ThinkingDelta { text }] if text == "step one step two"));
+    }
+
+    /// When a chunk streams reasoning then later carries content, exactly one
+    /// ThinkingEnd is emitted at the boundary, before the TextDelta.
+    #[test]
+    fn reasoning_to_content_transition_emits_one_thinking_end() {
+        let mut state = SseState::default();
+        let first = parse(
+            json!({ "choices": [{ "delta": { "reasoning": "thinking" } }] }),
+            &mut state,
+        );
+        assert!(matches!(first.as_slice(), [StreamEvent::ThinkingDelta { .. }]));
+
+        let second = parse(
+            json!({ "choices": [{ "delta": { "content": "answer" } }] }),
+            &mut state,
+        );
+        assert!(matches!(
+            second.as_slice(),
+            [StreamEvent::ThinkingEnd, StreamEvent::TextDelta { text }] if text == "answer"
+        ));
+        assert!(!state.reasoning_open);
+
+        // A subsequent content chunk must not emit another ThinkingEnd.
+        let third = parse(
+            json!({ "choices": [{ "delta": { "content": " more" } }] }),
+            &mut state,
+        );
+        assert!(matches!(third.as_slice(), [StreamEvent::TextDelta { text }] if text == " more"));
+    }
+
+    /// Plain content with no preceding reasoning is unchanged: a bare TextDelta.
+    #[test]
+    fn content_without_reasoning_is_plain_text_delta() {
+        let mut state = SseState::default();
+        let events = parse(
+            json!({ "choices": [{ "delta": { "content": "hello" } }] }),
+            &mut state,
+        );
+        assert!(matches!(events.as_slice(), [StreamEvent::TextDelta { text }] if text == "hello"));
+    }
+
+    /// A finish_reason after streamed reasoning finalizes the thinking block
+    /// before MessageEnd.
+    #[test]
+    fn finish_after_reasoning_emits_thinking_end_then_message_end() {
+        let mut state = SseState::default();
+        parse(
+            json!({ "choices": [{ "delta": { "reasoning": "thinking" } }] }),
+            &mut state,
+        );
+        let events = parse(
+            json!({ "choices": [{ "delta": {}, "finish_reason": "stop" }] }),
+            &mut state,
+        );
+        assert!(matches!(
+            events.as_slice(),
+            [StreamEvent::ThinkingEnd, StreamEvent::MessageEnd { .. }]
+        ));
+    }
+}
+
+#[cfg(test)]
+mod openrouter_reasoning_tests {
+    use super::*;
+    use ReasoningLevel::*;
+
+    fn model(reasoning: Value) -> WireModel {
+        let mut obj = serde_json::Map::new();
+        obj.insert("id".into(), Value::String("moonshotai/kimi".into()));
+        if !reasoning.is_null() {
+            obj.insert("reasoning".into(), reasoning);
+        }
+        serde_json::from_value(Value::Object(obj)).expect("wire model deserializes")
+    }
+
+    /// `supported_efforts` present → offer exactly those levels, mapped via the
+    /// canonical key vocabulary.
+    #[test]
+    fn supported_efforts_present_maps_each_level() {
+        let cap = openrouter_reasoning(&model(serde_json::json!({
+            "supported_efforts": ["low", "medium", "high", "xhigh"]
+        })));
+        assert_eq!(cap.levels, vec![Low, Medium, High, XHigh]);
+    }
+
+    /// reasoning object exists but `supported_efforts` is null → fall back to
+    /// the portable low/medium/high gateway triad.
+    #[test]
+    fn supported_efforts_null_falls_back_to_triad() {
+        let cap = openrouter_reasoning(&model(serde_json::json!({ "mandatory": true })));
+        assert_eq!(cap.levels, vec![Low, Medium, High]);
+    }
+
+    /// reasoning object omitted entirely → no effort selection → empty
+    /// capability (no picker). This is the Kimi-K2.7-code shape.
+    #[test]
+    fn reasoning_omitted_yields_empty_capability() {
+        let cap = openrouter_reasoning(&model(Value::Null));
+        assert!(cap.is_empty());
     }
 }
