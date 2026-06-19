@@ -1,6 +1,6 @@
 import { defineStore } from 'pinia'
 import { ref, shallowRef, computed } from 'vue'
-import type { ModelEntry, ModelInfo, ProviderInstance } from '@/lib/types'
+import type { ModelEntry, ModelInfo, ProviderInstance, ReasoningCapability } from '@/lib/types'
 import { listProviderInstances, listModels } from '@/lib/tauri'
 
 type ProviderLoadState = 'loading' | 'ready' | 'error'
@@ -66,6 +66,7 @@ export const useModelCatalog = defineStore('modelCatalog', () => {
       vendor: m.vendor,
       provider_id: provider.id,
       provider_name: provider.name,
+      reasoning: m.reasoning,
     }))
   }
 
@@ -122,6 +123,18 @@ export const useModelCatalog = defineStore('modelCatalog', () => {
     return providerErrors.value.get(id)
   }
 
+  // Live reasoning capability for a model, resolved from the catalog by
+  // provider + external_id. The active model may be a lean persisted entry
+  // (recents/frequents) that carries no capability, so the picker reads it
+  // from here rather than trusting entry.reasoning directly.
+  function reasoningFor(entry: ModelEntry | null): ReasoningCapability | undefined {
+    if (!entry) return undefined
+    const fromCatalog = providerModels.value
+      .get(entry.provider_id)
+      ?.find((m) => m.external_id === entry.external_id)?.reasoning
+    return fromCatalog ?? entry.reasoning
+  }
+
   function invalidate() {
     providerModels.value = new Map()
     providerState.value = new Map()
@@ -129,5 +142,5 @@ export const useModelCatalog = defineStore('modelCatalog', () => {
     providersFetched.value = false
   }
 
-  return { models, loadingCount, modelPhase, providerError, load, invalidate }
+  return { models, loadingCount, modelPhase, providerError, reasoningFor, load, invalidate }
 })

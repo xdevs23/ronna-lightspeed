@@ -323,6 +323,9 @@ const MIGRATIONS: &[&str] = &[
         block_id            INTEGER PRIMARY KEY REFERENCES blocks(id) ON DELETE CASCADE,
         activity_block_id   INTEGER NOT NULL REFERENCES block_tool_activity(block_id)
     );",
+    // v10: per-conversation reasoning effort. NULL = defer to the provider's
+    //      own default; otherwise a canonical level key (e.g. "low", "xhigh").
+    "ALTER TABLE conversations ADD COLUMN reasoning TEXT;",
 ];
 
 pub fn run(conn: &Connection) -> rusqlite::Result<()> {

@@ -100,5 +100,8 @@ fn row_to_model_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<ModelEntry> {
         vendor: row.get(3)?,
         provider_id: row.get(4)?,
         provider_name: row.get(5)?,
+        // Persisted entries (recents/frequents) carry no capability — it's
+        // live data; the picker enriches from the catalog by external_id.
+        reasoning: Default::default(),
     })
 }

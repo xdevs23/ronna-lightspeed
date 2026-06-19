@@ -176,6 +176,7 @@ export interface Conversation {
   title: string | null
   model: ConversationModel
   search_provider_key: string | null
+  reasoning: string | null
   created_at: string
 }
 
@@ -236,10 +237,24 @@ export function textContent(blocks: Block[]): string {
     .join('')
 }
 
+/** One selectable reasoning-effort level a model accepts. */
+export interface ReasoningLevel {
+  key: string
+  label: string
+  hint?: string
+}
+
+/** Reasoning levels a model accepts, reported by its provider. Empty = none. */
+export interface ReasoningCapability {
+  levels: ReasoningLevel[]
+  default?: string
+}
+
 export interface ModelInfo {
   id: string
   name: string
   vendor: string
+  reasoning?: ReasoningCapability
 }
 
 export interface ModelEntry {
@@ -249,6 +264,7 @@ export interface ModelEntry {
   vendor: string
   provider_id: string
   provider_name: string
+  reasoning?: ReasoningCapability
 }
 
 // --- Event bus ---

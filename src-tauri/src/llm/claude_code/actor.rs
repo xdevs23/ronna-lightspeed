@@ -66,7 +66,8 @@ pub(super) async fn run_bind_loop(
 
     while let Some(req) = req_rx.recv().await {
         match req {
-            ProviderRequest::Stream { blocks, model: selector, tools } => {
+            // Claude Code CLI manages reasoning itself — no picker control.
+            ProviderRequest::Stream { blocks, model: selector, tools, reasoning: _ } => {
                 let model = match selector {
                     crate::llm::types::ModelSelector::Specific(m) => m,
                     // TODO: get the correct model dynamically

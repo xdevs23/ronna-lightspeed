@@ -374,6 +374,7 @@ impl ConversationActor {
             blocks,
             model: crate::llm::ModelSelector::Specific(conv.model.external_id),
             tools: tool_defs,
+            reasoning: conv.reasoning,
         }) {
             tracing::error!(conversation_id = self.id, error = ?e, "handle_blocks_ready: provider channel closed");
             return;
@@ -904,6 +905,7 @@ pub(crate) async fn fork_and_send(
     external_id: Option<String>,
     display_name: Option<String>,
     vendor: Option<String>,
+    reasoning: Option<String>,
     store: tauri::State<'_, Store>,
     bus: tauri::State<'_, std::sync::Arc<EventBus>>,
 ) -> Result<(), String> {
@@ -915,6 +917,7 @@ pub(crate) async fn fork_and_send(
         display_name,
         vendor,
         search_provider_key: None,
+        reasoning,
     };
     let continuation = match (edit, new_thread.unwrap_or(false)) {
         (Some(blocks), false) => Continuation::Edit(blocks),

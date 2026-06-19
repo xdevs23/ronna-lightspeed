@@ -24,6 +24,9 @@ pub struct Conversation {
     pub title: Option<String>,
     pub model: ConversationModel,
     pub search_provider_key: Option<String>,
+    /// Selected reasoning level, or None to defer to the provider's own
+    /// default. Set at create/fork like the model.
+    pub reasoning: Option<crate::llm::types::ReasoningLevel>,
     pub created_at: String,
 }
 
@@ -300,4 +303,9 @@ pub struct ModelEntry {
     pub vendor: String,
     pub provider_id: String,
     pub provider_name: String,
+    /// Reasoning levels the model accepts. Transport-only: carried by the
+    /// live `list_all_models` path, left empty on the persisted recents/
+    /// frequents path (capability is live, version-dependent — never stored).
+    #[serde(default, skip_serializing_if = "crate::llm::types::ReasoningCapability::is_empty")]
+    pub reasoning: crate::llm::types::ReasoningCapability,
 }

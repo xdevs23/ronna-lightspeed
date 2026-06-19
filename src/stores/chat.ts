@@ -221,6 +221,15 @@ export const useChatStore = defineStore('chat', () => {
     tauri.forkConversation(convId, lastBlock.id, undefined, searchProviderKey)
   }
 
+  function forkSwitchReasoning(reasoning: string | null) {
+    const convId = activeConversationId.value
+    if (!convId) return
+    const blocks = blockCache.get(convId) ?? []
+    const lastBlock = blocks[blocks.length - 1]
+    if (!lastBlock) return
+    tauri.forkConversation(convId, lastBlock.id, undefined, undefined, reasoning)
+  }
+
   function forkNewThread(blockId: number) {
     const convId = activeConversationId.value
     if (!convId) return
@@ -361,6 +370,7 @@ export const useChatStore = defineStore('chat', () => {
     forkDuplicate,
     forkSwitchModel,
     forkSwitchSearchProvider,
+    forkSwitchReasoning,
     forkNewThread,
     unlinkFromParent,
     updateConversation,

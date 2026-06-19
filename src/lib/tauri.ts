@@ -153,6 +153,9 @@ export const deleteConversation = (conversationId: number) =>
 export const setConversationSearchProvider = (conversationId: number, key: string | null) =>
   invoke<void>('set_conversation_search_provider', { conversationId, key })
 
+export const setConversationReasoning = (conversationId: number, reasoning: string | null) =>
+  invoke<void>('set_conversation_reasoning', { conversationId, reasoning })
+
 export const listBlocks = (conversationId: number) =>
   invoke<Block[]>('list_blocks', { conversationId })
 
@@ -179,6 +182,7 @@ export const forkConversation = (
   blockId: number,
   entry?: ModelEntry,
   searchProviderKey?: string | null,
+  reasoning?: string | null,
 ) =>
   invoke<void>('fork_conversation', {
     conversationId,
@@ -189,6 +193,9 @@ export const forkConversation = (
     vendor: entry?.vendor ?? null,
     searchProviderKey: searchProviderKey !== undefined
       ? (searchProviderKey ?? '')  // null → empty string = clear
+      : null,                      // undefined → null = inherit from source
+    reasoning: reasoning !== undefined
+      ? (reasoning ?? '')          // null → empty string = defer to default
       : null,                      // undefined → null = inherit from source
   })
 

@@ -478,7 +478,7 @@ mod tests {
         let b2 = s.insert_text_block(c1, Role::Assistant, "hi".into()).await.unwrap();
         s.insert_text_block(c1, Role::User, "how are you".into()).await.unwrap();
 
-        let c2 = s.fork_conversation(c1, b2, None, None, None, None, None).await.unwrap();
+        let c2 = s.fork_conversation(c1, b2, None, None, None, None, None, None).await.unwrap();
         let fork = s.find_conversation(c2).await.unwrap().unwrap();
         assert_eq!(fork.parent_id, Some(c1));
 
@@ -587,9 +587,9 @@ mod tests {
         let b2 = s.insert_text_block(c1, Role::Assistant, "hi".into()).await.unwrap();
         let b3 = s.insert_text_block(c1, Role::User, "how are you".into()).await.unwrap();
 
-        s.fork_conversation(c1, b2, None, None, None, None, None).await.unwrap();
-        s.fork_conversation(c1, b2, None, None, None, None, None).await.unwrap();
-        s.fork_conversation(c1, b3, None, None, None, None, None).await.unwrap();
+        s.fork_conversation(c1, b2, None, None, None, None, None, None).await.unwrap();
+        s.fork_conversation(c1, b2, None, None, None, None, None, None).await.unwrap();
+        s.fork_conversation(c1, b3, None, None, None, None, None, None).await.unwrap();
 
         let mut bps = s.branch_points(c1).await.unwrap();
         assert_eq!(bps.len(), 2);

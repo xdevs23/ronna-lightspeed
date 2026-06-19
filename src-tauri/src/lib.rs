@@ -258,6 +258,7 @@ async fn list_all_models(
                         vendor: m.vendor,
                         provider_id: inst.id.clone(),
                         provider_name: inst.name.clone(),
+                        reasoning: m.reasoning,
                     });
                 }
             }
@@ -593,6 +594,18 @@ async fn set_conversation_search_provider(
 }
 
 #[tauri::command]
+async fn set_conversation_reasoning(
+    conversation_id: i64,
+    reasoning: Option<String>,
+    store: tauri::State<'_, Store>,
+) -> Result<(), String> {
+    store
+        .set_conversation_reasoning(conversation_id, reasoning)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn create_conversation(
     provider_id: String,
     external_id: String,
@@ -671,6 +684,7 @@ async fn fork_conversation(
     display_name: Option<String>,
     vendor: Option<String>,
     search_provider_key: Option<String>,
+    reasoning: Option<String>,
     store: tauri::State<'_, Store>,
     bus: tauri::State<'_, std::sync::Arc<turns::EventBus>>,
 ) -> Result<(), String> {
@@ -683,6 +697,7 @@ async fn fork_conversation(
             display_name,
             vendor,
             search_provider_key,
+            reasoning,
         )
         .await
         .map_err(|e| e.to_string())?;
@@ -930,6 +945,7 @@ pub fn run() {
             list_conversations,
             delete_conversation,
             set_conversation_search_provider,
+            set_conversation_reasoning,
             list_blocks,
             render_conversation,
             find_block,

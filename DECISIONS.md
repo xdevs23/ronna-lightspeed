@@ -672,6 +672,30 @@ pub enum ModelSelector {
 
 The conversation actor sends `Specific(conv.model.external_id)`. The metadata actor sends `Lightweight`. Each provider resolves `Lightweight` to its own cheap model (Haiku for Anthropic, GPT-5 Nano for OpenAI, etc.) — the caller never knows or cares which model that maps to.
 
+### Reasoning Effort
+
+Reasoning/thinking effort is **per-conversation, model-scoped, and provider-translated**. Three layers:
+
+**1. Capability — extracted from the model definition, never hardcoded.** A closed enum `ReasoningLevel { Off, Auto, Minimal, Low, Medium, High, XHigh, Max }` is the canonical vocabulary. Each provider reports the subset a model supports via its `list_models()` pass — riding on `ModelInfo`/`ModelEntry` (`ReasoningCapability`), so no second fetch and no separate command:
+
+- **Anthropic** — live from `/v1/models` `capabilities.effort.*` + `thinking.types.adaptive` (→ `Auto`). Fully self-describing.
+- **OpenRouter** — from each model's `supported_parameters` (has `reasoning`/`reasoning_effort` → offers `Low/Medium/High`; OpenRouter nearest-matches server-side).
+- **OpenAI** — a normalized base-slug map (the models endpoint carries no capability data): `gpt-5.4`/`gpt-5.5` add `XHigh`; other `gpt-5` standard tiers; o-series `Low/Medium/High`.
+- **Kimi** — from `supports_thinking_type` (`only` → tiers, `both` → tiers+`Off`, `no` → none).
+- **Claude Code** — none (the CLI manages its own reasoning).
+
+The capability is **transport-only**: carried by the live `list_all_models` path, never persisted (it's live, version-dependent). Persisted recents/frequents leave it empty; the picker enriches from the live catalog by `external_id`.
+
+**2. Persistence — a `reasoning` column on `conversations`** (nullable; NULL = defer to the provider's own default). Set at create and carried through fork exactly like `model_id`/`search_provider_key`. Changing reasoning on an existing conversation **forks** it — consistent with model/search switches.
+
+**3. Translation — each provider maps the enum to its own API param via exhaustive match.** `ProviderRequest::Stream` and `CompletionRequest` carry `Option<ReasoningLevel>`; the provider request builder translates:
+
+- **Anthropic** → `thinking: { type: "adaptive" }` + top-level `effort` (Opus 4.7+ reject manual `budget_tokens`). `Auto` = adaptive, no effort.
+- **OpenAI/OpenRouter** → `reasoning_effort` string (`minimal`…`xhigh`).
+- **Kimi** → `thinking: { type: enabled/disabled }` + `reasoning_effort` (`minimal`→`low`, `xhigh`/`max`→`high`).
+
+The enum makes the canonical set a closed contract: a provider that forgets to handle a new level fails to compile, never silently drops it.
+
 ### Event Ingestion
 
 A per-conversation ingestion reader spawns alongside the bind. It reads `ProviderResponse`s from the channel, persists streaming blocks to DB, and bridges status/completion signals to the `EventBus`.

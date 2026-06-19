@@ -614,6 +614,8 @@ impl ProviderModule for ClaudeCodeModule {
                         id: id.to_string(),
                         name: name.to_string(),
                         vendor: "Anthropic".to_string(),
+                        // Claude Code CLI manages reasoning itself; no picker control.
+                        reasoning: Default::default(),
                     })
                 })
                 .collect();

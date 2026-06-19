@@ -5,6 +5,7 @@ import type { ComposerBlock, QuoteSource } from '@/lib/composerBlocks'
 import { textBlock, quoteBlock } from '@/lib/composerBlocks'
 import { useBlockDrag } from '@/composables/useBlockDrag'
 import { useAutoSave } from '@/composables/useAutoSave'
+import { useModelCatalog } from '@/stores/models'
 import { SendHorizontal, Square, ChevronsDown, Equal, GripVertical, X } from 'lucide-vue-next'
 import ActionButton from '@/components/shared/ActionButton.vue'
 import ModelPicker from './ModelPicker.vue'
@@ -16,6 +17,7 @@ import ComposerQuoteBlock from './ComposerQuoteBlock.vue'
 const props = defineProps<{
   activeModel: ModelEntry | null
   activeSearchProvider: string | null
+  activeReasoning: string | null
   canSend: boolean
   isStreaming: boolean
   following: boolean
@@ -27,16 +29,19 @@ const emit = defineEmits<{
   stop: []
   'model-select': [entry: ModelEntry]
   'search-select': [key: string | null]
+  'reasoning-select': [key: string | null]
   'toggle-follow': []
 }>()
 
 const blocks = ref<ComposerBlock[]>([textBlock()])
 const focusedId = ref(blocks.value[0]!.id)
 
-// Layer 2 will source `levels` from the model's provider-reported reasoning
-// capabilities and persist the selection per-conversation alongside the model.
-// For now the picker is wired but advertises no levels.
-const reasoning = ref<string | null>(null)
+// Reasoning levels come live from the active model's provider-reported
+// capability (resolved from the catalog). Empty levels = no control to show.
+const catalog = useModelCatalog()
+const reasoningLevels = computed(
+  () => catalog.reasoningFor(props.activeModel)?.levels ?? [],
+)
 
 const { dirty, saveNow } = useAutoSave(toRef(props, 'conversationId'), blocks)
 
@@ -280,13 +285,15 @@ defineExpose({ insertQuote, setBlocks, saveNow, reset })
             :locked="!!conversationId"
             @select="emit('model-select', $event)"
           />
-          <div class="self-center h-4 w-px bg-border-subtle mx-0.5 shrink-0" aria-hidden="true" />
-          <ReasoningPicker
-            :levels="[]"
-            :selected="reasoning"
-            :locked="!!conversationId"
-            @select="reasoning = $event"
-          />
+          <template v-if="reasoningLevels.length > 0">
+            <div class="self-center h-4 w-px bg-border-subtle mx-0.5 shrink-0" aria-hidden="true" />
+            <ReasoningPicker
+              :levels="reasoningLevels"
+              :selected="activeReasoning"
+              :locked="!!conversationId"
+              @select="emit('reasoning-select', $event)"
+            />
+          </template>
           <div class="self-center h-4 w-px bg-border-subtle mx-0.5 shrink-0" aria-hidden="true" />
           <SearchPicker
             :selected="activeSearchProvider"

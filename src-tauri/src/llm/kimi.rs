@@ -430,8 +430,10 @@ fn retry_after(response: &reqwest::Response) -> Option<u64> {
         .and_then(|v| v.parse::<u64>().ok())
 }
 
-impl LlmProvider for KimiProvider {
-    async fn list_models(&self) -> Result<Vec<ModelInfo>, LlmError> {
+impl KimiProvider {
+    /// Fetch and parse the raw `/models` payload, retaining capability fields.
+    /// Shared by `list_models` (sparse projection) and reasoning extraction.
+    async fn fetch_wire_models(&self) -> Result<Vec<WireModel>, LlmError> {
         let url = format!("{}/models", self.base_url);
         info!(url, "fetching kimi model list");
 
@@ -459,10 +461,39 @@ impl LlmProvider for KimiProvider {
         }
 
         let wire: WireModelsResponse = response.json().await?;
-        let mut models: Vec<ModelInfo> = wire
-            .data
+        Ok(wire.data)
+    }
+
+}
+
+/// Derive reasoning levels from a model's self-described thinking support.
+/// `supports_thinking_type` is primary (`only` = always-on, no "off"; `both`
+/// = toggleable, offers "off"; `no` = none); `supports_reasoning` is the
+/// toggleable fallback. Kimi accepts the effort tiers low/medium/high.
+fn kimi_reasoning(model: &WireModel) -> ReasoningCapability {
+    use ReasoningLevel::*;
+    let always_on = || ReasoningCapability::new(vec![Low, Medium, High]);
+    let toggleable = || ReasoningCapability::new(vec![Off, Low, Medium, High]);
+
+    match model.supports_thinking_type.as_deref() {
+        Some("no") => ReasoningCapability::default(),
+        Some("only") => always_on(),
+        Some("both") => toggleable(),
+        // No thinking-type signal: fall back to the boolean — reasoning
+        // present means toggleable, absent/false means none.
+        _ if model.supports_reasoning == Some(true) => toggleable(),
+        _ => ReasoningCapability::default(),
+    }
+}
+
+impl LlmProvider for KimiProvider {
+    async fn list_models(&self) -> Result<Vec<ModelInfo>, LlmError> {
+        let mut models: Vec<ModelInfo> = self
+            .fetch_wire_models()
+            .await?
             .into_iter()
             .map(|m| ModelInfo {
+                reasoning: kimi_reasoning(&m),
                 name: m.display_name.unwrap_or_else(|| m.id.clone()),
                 id: m.id,
                 vendor: "Kimi".to_string(),
@@ -746,6 +777,14 @@ struct WireModelsResponse {
 struct WireModel {
     id: String,
     display_name: Option<String>,
+    /// `"only"` (always thinking), `"both"` (toggleable), or `"no"`. The
+    /// primary reasoning signal in the native `/v1/models` response.
+    #[serde(default)]
+    supports_thinking_type: Option<String>,
+    /// Fallback when `supports_thinking_type` is absent: whether the model
+    /// reasons at all (treated as toggleable).
+    #[serde(default)]
+    supports_reasoning: Option<bool>,
 }
 
 // ─── URL normalization ───────────────────────────────────────────────────────
@@ -864,6 +903,21 @@ fn get_device_id() -> String {
 }
 
 // ─── Config helpers ──────────────────────────────────────────────────────────
+
+/// Translate a selected reasoning level into Kimi's wire shape: a `thinking`
+/// type and an optional `reasoning_effort`. Kimi accepts only low/medium/high
+/// efforts, so minimal collapses to low and xhigh/max to high.
+fn kimi_options_for_level(level: ReasoningLevel) -> (Option<KimiThinking>, Option<String>) {
+    use ReasoningLevel::*;
+    let enabled = || Some(KimiThinking { r#type: "enabled".to_string() });
+    match level {
+        Off => (Some(KimiThinking { r#type: "disabled".to_string() }), None),
+        Auto => (None, None),
+        Minimal | Low => (enabled(), Some("low".to_string())),
+        Medium => (enabled(), Some("medium".to_string())),
+        High | XHigh | Max => (enabled(), Some("high".to_string())),
+    }
+}
 
 fn resolve_thinking(config: &Value) -> Option<KimiThinking> {
     let thinking = config.get("thinking")?;
@@ -994,7 +1048,7 @@ impl ProviderModule for KimiModule {
         tokio::spawn(provider_module::run_http_bind_loop(
             req_rx,
             resp_tx,
-            move |blocks, selector, tools| {
+            move |blocks, selector, tools, reasoning| {
                 let model = match selector {
                     super::types::ModelSelector::Specific(m) => m,
                     super::types::ModelSelector::Lightweight => "kimi-for-coding".into(),
@@ -1004,8 +1058,11 @@ impl ProviderModule for KimiModule {
                 let access_token = config["access_token"].as_str().map(String::from);
                 let refresh_token = config["refresh_token"].as_str().map(String::from);
                 let expires_at = config["expires_at"].as_i64();
-                let thinking = thinking.clone();
-                let reasoning_effort = reasoning_effort.clone();
+                // The conversation's selected level overrides the config default.
+                let (thinking, reasoning_effort) = match reasoning {
+                    Some(level) => kimi_options_for_level(level),
+                    None => (thinking.clone(), reasoning_effort.clone()),
+                };
                 let provider_id = provider_id.clone();
                 let store = store.clone();
                 let config_clone = config.clone();

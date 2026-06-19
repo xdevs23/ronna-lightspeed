@@ -87,6 +87,7 @@ impl OpenAiProvider {
             tools: if tools.is_empty() { None } else { Some(tools) },
             temperature: request.temperature,
             stream,
+            reasoning_effort: request.reasoning.and_then(openai_reasoning_effort),
         }
     }
 
@@ -196,8 +197,11 @@ impl OpenAiProvider {
     }
 }
 
-impl LlmProvider for OpenAiProvider {
-    async fn list_models(&self) -> Result<Vec<ModelInfo>, LlmError> {
+impl OpenAiProvider {
+    /// Fetch and parse the raw `/models` payload, retaining `supported_parameters`.
+    /// Shared by `list_models` (sparse projection) and OpenRouter reasoning
+    /// capability extraction.
+    async fn fetch_wire_models(&self) -> Result<Vec<WireModel>, LlmError> {
         let url = format!("{}/models", self.base_url);
         info!(url, "fetching model list");
 
@@ -225,12 +229,26 @@ impl LlmProvider for OpenAiProvider {
         }
 
         let wire: WireModelsResponse = response.json().await?;
-        let mut models: Vec<ModelInfo> = wire
-            .data
+        Ok(wire.data)
+    }
+
+    /// List models, deriving each one's reasoning capability via `reasoning`.
+    /// OpenAI and OpenRouter share this provider but extract reasoning
+    /// differently (slug map vs `supported_parameters`), so the caller
+    /// supplies the per-model mapper — keeping that difference at the module
+    /// boundary rather than flagging the shared provider.
+    async fn list_models_with(
+        &self,
+        reasoning: impl Fn(&WireModel) -> ReasoningCapability,
+    ) -> Result<Vec<ModelInfo>, LlmError> {
+        let mut models: Vec<ModelInfo> = self
+            .fetch_wire_models()
+            .await?
             .into_iter()
             .map(|m| {
                 let vendor = self.resolve_vendor(&m.id);
                 ModelInfo {
+                    reasoning: reasoning(&m),
                     name: m.name.unwrap_or_else(|| m.id.clone()),
                     id: m.id,
                     vendor,
@@ -240,6 +258,30 @@ impl LlmProvider for OpenAiProvider {
         models.sort_by(|a, b| a.name.cmp(&b.name));
         info!(count = models.len(), "fetched models");
         Ok(models)
+    }
+}
+
+/// OpenRouter reasoning from a model's `supported_parameters`. OpenRouter
+/// normalizes effort and maps a requested level to the nearest the underlying
+/// model supports, so we offer the portable low/medium/high triad whenever
+/// reasoning is accepted.
+fn openrouter_reasoning(model: &WireModel) -> ReasoningCapability {
+    use ReasoningLevel::*;
+    let supports = model
+        .supported_parameters
+        .iter()
+        .any(|p| p == "reasoning" || p == "reasoning_effort");
+    if supports {
+        ReasoningCapability::new(vec![Low, Medium, High])
+    } else {
+        ReasoningCapability::default()
+    }
+}
+
+impl LlmProvider for OpenAiProvider {
+    async fn list_models(&self) -> Result<Vec<ModelInfo>, LlmError> {
+        // Plain OpenAI: reasoning derives from the model slug.
+        self.list_models_with(|m| openai_reasoning_for_slug(&m.id)).await
     }
 
     async fn stream(
@@ -433,6 +475,8 @@ struct WireRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     temperature: Option<f32>,
     stream: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -481,6 +525,93 @@ struct WireModelsResponse {
 struct WireModel {
     id: String,
     name: Option<String>,
+    /// OpenRouter exposes which params a model accepts (e.g. "reasoning",
+    /// "reasoning_effort"). Absent on plain OpenAI, whose models endpoint
+    /// carries no capability data — that path uses a base-slug map instead.
+    #[serde(default)]
+    supported_parameters: Vec<String>,
+}
+
+// --- Reasoning level helpers ---
+
+/// Translate a selected level into OpenAI/OpenRouter's `reasoning_effort`
+/// value. Off/Auto/Max have no `reasoning_effort` representation (and are
+/// never advertised for these providers), so they map to None — deferring to
+/// the model default rather than sending an invalid value.
+fn openai_reasoning_effort(level: ReasoningLevel) -> Option<String> {
+    use ReasoningLevel::*;
+    match level {
+        Minimal => Some("minimal"),
+        Low => Some("low"),
+        Medium => Some("medium"),
+        High => Some("high"),
+        XHigh => Some("xhigh"),
+        Off | Auto | Max => None,
+    }
+    .map(str::to_string)
+}
+
+/// OpenAI's `/v1/models` carries no capability data, so reasoning levels come
+/// from a base-slug map of the documented `reasoning_effort` enum
+/// (`minimal/low/medium/high/xhigh`). The slug is normalized first: a trailing
+/// dated snapshot suffix (`-2026-04-23`) is stripped so dated pins share their
+/// base entry, while identity suffixes (`-pro`/`-mini`/`-nano`/`-codex`) stay.
+fn openai_reasoning_for_slug(external_id: &str) -> ReasoningCapability {
+    use ReasoningLevel::*;
+    let slug = normalize_openai_slug(external_id);
+
+    // gpt-5.4 / gpt-5.5 (incl. -pro) add xhigh on top of the standard tiers.
+    if slug.starts_with("gpt-5.4") || slug.starts_with("gpt-5.5") {
+        return ReasoningCapability::new(vec![Minimal, Low, Medium, High, XHigh]);
+    }
+    // Other gpt-5 family members expose the standard reasoning_effort tiers.
+    if slug.starts_with("gpt-5") {
+        return ReasoningCapability::new(vec![Minimal, Low, Medium, High]);
+    }
+    // o-series reasoning models: low/medium/high (no minimal).
+    if slug.starts_with("o1") || slug.starts_with("o3") || slug.starts_with("o4") {
+        return ReasoningCapability::new(vec![Low, Medium, High]);
+    }
+    ReasoningCapability::default()
+}
+
+/// Strip a trailing dated snapshot suffix like `-2026-04-23` so dated model
+/// pins resolve to their base family entry.
+fn normalize_openai_slug(external_id: &str) -> &str {
+    let bytes = external_id.as_bytes();
+    // Match a `-YYYY-MM-DD` tail and trim it.
+    if bytes.len() > 11 {
+        let tail = &external_id[external_id.len() - 11..];
+        let t = tail.as_bytes();
+        if t[0] == b'-'
+            && t[1..5].iter().all(u8::is_ascii_digit)
+            && t[5] == b'-'
+            && t[6..8].iter().all(u8::is_ascii_digit)
+            && t[8] == b'-'
+            && t[9..11].iter().all(u8::is_ascii_digit)
+        {
+            return &external_id[..external_id.len() - 11];
+        }
+    }
+    external_id
+}
+
+/// Build an `OpenAiProvider` from instance config via `ctor` (either
+/// `OpenAiProvider::new` for OpenAI or `::openrouter` for OpenRouter).
+/// Single source of truth for reading `api_key`/`base_url` across the
+/// fallible operations of both modules. `provider_type` names the provider
+/// in the missing-key error.
+fn provider_from_config(
+    config: &Value,
+    provider_type: &str,
+    ctor: fn(String, Option<String>) -> OpenAiProvider,
+) -> Result<OpenAiProvider, LlmError> {
+    let api_key = config["api_key"]
+        .as_str()
+        .ok_or_else(|| LlmError::MissingKey(provider_type.into()))?
+        .to_string();
+    let base_url = config["base_url"].as_str().map(String::from);
+    Ok(ctor(api_key, base_url))
 }
 
 // --- ProviderModule implementations ---
@@ -546,7 +677,7 @@ impl ProviderModule for OpenAiModule {
         tokio::spawn(provider_module::run_http_bind_loop(
             req_rx,
             resp_tx,
-            move |blocks, selector, tools| {
+            move |blocks, selector, tools, reasoning| {
                 let model = match selector {
                     super::types::ModelSelector::Specific(m) => m,
                     // TODO: get the correct model dynamically
@@ -560,6 +691,7 @@ impl ProviderModule for OpenAiModule {
                     max_tokens: None,
                     temperature: None,
                     stream: true,
+                    reasoning,
                 };
                 async move { provider.stream(request).await }
             },
@@ -573,13 +705,7 @@ impl ProviderModule for OpenAiModule {
         ctx: StreamContext,
     ) -> Pin<Box<dyn Future<Output = Result<StreamOutput, LlmError>> + Send + '_>> {
         Box::pin(async move {
-            let api_key = ctx.config["api_key"]
-                .as_str()
-                .ok_or_else(|| LlmError::MissingKey("openai".into()))?
-                .to_string();
-            let base_url = ctx.config["base_url"].as_str().map(String::from);
-
-            let provider = OpenAiProvider::new(api_key, base_url);
+            let provider = provider_from_config(&ctx.config, "openai", OpenAiProvider::new)?;
             let request = CompletionRequest {
                 model: ctx.model,
                 messages: super::render::blocks_to_messages(&ctx.blocks),
@@ -587,6 +713,8 @@ impl ProviderModule for OpenAiModule {
                 max_tokens: None,
                 temperature: None,
                 stream: true,
+                // Legacy stream(ctx) path: no per-conversation reasoning.
+                reasoning: None,
             };
 
             let events = provider.stream(request).await?;
@@ -601,14 +729,9 @@ impl ProviderModule for OpenAiModule {
         config: Value,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<ModelInfo>, LlmError>> + Send + '_>> {
         Box::pin(async move {
-            let api_key = config["api_key"]
-                .as_str()
-                .ok_or_else(|| LlmError::MissingKey("openai".into()))?
-                .to_string();
-            let base_url = config["base_url"].as_str().map(String::from);
-
-            let provider = OpenAiProvider::new(api_key, base_url);
-            provider.list_models().await
+            provider_from_config(&config, "openai", OpenAiProvider::new)?
+                .list_models()
+                .await
         })
     }
 }
@@ -688,7 +811,7 @@ impl ProviderModule for OpenRouterModule {
         tokio::spawn(provider_module::run_http_bind_loop(
             req_rx,
             resp_tx,
-            move |blocks, selector, tools| {
+            move |blocks, selector, tools, reasoning| {
                 let model = match selector {
                     super::types::ModelSelector::Specific(m) => m,
                     // TODO: get the correct model dynamically
@@ -702,6 +825,7 @@ impl ProviderModule for OpenRouterModule {
                     max_tokens: None,
                     temperature: None,
                     stream: true,
+                    reasoning,
                 };
                 async move { provider.stream(request).await }
             },
@@ -715,13 +839,7 @@ impl ProviderModule for OpenRouterModule {
         ctx: StreamContext,
     ) -> Pin<Box<dyn Future<Output = Result<StreamOutput, LlmError>> + Send + '_>> {
         Box::pin(async move {
-            let api_key = ctx.config["api_key"]
-                .as_str()
-                .ok_or_else(|| LlmError::MissingKey("openrouter".into()))?
-                .to_string();
-            let base_url = ctx.config["base_url"].as_str().map(String::from);
-
-            let provider = OpenAiProvider::openrouter(api_key, base_url);
+            let provider = provider_from_config(&ctx.config, "openrouter", OpenAiProvider::openrouter)?;
             let request = CompletionRequest {
                 model: ctx.model,
                 messages: super::render::blocks_to_messages(&ctx.blocks),
@@ -729,6 +847,8 @@ impl ProviderModule for OpenRouterModule {
                 max_tokens: None,
                 temperature: None,
                 stream: true,
+                // Legacy stream(ctx) path: no per-conversation reasoning.
+                reasoning: None,
             };
 
             let events = provider.stream(request).await?;
@@ -743,14 +863,10 @@ impl ProviderModule for OpenRouterModule {
         config: Value,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<ModelInfo>, LlmError>> + Send + '_>> {
         Box::pin(async move {
-            let api_key = config["api_key"]
-                .as_str()
-                .ok_or_else(|| LlmError::MissingKey("openrouter".into()))?
-                .to_string();
-            let base_url = config["base_url"].as_str().map(String::from);
-
-            let provider = OpenAiProvider::openrouter(api_key, base_url);
-            provider.list_models().await
+            // OpenRouter: reasoning derives from each model's supported_parameters.
+            provider_from_config(&config, "openrouter", OpenAiProvider::openrouter)?
+                .list_models_with(openrouter_reasoning)
+                .await
         })
     }
 }

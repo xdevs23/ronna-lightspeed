@@ -13,7 +13,7 @@ use crate::search::SearchProvider;
 
 use super::types::{
     EventStream, LlmError, ModelInfo, ModelSelector, ProviderRequest, ProviderResponse, ProviderRx,
-    ProviderTx, StreamEvent, ToolDefinition,
+    ProviderTx, ReasoningLevel, StreamEvent, ToolDefinition,
 };
 
 /// Provider-specific context passed to stream operations.
@@ -96,7 +96,9 @@ pub trait ProviderModule: Send + Sync {
     /// callers are migrated.
     fn stream(&self, ctx: StreamContext) -> BoxFuture<'_, Result<StreamOutput, LlmError>>;
 
-    /// List available models for this provider instance.
+    /// List available models for this provider instance. Each `ModelInfo`
+    /// carries its reasoning capability, extracted from the provider's own
+    /// model definition during this listing pass (no second fetch).
     fn list_models(&self, config: Value) -> BoxFuture<'_, Result<Vec<ModelInfo>, LlmError>>;
 
     // --- Display ---
@@ -231,14 +233,14 @@ pub(crate) async fn run_http_bind_loop<F, Fut>(
     open_stream: F,
 )
 where
-    F: Fn(Vec<crate::chat::Block>, ModelSelector, Vec<ToolDefinition>) -> Fut + Send + 'static,
+    F: Fn(Vec<crate::chat::Block>, ModelSelector, Vec<ToolDefinition>, Option<ReasoningLevel>) -> Fut + Send + 'static,
     Fut: Future<Output = Result<EventStream, LlmError>> + Send + 'static,
 {
     let mut active: Option<CancellationToken> = None;
 
     while let Some(req) = req_rx.recv().await {
         match req {
-            ProviderRequest::Stream { blocks, model, tools } => {
+            ProviderRequest::Stream { blocks, model, tools, reasoning } => {
                 if let Some(token) = active.take() {
                     token.cancel();
                 }
@@ -255,7 +257,7 @@ where
 
                 let result = loop {
                     attempt += 1;
-                    match open_stream(blocks.clone(), model.clone(), tools.clone()).await {
+                    match open_stream(blocks.clone(), model.clone(), tools.clone(), reasoning.clone()).await {
                         Ok(events) => break Ok(events),
                         Err(LlmError::RateLimited { retry_after_secs }) => {
                             if attempt > MAX_RETRIES {

@@ -160,6 +160,17 @@ impl AnthropicProvider {
             })
             .collect();
 
+        // Reasoning maps to adaptive thinking plus an optional effort tier.
+        // Opus 4.7+ reject manual budget_tokens, so adaptive is the path; Auto
+        // means "model decides" — adaptive thinking with no effort.
+        let (thinking, effort) = match request.reasoning {
+            Some(level) => (
+                Some(WireThinkingRequest { r#type: "adaptive" }),
+                anthropic_effort(level),
+            ),
+            None => (None, None),
+        };
+
         WireRequest {
             model: request.model.clone(),
             max_tokens: request.max_tokens.unwrap_or(32768),
@@ -168,6 +179,8 @@ impl AnthropicProvider {
             tools: if tools.is_empty() { None } else { Some(tools) },
             temperature: request.temperature,
             stream,
+            thinking,
+            effort,
         }
     }
 
@@ -209,8 +222,11 @@ impl AnthropicProvider {
 
 }
 
-impl LlmProvider for AnthropicProvider {
-    async fn list_models(&self) -> Result<Vec<ModelInfo>, LlmError> {
+impl AnthropicProvider {
+    /// Fetch and parse the raw `/v1/models` payload, retaining capability
+    /// fields. Shared by `list_models` (sparse projection) and reasoning
+    /// capability extraction (reads `capabilities.effort`/`thinking`).
+    async fn fetch_wire_models(&self) -> Result<Vec<WireModel>, LlmError> {
         let url = format!("{}/v1/models", self.base_url);
         info!(url, "fetching model list");
 
@@ -238,16 +254,70 @@ impl LlmProvider for AnthropicProvider {
         }
 
         let wire: WireModelsResponse = response.json().await?;
+        Ok(wire.data)
+    }
+
+}
+
+/// Map one model's self-described `capabilities` into canonical reasoning
+/// levels. Effort levels (low/medium/high/xhigh/max) come straight from
+/// `capabilities.effort`; `thinking.types.adaptive` surfaces as "auto".
+/// The `effort` tier sent alongside adaptive thinking. `Auto` defers to the
+/// model (no effort); `Off` shouldn't reach Anthropic (never advertised) but
+/// maps to no effort defensively.
+fn anthropic_effort(level: ReasoningLevel) -> Option<String> {
+    use ReasoningLevel::*;
+    match level {
+        Low => Some("low"),
+        Medium => Some("medium"),
+        High => Some("high"),
+        XHigh => Some("xhigh"),
+        Max => Some("max"),
+        Auto | Off | Minimal => None,
+    }
+    .map(str::to_string)
+}
+
+fn reasoning_from_capabilities(caps: &Option<WireCapabilities>) -> ReasoningCapability {
+    let Some(caps) = caps else {
+        return ReasoningCapability::default();
+    };
+
+    let mut levels = Vec::new();
+    if caps.thinking.as_ref().is_some_and(|t| t.supported && t.types.adaptive.supported) {
+        levels.push(ReasoningLevel::Auto);
+    }
+    if let Some(effort) = caps.effort.as_ref().filter(|e| e.supported) {
+        for (supported, level) in [
+            (effort.low.supported, ReasoningLevel::Low),
+            (effort.medium.supported, ReasoningLevel::Medium),
+            (effort.high.supported, ReasoningLevel::High),
+            (effort.xhigh.supported, ReasoningLevel::XHigh),
+            (effort.max.supported, ReasoningLevel::Max),
+        ] {
+            if supported {
+                levels.push(level);
+            }
+        }
+    }
+
+    ReasoningCapability::new(levels)
+}
+
+impl LlmProvider for AnthropicProvider {
+    async fn list_models(&self) -> Result<Vec<ModelInfo>, LlmError> {
         let vendor = if self.base_url == DEFAULT_BASE_URL {
             "Anthropic"
         } else {
             "Anthropic (custom)"
         };
 
-        let mut models: Vec<ModelInfo> = wire
-            .data
+        let mut models: Vec<ModelInfo> = self
+            .fetch_wire_models()
+            .await?
             .into_iter()
             .map(|m| ModelInfo {
+                reasoning: reasoning_from_capabilities(&m.capabilities),
                 name: m.display_name.unwrap_or_else(|| m.id.clone()),
                 id: m.id,
                 vendor: vendor.to_string(),
@@ -438,6 +508,17 @@ struct WireRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     temperature: Option<f32>,
     stream: bool,
+    /// Adaptive thinking, set when the conversation selects a reasoning level.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thinking: Option<WireThinkingRequest>,
+    /// Effort tier for adaptive thinking (low/medium/high/xhigh/max).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    effort: Option<String>,
+}
+
+#[derive(Serialize)]
+struct WireThinkingRequest {
+    r#type: &'static str,
 }
 
 #[derive(Serialize)]
@@ -508,6 +589,54 @@ struct WireModelsResponse {
 struct WireModel {
     id: String,
     display_name: Option<String>,
+    #[serde(default)]
+    capabilities: Option<WireCapabilities>,
+}
+
+/// Subset of `/v1/models` `capabilities` we read for reasoning. Anthropic
+/// self-describes the supported effort levels and thinking types per model.
+#[derive(Deserialize)]
+struct WireCapabilities {
+    #[serde(default)]
+    effort: Option<WireEffort>,
+    #[serde(default)]
+    thinking: Option<WireThinking>,
+}
+
+#[derive(Deserialize)]
+struct WireEffort {
+    #[serde(default)]
+    supported: bool,
+    #[serde(default)]
+    low: WireSupport,
+    #[serde(default)]
+    medium: WireSupport,
+    #[serde(default)]
+    high: WireSupport,
+    #[serde(default)]
+    xhigh: WireSupport,
+    #[serde(default)]
+    max: WireSupport,
+}
+
+#[derive(Deserialize)]
+struct WireThinking {
+    #[serde(default)]
+    supported: bool,
+    #[serde(default)]
+    types: WireThinkingTypes,
+}
+
+#[derive(Deserialize, Default)]
+struct WireThinkingTypes {
+    #[serde(default)]
+    adaptive: WireSupport,
+}
+
+#[derive(Deserialize, Default)]
+struct WireSupport {
+    #[serde(default)]
+    supported: bool,
 }
 
 // --- ProviderModule implementation ---
@@ -522,6 +651,17 @@ impl AnthropicModule {
             .await
             .expect("anthropic domain migration failed");
         Self { store }
+    }
+
+    /// Build an HTTP provider from instance config. Single source of truth
+    /// for reading `api_key`/`base_url`, shared by the fallible operations.
+    fn provider_from_config(config: &Value) -> Result<AnthropicProvider, LlmError> {
+        let api_key = config["api_key"]
+            .as_str()
+            .ok_or_else(|| LlmError::MissingKey("anthropic".into()))?
+            .to_string();
+        let base_url = config["base_url"].as_str().map(String::from);
+        Ok(AnthropicProvider::new(api_key, base_url))
     }
 }
 
@@ -571,7 +711,7 @@ impl ProviderModule for AnthropicModule {
         tokio::spawn(provider_module::run_http_bind_loop(
             req_rx,
             resp_tx,
-            move |blocks, selector, tools| {
+            move |blocks, selector, tools, reasoning| {
                 let model = match selector {
                     super::types::ModelSelector::Specific(m) => m,
                     // TODO: get the correct model dynamically
@@ -585,6 +725,7 @@ impl ProviderModule for AnthropicModule {
                     max_tokens: Some(u32::MAX),
                     temperature: None,
                     stream: true,
+                    reasoning,
                 };
                 async move { provider.stream(request).await }
             },
@@ -598,13 +739,7 @@ impl ProviderModule for AnthropicModule {
         ctx: StreamContext,
     ) -> Pin<Box<dyn Future<Output = Result<StreamOutput, LlmError>> + Send + '_>> {
         Box::pin(async move {
-            let api_key = ctx.config["api_key"]
-                .as_str()
-                .ok_or_else(|| LlmError::MissingKey("anthropic".into()))?
-                .to_string();
-            let base_url = ctx.config["base_url"].as_str().map(String::from);
-
-            let provider = AnthropicProvider::new(api_key, base_url);
+            let provider = Self::provider_from_config(&ctx.config)?;
             let request = CompletionRequest {
                 model: ctx.model,
                 messages: blocks_to_messages(&ctx.blocks),
@@ -612,6 +747,8 @@ impl ProviderModule for AnthropicModule {
                 max_tokens: Some(u32::MAX),
                 temperature: None,
                 stream: true,
+                // Legacy stream(ctx) path: no per-conversation reasoning.
+                reasoning: None,
             };
 
             let events = provider.stream(request).await?;
@@ -626,14 +763,7 @@ impl ProviderModule for AnthropicModule {
         config: Value,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<ModelInfo>, LlmError>> + Send + '_>> {
         Box::pin(async move {
-            let api_key = config["api_key"]
-                .as_str()
-                .ok_or_else(|| LlmError::MissingKey("anthropic".into()))?
-                .to_string();
-            let base_url = config["base_url"].as_str().map(String::from);
-
-            let provider = AnthropicProvider::new(api_key, base_url);
-            provider.list_models().await
+            Self::provider_from_config(&config)?.list_models().await
         })
     }
 }

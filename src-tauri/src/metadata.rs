@@ -158,6 +158,8 @@ async fn run_fulfillment_actor(
                 blocks: title_blocks,
                 model: crate::llm::ModelSelector::Lightweight,
                 tools: vec![],
+                // Title derivation uses the lightweight model with no reasoning.
+                reasoning: None,
             })
             .is_ok()
         {

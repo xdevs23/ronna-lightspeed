@@ -164,6 +164,26 @@ async function onSearchSelect(key: string | null) {
   }
 }
 
+// Reasoning level: staged before the conversation exists, frozen after —
+// changing it on a live conversation forks, exactly like model/search.
+const pendingReasoning = ref<string | null>(null)
+
+const activeReasoning = computed(() =>
+  chat.activeConversation?.reasoning ?? pendingReasoning.value,
+)
+
+async function onReasoningSelect(key: string | null) {
+  if (!chat.activeConversationId) {
+    pendingReasoning.value = key
+    return
+  }
+
+  const current = chat.activeConversation?.reasoning ?? null
+  if (key !== current) {
+    await chat.forkSwitchReasoning(key)
+  }
+}
+
 async function onSubmit() {
   activate()
   let convId = chat.activeConversationId
@@ -176,6 +196,10 @@ async function onSubmit() {
     if (pendingSearchProvider.value) {
       await tauri.setConversationSearchProvider(convId, pendingSearchProvider.value)
       pendingSearchProvider.value = null
+    }
+    if (pendingReasoning.value) {
+      await tauri.setConversationReasoning(convId, pendingReasoning.value)
+      pendingReasoning.value = null
     }
   }
   await composerRef.value?.saveNow()
@@ -532,6 +556,7 @@ function hasToolCall(toolCallId: string): boolean {
       ref="composerRef"
       :active-model="activeModel"
       :active-search-provider="activeSearchProvider"
+      :active-reasoning="activeReasoning"
       :can-send="canSend"
       :is-streaming="chat.isStreaming"
       :following="following"
@@ -540,6 +565,7 @@ function hasToolCall(toolCallId: string): boolean {
       @stop="onStop"
       @model-select="onModelSelect"
       @search-select="onSearchSelect"
+      @reasoning-select="onReasoningSelect"
       @toggle-follow="toggle"
     />
 

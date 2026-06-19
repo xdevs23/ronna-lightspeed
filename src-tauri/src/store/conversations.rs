@@ -19,6 +19,9 @@ pub struct ModelOverride {
     pub vendor: Option<String>,
     /// `None` = inherit from source. `Some(empty)` = clear. `Some(non-empty)` = set.
     pub search_provider_key: Option<String>,
+    /// Reasoning level. `None` = inherit from source. `Some(empty)` = defer to
+    /// provider default. `Some(non-empty)` = set the level.
+    pub reasoning: Option<String>,
 }
 
 /// How the fork should carry the target user-message group forward.
@@ -104,6 +107,20 @@ impl Store {
         }).await
     }
 
+    pub async fn set_conversation_reasoning(
+        &self,
+        id: i64,
+        reasoning: Option<String>,
+    ) -> Result<(), StoreError> {
+        self.run(move |conn| {
+            conn.execute(
+                "UPDATE conversations SET reasoning = ?1 WHERE id = ?2",
+                params![reasoning, id],
+            )?;
+            Ok(())
+        }).await
+    }
+
     pub async fn delete_conversation(&self, id: i64) -> Result<(), StoreError> {
         self.run(move |conn| {
             conn.execute("DELETE FROM conversations WHERE id = ?1", [id])?;
@@ -122,6 +139,7 @@ impl Store {
         override_display_name: Option<String>,
         override_vendor: Option<String>,
         override_search_provider_key: Option<String>,
+        override_reasoning: Option<String>,
     ) -> Result<i64, StoreError> {
         let model = ModelOverride {
             provider_id: override_provider_id,
@@ -129,23 +147,15 @@ impl Store {
             display_name: override_display_name,
             vendor: override_vendor,
             search_provider_key: override_search_provider_key,
+            reasoning: override_reasoning,
         };
         self.run(move |conn| {
             let model_id = resolve_model_for_fork(conn, source_id, &model)?;
-
-            // None = inherit from source. Empty string = clear. Non-empty = set.
-            let search_key: Option<String> = match &model.search_provider_key {
-                Some(k) if k.is_empty() => None,
-                Some(k) => Some(k.clone()),
-                None => conn.query_row(
-                    "SELECT search_provider_key FROM conversations WHERE id = ?1",
-                    [source_id],
-                    |row| row.get(0),
-                )?,
-            };
+            let search_key = resolve_search_key_for_fork(conn, source_id, &model)?;
+            let reasoning = resolve_reasoning_for_fork(conn, source_id, &model)?;
 
             let tx = conn.transaction()?;
-            let fork_id = insert_conversation(&tx, Some(source_id), model_id, search_key)?;
+            let fork_id = insert_conversation(&tx, Some(source_id), model_id, search_key, reasoning)?;
             copy_junction_up_to(&tx, source_id, fork_id, up_to_block_id)?;
             tx.commit()?;
             Ok(fork_id)
@@ -167,11 +177,8 @@ impl Store {
     ) -> Result<i64, StoreError> {
         self.run(move |conn| {
             let model_id = resolve_model_for_fork(conn, source_id, &model)?;
-            let search_key: Option<String> = conn.query_row(
-                "SELECT search_provider_key FROM conversations WHERE id = ?1",
-                [source_id],
-                |row| row.get(0),
-            )?;
+            let search_key = resolve_search_key_for_fork(conn, source_id, &model)?;
+            let reasoning = resolve_reasoning_for_fork(conn, source_id, &model)?;
 
             let tx = conn.transaction()?;
 
@@ -179,12 +186,12 @@ impl Store {
 
             let new_id = match &continuation {
                 Continuation::Rerun => {
-                    let new_id = insert_conversation(&tx, Some(source_id), model_id, search_key)?;
+                    let new_id = insert_conversation(&tx, Some(source_id), model_id, search_key, reasoning)?;
                     copy_junction_up_to(&tx, source_id, new_id, group.last_block_id)?;
                     new_id
                 }
                 Continuation::Edit(blocks) => {
-                    let new_id = insert_conversation(&tx, Some(source_id), model_id, search_key)?;
+                    let new_id = insert_conversation(&tx, Some(source_id), model_id, search_key, reasoning)?;
                     copy_junction_before(&tx, source_id, new_id, group.first_block_id)?;
                     for block in blocks {
                         insert_input_block(&tx, new_id, block)?;
@@ -192,7 +199,7 @@ impl Store {
                     new_id
                 }
                 Continuation::NewThread => {
-                    let new_id = insert_conversation(&tx, None, model_id, search_key)?;
+                    let new_id = insert_conversation(&tx, None, model_id, search_key, reasoning)?;
                     insert_system_prompt_block(&tx, new_id)?;
                     deep_copy_group_into(&tx, new_id, &group)?;
                     new_id
@@ -269,6 +276,41 @@ fn resolve_model_for_fork(
     }
 }
 
+/// Resolve a fork override against the source's stored value, with the shared
+/// `None` = inherit, `Some(empty)` = clear, `Some(non-empty)` = set semantics.
+fn resolve_override_for_fork(
+    conn: &rusqlite::Connection,
+    source_id: i64,
+    column: &str,
+    override_value: &Option<String>,
+) -> Result<Option<String>, StoreError> {
+    match override_value {
+        Some(v) if v.is_empty() => Ok(None),
+        Some(v) => Ok(Some(v.clone())),
+        None => Ok(conn.query_row(
+            &format!("SELECT {column} FROM conversations WHERE id = ?1"),
+            [source_id],
+            |row| row.get(0),
+        )?),
+    }
+}
+
+fn resolve_search_key_for_fork(
+    conn: &rusqlite::Connection,
+    source_id: i64,
+    model: &ModelOverride,
+) -> Result<Option<String>, StoreError> {
+    resolve_override_for_fork(conn, source_id, "search_provider_key", &model.search_provider_key)
+}
+
+fn resolve_reasoning_for_fork(
+    conn: &rusqlite::Connection,
+    source_id: i64,
+    model: &ModelOverride,
+) -> Result<Option<String>, StoreError> {
+    resolve_override_for_fork(conn, source_id, "reasoning", &model.reasoning)
+}
+
 /// Walk the source conversation to find the role-contiguous group
 /// containing `anchor_block_id`.
 fn find_group_bounds(
@@ -305,10 +347,12 @@ fn insert_conversation(
     parent_id: Option<i64>,
     model_id: i64,
     search_key: Option<String>,
+    reasoning: Option<String>,
 ) -> Result<i64, StoreError> {
     conn.execute(
-        "INSERT INTO conversations (parent_id, model_id, search_provider_key) VALUES (?1, ?2, ?3)",
-        params![parent_id, model_id, search_key],
+        "INSERT INTO conversations (parent_id, model_id, search_provider_key, reasoning)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![parent_id, model_id, search_key, reasoning],
     )?;
     Ok(conn.last_insert_rowid())
 }
@@ -474,6 +518,7 @@ const CONVERSATION_SELECT_BASE: &str =
             m.id, m.external_id, m.display_name, m.vendor, m.provider_id,
             COALESCE(p.name, m.provider_id),
             c.search_provider_key,
+            c.reasoning,
             latest_title.content
      FROM conversations c
      JOIN models m ON m.id = c.model_id
@@ -491,6 +536,7 @@ const CONVERSATION_SELECT: &str =
             m.id, m.external_id, m.display_name, m.vendor, m.provider_id,
             COALESCE(p.name, m.provider_id),
             c.search_provider_key,
+            c.reasoning,
             latest_title.content
      FROM conversations c
      JOIN models m ON m.id = c.model_id
@@ -509,7 +555,7 @@ fn row_to_conversation(row: &rusqlite::Row<'_>) -> rusqlite::Result<Conversation
         id: row.get(0)?,
         parent_id: row.get(1)?,
         created_at: row.get(2)?,
-        title: row.get(10)?,
+        title: row.get(11)?,
         model: ConversationModel {
             id: row.get(3)?,
             external_id: row.get(4)?,
@@ -519,5 +565,9 @@ fn row_to_conversation(row: &rusqlite::Row<'_>) -> rusqlite::Result<Conversation
             provider_name: row.get(8)?,
         },
         search_provider_key: row.get(9)?,
+        reasoning: row
+            .get::<_, Option<String>>(10)?
+            .as_deref()
+            .and_then(crate::llm::types::ReasoningLevel::from_key),
     })
 }
