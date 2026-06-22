@@ -52,7 +52,7 @@ impl KimiProvider {
             .unwrap_or_else(|| DEFAULT_BASE_URL.to_string());
         let headers = build_kimi_headers();
         Self {
-            client: crate::http::client(),
+            client: crate::http::streaming_client(),
             access_token,
             base_url,
             headers,

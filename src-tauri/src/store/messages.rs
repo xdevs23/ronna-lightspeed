@@ -497,6 +497,31 @@ impl Store {
 
     // ─── Cleanup ─────────────────────────────────────────────────────────
 
+    /// Restart-clean: delete every still-streaming block for a conversation.
+    ///
+    /// Targets only the transient `streaming` / `streaming_thinking` /
+    /// `streaming_tool_call` block types — the uncommitted partials a dropped
+    /// stream left behind. Committed `text` / `thinking` / `tool_call` blocks
+    /// and all `tool_result` / `tool_error` rows are untouched, so a regenerated
+    /// turn starts from the last committed message with no duplication. Returns
+    /// the number of streaming blocks removed. Deleting the `blocks` rows
+    /// cascades to their sub-tables and `conversation_blocks` links via the
+    /// schema's `ON DELETE CASCADE`.
+    pub async fn delete_streaming_blocks(&self, conversation_id: i64) -> Result<u64, StoreError> {
+        self.run(move |conn| {
+            let deleted = conn.execute(
+                "DELETE FROM blocks
+                 WHERE block_type IN ('streaming', 'streaming_thinking', 'streaming_tool_call')
+                   AND id IN (
+                       SELECT block_id FROM conversation_blocks WHERE conversation_id = ?1
+                   )",
+                params![conversation_id],
+            )?;
+            tracing::debug!(conversation_id, deleted, "deleted streaming blocks (restart-clean)");
+            Ok(deleted as u64)
+        }).await
+    }
+
     pub async fn gc_orphan_blocks(&self) -> Result<u64, StoreError> {
         self.run(move |conn| {
             let deleted = conn.execute(

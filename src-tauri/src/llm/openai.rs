@@ -53,7 +53,7 @@ impl OpenAiProvider {
         extra_headers: HeaderMap,
     ) -> Self {
         Self {
-            client: crate::http::client(),
+            client: crate::http::streaming_client(),
             api_key,
             base_url: base_url.unwrap_or_else(|| default_base.to_string()),
             extra_headers,

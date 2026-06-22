@@ -141,7 +141,7 @@ fn retry_after(response: &reqwest::Response) -> Option<u64> {
 impl AnthropicProvider {
     pub fn new(api_key: String, base_url: Option<String>) -> Self {
         Self {
-            client: crate::http::client(),
+            client: crate::http::streaming_client(),
             api_key,
             base_url: base_url.unwrap_or_else(|| DEFAULT_BASE_URL.to_string()),
         }

@@ -292,6 +292,12 @@ pub enum ProviderRequest {
 pub enum ProviderResponse {
     /// A streaming event from the provider.
     Event(StreamEvent),
+    /// A recoverable mid-stream drop occurred and the provider is about to
+    /// re-open the *same* turn from the last committed message (restart-clean).
+    /// Ingestion must discard the turn's uncommitted streaming blocks and reset
+    /// its block trackers so the regenerated stream starts from a clean slate.
+    /// This is NOT a stream close — no `Done` accompanies it.
+    Restart,
     /// Provider-side error.
     Error(String),
     /// The stream has fully closed — the provider has nothing more to say.
@@ -300,6 +306,48 @@ pub enum ProviderResponse {
 
 pub type ProviderTx = tokio::sync::mpsc::UnboundedSender<ProviderRequest>;
 pub type ProviderRx = tokio::sync::mpsc::UnboundedReceiver<ProviderResponse>;
+
+#[cfg(test)]
+mod recoverable_tests {
+    use super::*;
+
+    /// Transport drops and idle stalls are recoverable — a reconnect can fix
+    /// them; everything that represents a server response, bad input, or
+    /// missing config is terminal.
+    #[test]
+    fn classifies_recoverable_vs_terminal() {
+        // Recoverable: mid-stream transport failures.
+        assert!(LlmError::Stream("error decoding response body".into()).is_recoverable());
+        assert!(LlmError::StreamIdle(90).is_recoverable());
+
+        // Terminal: a real server response or unrecoverable local condition.
+        assert!(!LlmError::Api { status: 400, message: "bad".into() }.is_recoverable());
+        assert!(!LlmError::Api { status: 500, message: "boom".into() }.is_recoverable());
+        assert!(!LlmError::RateLimited { retry_after_secs: Some(5) }.is_recoverable());
+        assert!(!LlmError::MissingKey("openai".into()).is_recoverable());
+        assert!(!LlmError::Config("nope".into()).is_recoverable());
+
+        let json_err = serde_json::from_str::<Value>("{ not json").unwrap_err();
+        assert!(!LlmError::Json(json_err).is_recoverable());
+    }
+
+    /// A real transport failure (connect refused) carries no HTTP status, so the
+    /// `Http` arm classifies it as recoverable. The status-bearing case (a server
+    /// response) cannot be constructed without a live HTTP exchange — `reqwest`
+    /// exposes no public constructor — so it is exercised by the bind-loop tests
+    /// against `Api`, which is how status-bearing responses actually surface.
+    #[tokio::test]
+    async fn http_transport_error_is_recoverable() {
+        // 127.0.0.1:1 has no listener → a connect error with no HTTP status.
+        let err = reqwest::Client::new()
+            .get("http://127.0.0.1:1")
+            .send()
+            .await
+            .unwrap_err();
+        assert!(err.status().is_none());
+        assert!(LlmError::Http(err).is_recoverable());
+    }
+}
 
 // ──────────────────────────────────────────────────────────────────────────────
 
@@ -320,9 +368,44 @@ pub enum LlmError {
     #[error("stream error: {0}")]
     Stream(String),
 
+    /// The stream produced no bytes within the idle window — the connection
+    /// went half-open. Recoverable: a reconnect re-opens the same turn.
+    #[error("stream idle: no data for {0}s")]
+    StreamIdle(u64),
+
     #[error("missing api key for provider: {0}")]
     MissingKey(String),
 
     #[error("config error: {0}")]
     Config(String),
+}
+
+impl LlmError {
+    /// Whether this error is a recoverable mid-stream transport failure that a
+    /// reconnect (restart-clean) can plausibly fix, versus a terminal error
+    /// where retrying would only repeat the same failure.
+    ///
+    /// Recoverable: dropped/half-open connections (`Stream`), an idle stall
+    /// (`StreamIdle`), and transport-level `reqwest` failures (connect/read
+    /// timeout, reset, EOF) that are *not* a non-success HTTP status. Terminal:
+    /// API errors (4xx/5xx with a body), parse failures, missing credentials,
+    /// and config errors — none of which a retry would resolve.
+    ///
+    /// `RateLimited` is deliberately *not* recoverable here: it is handled by
+    /// the stream-open retry loop with `Retry-After` backoff, not by the
+    /// mid-stream reconnect path.
+    pub fn is_recoverable(&self) -> bool {
+        match self {
+            LlmError::Stream(_) | LlmError::StreamIdle(_) => true,
+            // A `reqwest::Error` carrying an HTTP status is a server-side
+            // response, not a transport drop — treat it as terminal. Anything
+            // else (timeout, connect, body-decode) is a transport failure.
+            LlmError::Http(e) => e.status().is_none(),
+            LlmError::Api { .. }
+            | LlmError::RateLimited { .. }
+            | LlmError::Json(_)
+            | LlmError::MissingKey(_)
+            | LlmError::Config(_) => false,
+        }
+    }
 }

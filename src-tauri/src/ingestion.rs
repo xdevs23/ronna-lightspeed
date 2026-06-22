@@ -56,6 +56,27 @@ async fn run_channel(
                 )
                 .await;
             }
+            ProviderResponse::Restart => {
+                // Restart-clean: a recoverable mid-stream drop. Discard the
+                // turn's uncommitted streaming blocks and reset trackers so the
+                // regenerated stream writes onto a clean slate with no orphans.
+                match store.delete_streaming_blocks(conv_id).await {
+                    Ok(deleted) => tracing::info!(
+                        conversation_id = conv_id,
+                        deleted,
+                        "restart-clean — discarded uncommitted streaming blocks"
+                    ),
+                    Err(e) => tracing::error!(
+                        conversation_id = conv_id,
+                        error = %e,
+                        "restart-clean — failed to delete streaming blocks"
+                    ),
+                }
+                current_streaming_block = None;
+                current_thinking_block = None;
+                content_final_received = false;
+                current_streaming_tool_call = None;
+            }
             ProviderResponse::Error(error) => {
                 tracing::warn!(conversation_id = conv_id, error = %error, "provider error");
                 bus.send(BusEvent::StreamError {

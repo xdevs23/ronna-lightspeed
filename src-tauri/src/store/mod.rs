@@ -426,6 +426,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn delete_streaming_blocks_keeps_committed() {
+        let s = store();
+        let c1 = make_conv(&s, "p1", "model").await;
+        // A second conversation whose streaming block must survive — delete is
+        // scoped per conversation.
+        let c2 = make_conv(&s, "p1", "model").await;
+
+        // Committed blocks that MUST survive a restart-clean.
+        let committed_text = s.insert_text_block(c1, Role::Assistant, "committed".into()).await.unwrap();
+        let committed_thinking = s
+            .insert_thinking_block_with_content(c1, Role::Assistant, "reasoned".into())
+            .await
+            .unwrap();
+        let committed_tool_call = s
+            .insert_tool_call_block(c1, Role::Assistant, "call_1".into(), "search".into(), "{}".into())
+            .await
+            .unwrap();
+        let tool_result = s
+            .insert_tool_result_block(c1, "call_1".into(), "result text".into())
+            .await
+            .unwrap();
+
+        // Uncommitted streaming partials left by a dropped stream.
+        let _streaming_text = s.insert_streaming_block(c1, Role::Assistant).await.unwrap();
+        let _streaming_thinking = s.insert_streaming_thinking_block(c1, Role::Assistant).await.unwrap();
+        let _streaming_tool = s
+            .insert_streaming_tool_call_block(c1, Role::Assistant, "call_2".into(), "edit".into())
+            .await
+            .unwrap();
+
+        // Another conversation's streaming block — must be untouched.
+        let other_streaming = s.insert_streaming_block(c2, Role::Assistant).await.unwrap();
+
+        assert_eq!(s.list_blocks(c1).await.unwrap().len(), 7);
+
+        let deleted = s.delete_streaming_blocks(c1).await.unwrap();
+        assert_eq!(deleted, 3, "exactly the 3 streaming_* blocks are removed");
+
+        // Committed blocks + tool_result survive.
+        let remaining = s.list_blocks(c1).await.unwrap();
+        let remaining_ids: Vec<i64> = remaining.iter().map(|b| b.id).collect();
+        assert_eq!(remaining.len(), 4);
+        assert!(remaining_ids.contains(&committed_text));
+        assert!(remaining_ids.contains(&committed_thinking));
+        assert!(remaining_ids.contains(&committed_tool_call));
+        assert!(remaining_ids.contains(&tool_result));
+        assert!(remaining.iter().all(|b| !b.block_type.starts_with("streaming")));
+
+        // The other conversation's streaming block is untouched.
+        assert!(s.find_block(other_streaming).await.unwrap().is_some());
+        assert_eq!(s.list_blocks(c2).await.unwrap().len(), 1);
+
+        // Idempotent: a second call deletes nothing.
+        assert_eq!(s.delete_streaming_blocks(c1).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
     async fn block_level_operations() {
         let s = store();
         let c1 = make_conv(&s, "p1", "model").await;

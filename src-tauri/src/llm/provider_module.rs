@@ -195,31 +195,72 @@ pub struct ModelSelectorAction {
 
 // ─── bind() helpers for HTTP-based providers ────────────────────────────────
 
-/// Pump events from an EventStream into a ProviderResponse channel,
-/// respecting cancellation. Sends `Done` when the stream ends.
-pub(crate) async fn pump_stream(
-    mut events: EventStream,
-    tx: tokio::sync::mpsc::UnboundedSender<ProviderResponse>,
-    cancel: CancellationToken,
-) {
+/// Application-level idle window for a streaming connection. If no event
+/// arrives within this span the stream is treated as stalled (half-open) and
+/// the turn is reconnected. Generous enough for legitimate reasoning pauses,
+/// far tighter than the multi-minute hang a bare half-open socket produces.
+/// This is the primary, typed detector; it derives from the single source of
+/// truth (`http::STREAM_READ_TIMEOUT`, the transport-level backstop) so the two
+/// can never drift apart.
+pub(crate) const STREAM_IDLE: Duration = crate::http::STREAM_READ_TIMEOUT;
+
+/// How a single pumped stream concluded, reported back to the bind loop so it
+/// can decide between finishing, reconnecting, or tearing down.
+enum PumpOutcome {
+    /// The stream finished cleanly (`None`) or hit a terminal error. In both
+    /// cases the channel has been fully driven; the bind loop must close it.
+    Finished,
+    /// A recoverable mid-stream drop (transport error or idle stall). No
+    /// terminal error or `Done` was sent — the bind loop should restart-clean
+    /// and re-open the same turn.
+    Recoverable(LlmError),
+    /// The active turn was cancelled (interrupt / superseded). The channel was
+    /// left untouched — no `Done` (a new turn or teardown follows).
+    Cancelled,
+}
+
+/// Pump events from an EventStream into a ProviderResponse channel until the
+/// stream ends, a terminal error occurs, the idle watchdog trips, or the turn
+/// is cancelled.
+///
+/// Each event await is wrapped in `tokio::time::timeout(STREAM_IDLE)` so a
+/// half-open connection that stops delivering bytes is detected even when the
+/// transport never surfaces an error — every HTTP provider that pumps through
+/// here inherits the watchdog with no per-provider code.
+///
+/// Returns a [`PumpOutcome`]; it never sends `Done` itself (the bind loop owns
+/// stream-close semantics so a reconnect is not mistaken for completion).
+async fn pump_stream(
+    events: &mut EventStream,
+    tx: &tokio::sync::mpsc::UnboundedSender<ProviderResponse>,
+    cancel: &CancellationToken,
+) -> PumpOutcome {
     loop {
         tokio::select! {
-            _ = cancel.cancelled() => break,
-            event = events.next() => match event {
-                Some(Ok(e)) => {
+            _ = cancel.cancelled() => return PumpOutcome::Cancelled,
+            next = tokio::time::timeout(STREAM_IDLE, events.next()) => match next {
+                // No event within the idle window — recoverable stall.
+                Err(_elapsed) => {
+                    warn!(idle_secs = STREAM_IDLE.as_secs(), "stream idle — reconnecting");
+                    return PumpOutcome::Recoverable(LlmError::StreamIdle(STREAM_IDLE.as_secs()));
+                }
+                Ok(Some(Ok(e))) => {
                     if tx.send(ProviderResponse::Event(e)).is_err() {
-                        return; // receiver dropped — no Done needed
+                        return PumpOutcome::Cancelled; // receiver dropped
                     }
                 }
-                Some(Err(e)) => {
+                Ok(Some(Err(e))) => {
+                    if e.is_recoverable() {
+                        warn!(error = %e, "recoverable mid-stream error — reconnecting");
+                        return PumpOutcome::Recoverable(e);
+                    }
                     let _ = tx.send(ProviderResponse::Error(e.to_string()));
-                    break;
+                    return PumpOutcome::Finished;
                 }
-                None => break,
+                Ok(None) => return PumpOutcome::Finished,
             },
         }
     }
-    let _ = tx.send(ProviderResponse::Done);
 }
 
 /// Run the bind loop for an HTTP-based provider.
@@ -233,9 +274,13 @@ pub(crate) async fn run_http_bind_loop<F, Fut>(
     open_stream: F,
 )
 where
-    F: Fn(Vec<crate::chat::Block>, ModelSelector, Vec<ToolDefinition>, Option<ReasoningLevel>) -> Fut + Send + 'static,
+    F: Fn(Vec<crate::chat::Block>, ModelSelector, Vec<ToolDefinition>, Option<ReasoningLevel>) -> Fut
+        + Send
+        + Sync
+        + 'static,
     Fut: Future<Output = Result<EventStream, LlmError>> + Send + 'static,
 {
+    let open_stream = std::sync::Arc::new(open_stream);
     let mut active: Option<CancellationToken> = None;
 
     while let Some(req) = req_rx.recv().await {
@@ -248,56 +293,18 @@ where
                 let token = CancellationToken::new();
                 active = Some(token.clone());
 
-                // Retry loop for rate-limited requests.
-                const MAX_RETRIES: u32 = 5;
-                const MIN_BACKOFF_SECS: u64 = 2;
-                const MAX_BACKOFF_SECS: u64 = 300; // 5 minutes
-                let mut attempt = 0;
-                let mut backoff_secs = MIN_BACKOFF_SECS;
-
-                let result = loop {
-                    attempt += 1;
-                    match open_stream(blocks.clone(), model.clone(), tools.clone(), reasoning.clone()).await {
-                        Ok(events) => break Ok(events),
-                        Err(LlmError::RateLimited { retry_after_secs }) => {
-                            if attempt > MAX_RETRIES {
-                                warn!(
-                                    attempts = MAX_RETRIES,
-                                    "rate limited, giving up after max retries"
-                                );
-                                break Err(LlmError::RateLimited { retry_after_secs });
-                            }
-
-                            // Respect the provider's Retry-After header when present,
-                            // otherwise fall back to exponential backoff.
-                            let wait = retry_after_secs.unwrap_or(backoff_secs);
-
-                            let _ = resp_tx.send(ProviderResponse::Event(
-                                StreamEvent::ProviderStatus {
-                                    label: format!("Rate limited, retrying in {}s…", wait),
-                                },
-                            ));
-
-                            tokio::select! {
-                                _ = token.cancelled() => break Err(LlmError::Config("interrupted".into())),
-                                _ = tokio::time::sleep(Duration::from_secs(wait)) => {},
-                            }
-
-                            backoff_secs = (backoff_secs * 2).min(MAX_BACKOFF_SECS);
-                        }
-                        Err(other) => break Err(other),
-                    }
-                };
-
-                match result {
-                    Ok(events) => {
-                        tokio::spawn(pump_stream(events, resp_tx.clone(), token));
-                    }
-                    Err(e) => {
-                        let _ = resp_tx.send(ProviderResponse::Error(e.to_string()));
-                        let _ = resp_tx.send(ProviderResponse::Done);
-                    }
-                }
+                // The full open → pump → reconnect cycle runs in its own task so
+                // the loop stays responsive to a follow-up Stream/Interrupt that
+                // would cancel it via `token`.
+                tokio::spawn(run_stream_cycle(
+                    open_stream.clone(),
+                    resp_tx.clone(),
+                    token,
+                    blocks,
+                    model,
+                    tools,
+                    reasoning,
+                ));
             }
             ProviderRequest::Interrupt => {
                 if let Some(token) = active.take() {
@@ -305,5 +312,246 @@ where
                 }
             }
         }
+    }
+}
+
+// Bounded backoff shared by both retry paths: rate-limited stream-open and
+// recoverable mid-stream reconnect.
+const MAX_RETRIES: u32 = 5;
+const MIN_BACKOFF_SECS: u64 = 2;
+const MAX_BACKOFF_SECS: u64 = 300; // 5 minutes
+
+/// Drive one turn end-to-end: open the stream (retrying rate limits), pump it,
+/// and on a recoverable mid-stream drop restart-clean and re-open the SAME
+/// turn — bounded by [`MAX_RETRIES`], cancellable via `token`.
+///
+/// State machine (`Done` is sent only on the final two terminal states):
+/// ```text
+///   Opening ──Ok──▶ Pumping ──Finished──▶ (channel already terminal) ─▶ Done
+///      │ │              │
+///      │ │              └─Recoverable──▶ Reconnecting ──(< MAX)──▶ Opening
+///      │ │                                    └─(= MAX)──▶ Error ─▶ Done
+///      │ └─RateLimited(< MAX)──▶ (backoff) ─▶ Opening
+///      │ └─RateLimited(= MAX)/other Err──▶ Error ─▶ Done
+///      └─Cancelled (any state) ──▶ (silent: no Done — a new turn/teardown follows)
+/// ```
+/// `Restart` (discard uncommitted streaming blocks) is emitted to ingestion at
+/// the Pumping→Reconnecting edge, BEFORE the re-open, so the regenerated stream
+/// writes onto a clean slate. A reconnect never emits `Done` (the stream is not
+/// closed); only the terminal Error/Finished states do.
+async fn run_stream_cycle<F, Fut>(
+    open_stream: std::sync::Arc<F>,
+    resp_tx: tokio::sync::mpsc::UnboundedSender<ProviderResponse>,
+    token: CancellationToken,
+    blocks: Vec<crate::chat::Block>,
+    model: ModelSelector,
+    tools: Vec<ToolDefinition>,
+    reasoning: Option<ReasoningLevel>,
+) where
+    F: Fn(Vec<crate::chat::Block>, ModelSelector, Vec<ToolDefinition>, Option<ReasoningLevel>) -> Fut
+        + Send
+        + Sync,
+    Fut: Future<Output = Result<EventStream, LlmError>> + Send,
+{
+    // Counts recoverable mid-stream reconnects across the whole turn.
+    let mut reconnects = 0u32;
+    let mut reconnect_backoff = MIN_BACKOFF_SECS;
+
+    loop {
+        // ── Opening (with rate-limit retry) ───────────────────────────────
+        let mut rl_backoff = MIN_BACKOFF_SECS;
+        let mut rl_attempt = 0;
+        let events = loop {
+            rl_attempt += 1;
+            match open_stream(blocks.clone(), model.clone(), tools.clone(), reasoning.clone()).await {
+                Ok(events) => break Ok(events),
+                Err(LlmError::RateLimited { retry_after_secs }) => {
+                    if rl_attempt > MAX_RETRIES {
+                        warn!(attempts = MAX_RETRIES, "rate limited, giving up after max retries");
+                        break Err(LlmError::RateLimited { retry_after_secs });
+                    }
+                    let wait = retry_after_secs.unwrap_or(rl_backoff);
+                    let _ = resp_tx.send(ProviderResponse::Event(StreamEvent::ProviderStatus {
+                        label: format!("Rate limited, retrying in {}s…", wait),
+                    }));
+                    tokio::select! {
+                        _ = token.cancelled() => return,
+                        _ = tokio::time::sleep(Duration::from_secs(wait)) => {}
+                    }
+                    rl_backoff = (rl_backoff * 2).min(MAX_BACKOFF_SECS);
+                }
+                Err(other) => break Err(other),
+            }
+        };
+
+        let mut events = match events {
+            Ok(events) => events,
+            Err(e) => {
+                let _ = resp_tx.send(ProviderResponse::Error(e.to_string()));
+                let _ = resp_tx.send(ProviderResponse::Done);
+                return;
+            }
+        };
+
+        // ── Pumping ───────────────────────────────────────────────────────
+        match pump_stream(&mut events, &resp_tx, &token).await {
+            PumpOutcome::Finished => {
+                let _ = resp_tx.send(ProviderResponse::Done);
+                return;
+            }
+            PumpOutcome::Cancelled => return,
+            PumpOutcome::Recoverable(err) => {
+                // ── Reconnecting (restart-clean) ──────────────────────────
+                reconnects += 1;
+                if reconnects > MAX_RETRIES {
+                    warn!(attempts = MAX_RETRIES, error = %err, "stream drop — giving up after max reconnects");
+                    let _ = resp_tx.send(ProviderResponse::Error(format!(
+                        "Connection interrupted after {} attempts: {}",
+                        MAX_RETRIES, err
+                    )));
+                    let _ = resp_tx.send(ProviderResponse::Done);
+                    return;
+                }
+
+                let _ = resp_tx.send(ProviderResponse::Event(StreamEvent::ProviderStatus {
+                    label: "Connection lost, reconnecting…".into(),
+                }));
+                // Discard the turn's uncommitted streaming blocks BEFORE the
+                // re-open so the regenerated stream starts clean (no dupes).
+                let _ = resp_tx.send(ProviderResponse::Restart);
+
+                tokio::select! {
+                    _ = token.cancelled() => return,
+                    _ = tokio::time::sleep(Duration::from_secs(reconnect_backoff)) => {}
+                }
+                reconnect_backoff = (reconnect_backoff * 2).min(MAX_BACKOFF_SECS);
+                // loop → Opening: re-open the SAME turn (same blocks/model/tools).
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod bind_loop_tests {
+    use super::*;
+    use futures::stream;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use super::super::types::{StopReason, Usage};
+
+    /// Drive `run_http_bind_loop` with a single Stream request and collect every
+    /// `ProviderResponse` until the channel closes (the loop exits when its only
+    /// request sender drops). Time is paused so backoff sleeps resolve instantly.
+    async fn drive(
+        open: impl Fn(Vec<crate::chat::Block>, ModelSelector, Vec<ToolDefinition>, Option<ReasoningLevel>) -> EventStream
+            + Send
+            + Sync
+            + 'static,
+    ) -> Vec<ProviderResponse> {
+        let (req_tx, req_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (resp_tx, mut resp_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let loop_handle = tokio::spawn(run_http_bind_loop(req_rx, resp_tx, move |b, m, t, r| {
+            let events = open(b, m, t, r);
+            async move { Ok::<_, LlmError>(events) }
+        }));
+
+        req_tx
+            .send(ProviderRequest::Stream {
+                blocks: vec![],
+                model: ModelSelector::Lightweight,
+                tools: vec![],
+                reasoning: None,
+            })
+            .unwrap();
+        drop(req_tx); // loop exits once the cycle task finishes draining requests
+
+        let mut out = Vec::new();
+        // The cycle runs in its own task; collect until the resp channel closes.
+        while let Some(resp) = resp_rx.recv().await {
+            let done = matches!(resp, ProviderResponse::Done);
+            out.push(resp);
+            if done {
+                break;
+            }
+        }
+        loop_handle.abort();
+        out
+    }
+
+    fn is_status(resp: &ProviderResponse, needle: &str) -> bool {
+        matches!(resp, ProviderResponse::Event(StreamEvent::ProviderStatus { label }) if label.contains(needle))
+    }
+
+    /// A recoverable mid-stream drop on the first attempt, then a clean stream:
+    /// the loop emits the reconnecting status + Restart (and NO Done) between
+    /// attempts, then a single Done after the successful stream finishes.
+    #[tokio::test(start_paused = true)]
+    async fn reconnects_then_completes() {
+        let attempts = Arc::new(AtomicU32::new(0));
+        let a = attempts.clone();
+        let out = drive(move |_, _, _, _| {
+            let n = a.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                // First attempt: connect then drop mid-stream (recoverable).
+                Box::pin(stream::iter(vec![
+                    Ok(StreamEvent::Connected),
+                    Ok(StreamEvent::TextDelta { text: "partial".into() }),
+                    Err(LlmError::Stream("error decoding response body".into())),
+                ])) as EventStream
+            } else {
+                // Second attempt: a clean, fully-completed stream.
+                Box::pin(stream::iter(vec![
+                    Ok(StreamEvent::Connected),
+                    Ok(StreamEvent::TextDelta { text: "regenerated".into() }),
+                    Ok(StreamEvent::MessageEnd { usage: Usage::default(), stop_reason: StopReason::EndTurn }),
+                ])) as EventStream
+            }
+        })
+        .await;
+
+        // Exactly one reconnect status + one Restart, both BEFORE any Done.
+        let restart_idx = out.iter().position(|r| matches!(r, ProviderResponse::Restart)).expect("Restart emitted");
+        let status_idx = out.iter().position(|r| is_status(r, "reconnecting")).expect("reconnecting status emitted");
+        assert!(status_idx < restart_idx, "status precedes Restart");
+
+        // No Error, and exactly one Done — at the very end (a reconnect is not a Done).
+        assert!(!out.iter().any(|r| matches!(r, ProviderResponse::Error(_))), "no Error on eventual success");
+        let done_positions: Vec<usize> = out.iter().enumerate().filter(|(_, r)| matches!(r, ProviderResponse::Done)).map(|(i, _)| i).collect();
+        assert_eq!(done_positions, vec![out.len() - 1], "exactly one Done, last");
+        assert!(restart_idx < done_positions[0], "Restart is emitted before the only Done");
+    }
+
+    /// A stream that always drops recoverably exhausts MAX_RETRIES reconnects,
+    /// then terminates with a transport Error followed by a single Done.
+    #[tokio::test(start_paused = true)]
+    async fn exhausts_retries_then_errors() {
+        let out = drive(|_, _, _, _| {
+            Box::pin(stream::iter(vec![
+                Ok(StreamEvent::Connected),
+                Err(LlmError::Stream("error decoding response body".into())),
+            ])) as EventStream
+        })
+        .await;
+
+        // MAX_RETRIES reconnect cycles, each emitting a status + Restart, with no
+        // Done interleaved among them.
+        let restarts = out.iter().filter(|r| matches!(r, ProviderResponse::Restart)).count();
+        assert_eq!(restarts as u32, MAX_RETRIES, "one Restart per reconnect, capped at MAX_RETRIES");
+
+        // No Done appears before the terminal Error.
+        let error_idx = out
+            .iter()
+            .position(|r| matches!(r, ProviderResponse::Error(e) if e.contains("Connection interrupted")))
+            .expect("terminal connection error emitted");
+        assert!(
+            !out[..error_idx].iter().any(|r| matches!(r, ProviderResponse::Done)),
+            "no Done before the terminal Error"
+        );
+
+        // Exactly one Done, and it is the final response (right after the Error).
+        let done_positions: Vec<usize> = out.iter().enumerate().filter(|(_, r)| matches!(r, ProviderResponse::Done)).map(|(i, _)| i).collect();
+        assert_eq!(done_positions, vec![out.len() - 1]);
+        assert_eq!(error_idx, out.len() - 2, "Error immediately precedes the single Done");
     }
 }
