@@ -27,6 +27,18 @@ Key concepts:
 
 ## Architecture Rules
 
+### Docs Govern — Read Before Judging
+
+The docs (`DECISIONS.md` first, then the relevant `PHASE*.md`) are the source of truth for what this system is and why. Code here encodes deliberate product, architecture, and design decisions — not accidents to be "improved." **Reading the governing docs is MANDATORY before any of the following. No exceptions, no "it looks like a one-liner."**
+
+1. **Before claiming what a "clean fix" / "the right way" / "the proper approach" is.** The docs *define* what clean means here. "Clean" is conformance to the documented invariants (e.g. blocks are immutable and append-only once promoted; detached blocks are intentional; GC collects only unjunctioned *and* unreferenced rows). A fix that violates a documented invariant is not clean — it is a regression, however tidy it looks. Ground every such claim in a cited doc passage.
+
+2. **Before making an architectural decision in any way, shape, or form.** New abstraction, changed data flow, altered storage/lifecycle/ownership, a different boundary — read the docs that govern that area first, then decide *in line with* them (or surface the conflict to the user). Never invent architecture that the docs already settle.
+
+3. **Before acting on agent/workflow findings.** Spawned agents and workflow stages often DO NOT carry the project's documented knowledge — they read code, not intent. When one flags something as a bug, leak, or smell, treat it as a prompt to **re-read the governing doc and verify against intent**, not as ground truth. If the finding misreads a deliberate design, the correct response is to (a) reject it and (b) make the doc/code clearer so the same misread can't recur — NOT to "fix" the design. A flag is a signal to enforce the docs, not to override them.
+
+If the docs are silent, ambiguous, or appear wrong, STOP and ask the user — do not fill the gap with an assumption.
+
 ### Provider Module Isolation
 
 Common code (lib.rs, store/mod.rs, llm/mod.rs) **MUST NOT** contain any provider-specific logic, imports, or types. The ProviderModule trait is the boundary — all provider-specific behavior lives inside the provider module files:
