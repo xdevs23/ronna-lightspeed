@@ -32,6 +32,7 @@ async fn run_channel(
     let mut current_streaming_block: Option<i64> = None;
     let mut current_thinking_block: Option<i64> = None;
     let mut content_final_received = false;
+    let mut thinking_finalized = false;
     let mut current_streaming_tool_call: Option<(i64, String, String)> = None;
 
     while let Some(response) = provider_rx.recv().await {
@@ -52,6 +53,7 @@ async fn run_channel(
                     &mut current_streaming_block,
                     &mut current_thinking_block,
                     &mut content_final_received,
+                    &mut thinking_finalized,
                     &mut current_streaming_tool_call,
                 )
                 .await;
@@ -75,6 +77,7 @@ async fn run_channel(
                 current_streaming_block = None;
                 current_thinking_block = None;
                 content_final_received = false;
+                thinking_finalized = false;
                 current_streaming_tool_call = None;
             }
             ProviderResponse::Error(error) => {
@@ -104,6 +107,7 @@ async fn handle_stream_event(
     current_streaming_block: &mut Option<i64>,
     current_thinking_block: &mut Option<i64>,
     content_final_received: &mut bool,
+    thinking_finalized: &mut bool,
     current_streaming_tool_call: &mut Option<(i64, String, String)>,
 ) {
     match event {
@@ -210,6 +214,10 @@ async fn handle_stream_event(
                 if let Ok(Some(content)) = store.get_thinking_block_content(block_id).await {
                     if !content.is_empty() {
                         let _ = store.insert_thinking_block_with_content(conv_id, Role::Assistant, content).await;
+                        // This turn's thinking is now persisted from the live stream.
+                        // A later `ContentFinal` (Claude Code's authoritative integrity
+                        // event) must not re-insert it — mirrors the text guard below.
+                        *thinking_finalized = true;
                     }
                 }
             }
@@ -226,17 +234,23 @@ async fn handle_stream_event(
                             .await;
                     }
                     crate::llm::types::FinalContentBlock::Thinking { text } => {
-                        if let Ok(block_id) =
-                            store.insert_thinking_block(conv_id, Role::Assistant).await
-                        {
-                            let _ = store
-                                .append_to_block_by_id(
-                                    block_id,
-                                    "block_thinking",
-                                    text.clone(),
-                                    now.clone(),
-                                )
-                                .await;
+                        // Skip if the live `ThinkingEnd` already persisted this turn's
+                        // thinking — otherwise the block is written twice (the streaming
+                        // finalize and this integrity persist). Symmetric to the
+                        // `content_final_received` guard that protects text.
+                        if !*thinking_finalized {
+                            if let Ok(block_id) =
+                                store.insert_thinking_block(conv_id, Role::Assistant).await
+                            {
+                                let _ = store
+                                    .append_to_block_by_id(
+                                        block_id,
+                                        "block_thinking",
+                                        text.clone(),
+                                        now.clone(),
+                                    )
+                                    .await;
+                            }
                         }
                     }
                 }
@@ -302,6 +316,7 @@ async fn handle_stream_event(
             *current_streaming_block = None;
             *current_thinking_block = None;
             *content_final_received = false;
+            *thinking_finalized = false;
             *current_streaming_tool_call = None;
         }
 
@@ -360,5 +375,149 @@ async fn handle_stream_event(
                 tracing::info!(conversation_id = conv_id, tool_call_id = %tool_call_id, "tool call block inserted");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::llm::types::{FinalContentBlock, StopReason, Usage};
+
+    /// Drive a sequence of stream events through a single turn's ingestion,
+    /// threading the per-turn mutable state exactly as `run_channel` does.
+    async fn drive(store: &Store, bus: &EventBus, conv_id: i64, events: Vec<StreamEvent>) {
+        let mut streaming_block = None;
+        let mut thinking_block = None;
+        let mut content_final_received = false;
+        let mut thinking_finalized = false;
+        let mut streaming_tool_call = None;
+        for event in events {
+            handle_stream_event(
+                conv_id,
+                event,
+                crate::store::now_iso8601(),
+                store,
+                bus,
+                &mut streaming_block,
+                &mut thinking_block,
+                &mut content_final_received,
+                &mut thinking_finalized,
+                &mut streaming_tool_call,
+            )
+            .await;
+        }
+    }
+
+    async fn count_type(store: &Store, conv_id: i64, ty: &str) -> usize {
+        store
+            .list_blocks(conv_id)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|b| b.block_type == ty)
+            .count()
+    }
+
+    async fn fixture() -> (Store, EventBus, i64) {
+        let store = Store::in_memory().unwrap();
+        let bus = EventBus::new();
+        let conv = store
+            .create_conversation("p".into(), "m".into(), "m".into(), "".into())
+            .await
+            .unwrap();
+        (store, bus, conv)
+    }
+
+    /// Claude Code thinking turn: the live `ThinkingEnd` finalizes the thinking
+    /// block, then the authoritative `ContentFinal` integrity event arrives carrying
+    /// the same thinking. It must NOT re-insert — regression for the double-insert
+    /// where both paths wrote a `thinking` block (text was already guarded; thinking
+    /// was not). `ContentFinal` precedes `MessageEnd`, the ordering the existing
+    /// text guard already relies on.
+    #[tokio::test]
+    async fn content_final_does_not_duplicate_finalized_thinking() {
+        let (store, bus, conv) = fixture().await;
+        drive(
+            &store,
+            &bus,
+            conv,
+            vec![
+                StreamEvent::ThinkingStart,
+                StreamEvent::ThinkingDelta { text: "reasoning ".into() },
+                StreamEvent::ThinkingDelta { text: "trace".into() },
+                StreamEvent::ThinkingEnd,
+                StreamEvent::TextBlockStart,
+                StreamEvent::TextDelta { text: "answer".into() },
+                StreamEvent::ContentFinal {
+                    blocks: vec![
+                        FinalContentBlock::Thinking { text: "reasoning trace".into() },
+                        FinalContentBlock::Text { text: "answer".into() },
+                    ],
+                },
+                StreamEvent::MessageEnd {
+                    usage: Usage::default(),
+                    stop_reason: StopReason::EndTurn,
+                },
+            ],
+        )
+        .await;
+
+        assert_eq!(count_type(&store, conv, "thinking").await, 1, "thinking finalized exactly once");
+        assert_eq!(count_type(&store, conv, "text").await, 1, "text finalized exactly once");
+    }
+
+    /// A provider that emits `ThinkingEnd` but NO `ContentFinal` (OpenAI/Anthropic
+    /// via the HTTP path) must still persist its thinking — the guard must not
+    /// suppress the only finalization path.
+    #[tokio::test]
+    async fn thinking_end_without_content_final_persists() {
+        let (store, bus, conv) = fixture().await;
+        drive(
+            &store,
+            &bus,
+            conv,
+            vec![
+                StreamEvent::ThinkingStart,
+                StreamEvent::ThinkingDelta { text: "hmm".into() },
+                StreamEvent::ThinkingEnd,
+                StreamEvent::TextBlockStart,
+                StreamEvent::TextDelta { text: "ok".into() },
+                StreamEvent::MessageEnd {
+                    usage: Usage::default(),
+                    stop_reason: StopReason::EndTurn,
+                },
+            ],
+        )
+        .await;
+
+        assert_eq!(count_type(&store, conv, "thinking").await, 1);
+    }
+
+    /// `ContentFinal` carrying thinking with NO prior `ThinkingEnd` (the streaming
+    /// thinking block was empty / never opened) must still persist exactly one
+    /// thinking block — the guard only trips when `ThinkingEnd` actually wrote one.
+    #[tokio::test]
+    async fn content_final_thinking_without_streaming_persists() {
+        let (store, bus, conv) = fixture().await;
+        drive(
+            &store,
+            &bus,
+            conv,
+            vec![
+                StreamEvent::ContentFinal {
+                    blocks: vec![
+                        FinalContentBlock::Thinking { text: "late thinking".into() },
+                        FinalContentBlock::Text { text: "answer".into() },
+                    ],
+                },
+                StreamEvent::MessageEnd {
+                    usage: Usage::default(),
+                    stop_reason: StopReason::EndTurn,
+                },
+            ],
+        )
+        .await;
+
+        assert_eq!(count_type(&store, conv, "thinking").await, 1);
     }
 }
