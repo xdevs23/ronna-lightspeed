@@ -86,14 +86,17 @@ The picker sent effort correctly, but the shared OpenAI/OpenRouter SSE parser dr
 
 OpenRouter also confirmed to **have a Responses API (beta)** but it's not needed — its chat-completions surface normalizes reasoning across upstreams. The Chat-vs-Responses split below remains a *native-OpenAI* concern only.
 
-### Deferred: reasoning ingest/echo + Responses API (NOT started)
+### Reasoning subsystem — SPEC ACCEPTED, build staged (2026-07-10)
 
-The pasted "how reasoning works across providers" summary describes a full subsystem beyond the picker. Scope decision was **picker now, subsystem later**. Outstanding:
-
-1. **Chat Completions vs Responses API split.** Codebase has ONLY a Chat Completions path (`openai.rs` builds `chat/completions`). No Responses client exists. OpenAI `-pro`/`-codex`/`gpt-oss` models are **Responses-only** → their reasoning effort can't be sent today. Needs: a client factory choosing per model via a base-slug capability map (same normalization as the level slug map), config override, graceful unknown=responses.
-2. **Reasoning ingest robustness.** _OpenRouter (`reasoning`/`reasoning_details`) and Kimi-native (`reasoning_content`) now ingest — see 2026-06-19 above._ Still to generalize: probe `thinking`/`thought` field names and other vendors; handle list-shaped content (Mistral-style typed chunks incl. mixed transition chunk); count `usage.completion_tokens_details.reasoning_tokens` defensively.
-3. **Echo reasoning back verbatim, symmetrically.** Verbatim CoT on the chat channel only if the model produced it; opaque/encrypted reasoning ITEM replayed verbatim on the Responses API (survives tool round-trips with no server state). Never fold reasoning into visible text; thinking blocks must never be text-rendered (raise, not stringify).
-4. **Neutral message layer** formalization so the core is format-blind (core builds/reads neutral types only; each renderer routes reasoning into its API's channel).
+The deferred 4-part subsystem is now fully specified in **`docs/reasoning-subsystem.md`** (supersedes
+the old deferred list that lived here). Spec went through 4 adversarial convergence cycles; every wire
+fact evidence-tagged, open items fenced as O-1..O-6. Key decisions: OpenAI provider → Responses API
+only (`openai_responses.rs`, keeps type_id `openai`); `openai.rs` repositioned as the shared
+OpenAI-compatible chat base (OpenRouter + new Mistral module; Kimi stays independent); stateless
+encrypted-replay echo (per-variant `OpaquePayload`, migration v11, no fork-copy step); neutral
+`ContentPart::Reasoning` spine. Build order (doc §10): Stage 1 neutral layer → Stage 2 Responses →
+Stage 3 ingest generalization + Mistral → Stage 4 echo. Ground-truth research cache:
+`.cache/reasoning-spec/findings-synthesis.md`.
 
 Memory: [[reasoning-picker-findings]] has the grounded provider-capability research.
 
