@@ -57,6 +57,14 @@ pub enum ContentPart {
     Text {
         text: String,
     },
+    /// A first-class reasoning part — never stringified into `Text`. `text` is
+    /// the human-visible reasoning/summary; `opaque` is the provider-native
+    /// continuity blob (§8), `None` for vendors without one. In Stage 1 `opaque`
+    /// is always `None` and renderers emit `text` exactly as they emit `Text`.
+    Reasoning {
+        text: String,
+        opaque: Option<OpaquePayload>,
+    },
     ToolUse {
         id: String,
         name: String,
@@ -66,6 +74,45 @@ pub enum ContentPart {
         tool_use_id: String,
         content: String,
     },
+}
+
+/// The provider-native continuity payload for one reasoning block. Opaque to the
+/// core: captured from the stream, replayed faithfully, never interpreted. Shaped
+/// per vendor because the vendors' payloads are structurally different — a flat
+/// `{format, data}` scalar cannot hold OpenRouter's multi-entry array verbatim.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpaquePayload {
+    /// `encrypted_content` + the server-assigned reasoning-item id (`rs_…`),
+    /// both required for verbatim item replay (§8.1).
+    OpenAiResponses { item_id: String, encrypted_content: String },
+    /// The thinking block's signature, echoed as a native thinking block.
+    Anthropic { signature: String },
+    /// The full `reasoning_details` entries, decomposed (order-preserving) so the
+    /// array can be rebuilt and format-gated per entry (§8.3). Documented entry
+    /// fields only [uncertain: undocumented extra fields would be dropped — O-6].
+    OpenRouter { entries: Vec<ReasoningDetailEntry> },
+    /// No extra payload: the ThinkChunk is rebuilt from the block's stored
+    /// thinking text itself (§8.1) — the tag alone gates replay.
+    Mistral,
+}
+
+/// One `reasoning_details` entry, relational (every datum its own field —
+/// `DECISIONS.md` "no JSON blobs"). `entry_type` ∈ {reasoning.text,
+/// reasoning.summary, reasoning.encrypted}; `content` holds the variant's
+/// text/summary/data; `upstream_format` is the per-entry discriminator (e.g.
+/// google-gemini-v1) that drives the replay filter.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReasoningDetailEntry {
+    /// Array order, preserved for verbatim rebuild.
+    pub position: u32,
+    pub entry_type: String,
+    pub entry_id: Option<String>,
+    pub upstream_format: String,
+    pub index: Option<u32>,
+    pub content: String,
+    /// `reasoning.text` may carry one.
+    pub signature: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -166,9 +166,11 @@ fn render_group(blocks: &[Block]) -> MessageContent {
                     str_field(block, "content"),
                 ),
             }),
-            // Include thinking content as text so the API sees the model's reasoning.
-            "thinking" | "streaming_thinking" => Some(super::types::ContentPart::Text {
+            // Reasoning is a first-class neutral part (§7), never stringified.
+            // Stage 1 carries no continuity payload — `opaque` is None.
+            "thinking" | "streaming_thinking" => Some(super::types::ContentPart::Reasoning {
                 text: str_field(block, "content").to_string(),
+                opaque: None,
             }),
             // Skip streaming and internal blocks
             "streaming" | "streaming_tool_call" | "status" | "tool_activity"
@@ -273,6 +275,14 @@ mod tests {
         block(id, "quote", m)
     }
 
+    fn tool_call_block(id: i64, call_id: &str, name: &str, input: &str) -> Block {
+        let mut m = serde_json::Map::new();
+        m.insert("tool_call_id".into(), Value::String(call_id.into()));
+        m.insert("name".into(), Value::String(name.into()));
+        m.insert("input".into(), Value::String(input.into()));
+        block(id, "tool_call", m)
+    }
+
     #[test]
     fn text_passthrough() {
         assert_eq!(render_text("hello world"), "hello world");
@@ -320,6 +330,45 @@ mod tests {
         match render_blocks_to_text(&blocks) {
             MessageContent::Text(t) => assert_eq!(t, "> hello\n\nI agree"),
             _ => panic!("expected text content"),
+        }
+    }
+
+    /// Stage-1 producer contract (§7 / G2): inside a tool-bearing group,
+    /// `render_group` emits a first-class `ContentPart::Reasoning { opaque: None }`
+    /// for a thinking block — never a stringified `Text` — while text and tool
+    /// blocks keep their existing parts.
+    #[test]
+    fn render_group_emits_reasoning_for_thinking() {
+        use super::super::types::ContentPart;
+        let blocks = vec![
+            thinking_block(1, "let me think"),
+            text_block(2, "the answer"),
+            tool_call_block(3, "call_1", "search", "{\"q\":\"x\"}"),
+        ];
+        let MessageContent::Parts(parts) = render_group(&blocks) else {
+            panic!("expected Parts (group has tool blocks)");
+        };
+        assert_eq!(parts.len(), 3);
+        match &parts[0] {
+            ContentPart::Reasoning { text, opaque } => {
+                assert_eq!(text, "let me think");
+                assert!(opaque.is_none(), "Stage 1 carries no opaque payload");
+            }
+            other => panic!("expected Reasoning, got {other:?}"),
+        }
+        assert!(matches!(&parts[1], ContentPart::Text { text } if text == "the answer"));
+        assert!(matches!(&parts[2], ContentPart::ToolUse { name, .. } if name == "search"));
+    }
+
+    /// The reasoning part must carry the same text `Text` would have carried,
+    /// so downstream wire converters emit identical bytes (Stage-1 invariant).
+    #[test]
+    fn text_only_group_still_drops_thinking() {
+        // O-2 is deferred: text-only groups keep dropping reasoning in Stage 1.
+        let blocks = vec![thinking_block(1, "hidden"), text_block(2, "shown")];
+        match render_group(&blocks) {
+            MessageContent::Text(t) => assert_eq!(t, "shown"),
+            _ => panic!("expected text content for a tool-less group"),
         }
     }
 }

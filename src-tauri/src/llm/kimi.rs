@@ -174,6 +174,9 @@ impl KimiProvider {
                     for part in parts {
                         match part {
                             ContentPart::Text { text } => text_parts.push(text.clone()),
+                            // Stage 1: reasoning folds into text exactly as before
+                            // the neutral-layer arm existed (§7). No wire change.
+                            ContentPart::Reasoning { text, .. } => text_parts.push(text.clone()),
                             ContentPart::ToolUse { id, name, input } => {
                                 tool_calls.push(WireToolCall {
                                     id: id.clone(),
@@ -1346,5 +1349,38 @@ mod wire_message_tests {
 
         let finalized = vec![block(1, Role::Assistant, "thinking", &[("content", "orphan")])];
         assert!(blocks_to_wire_messages(&finalized, true).is_empty());
+    }
+
+    /// Stage-1 neutral-layer golden (§7 / §10.1): the `ContentPart::Reasoning`
+    /// arm of `convert_messages` must fold into assistant `content` byte-for-byte
+    /// identically to a `Text` part of the same text — i.e. no wire change.
+    #[test]
+    fn reasoning_part_folds_identically_to_text() {
+        let provider = KimiProvider::new("test-token".into(), None);
+
+        let with_reasoning = vec![Message {
+            role: super::Role::Assistant,
+            content: MessageContent::Parts(vec![
+                ContentPart::Reasoning { text: "let me think".into(), opaque: None },
+                ContentPart::Text { text: "the answer".into() },
+            ]),
+        }];
+        let with_text = vec![Message {
+            role: super::Role::Assistant,
+            content: MessageContent::Parts(vec![
+                ContentPart::Text { text: "let me think".into() },
+                ContentPart::Text { text: "the answer".into() },
+            ]),
+        }];
+
+        let reasoning_wire =
+            serde_json::to_value(provider.convert_messages(&with_reasoning)).unwrap();
+        let text_wire = serde_json::to_value(provider.convert_messages(&with_text)).unwrap();
+        assert_eq!(reasoning_wire, text_wire);
+
+        assert_eq!(
+            reasoning_wire,
+            serde_json::json!([{ "role": "assistant", "content": "let me think\nthe answer" }])
+        );
     }
 }

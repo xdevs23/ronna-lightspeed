@@ -101,8 +101,11 @@ fn render_group(blocks: &[Block]) -> MessageContent {
                     content: str_field(block, "error").to_string(),
                 })
             }
-            "thinking" | "streaming_thinking" => Some(ContentPart::Text {
+            // Reasoning is a first-class neutral part (§7), never stringified.
+            // Stage 1 carries no continuity payload — `opaque` is None.
+            "thinking" | "streaming_thinking" => Some(ContentPart::Reasoning {
                 text: str_field(block, "content").to_string(),
+                opaque: None,
             }),
             "status" | "streaming" | "streaming_tool_call" => None,
             "quote" => Some(ContentPart::Text {
@@ -557,6 +560,9 @@ impl From<&ContentPart> for WireContentBlock {
     fn from(part: &ContentPart) -> Self {
         match part {
             ContentPart::Text { text } => WireContentBlock::Text { text: text.clone() },
+            // Stage 1: reasoning renders as the same text block it always did
+            // (§7). Native `thinking`+`signature` routing lands in Stage 4.
+            ContentPart::Reasoning { text, .. } => WireContentBlock::Text { text: text.clone() },
             ContentPart::ToolUse { id, name, input } => WireContentBlock::ToolUse {
                 id: id.clone(),
                 name: name.clone(),
@@ -765,6 +771,64 @@ impl ProviderModule for AnthropicModule {
         Box::pin(async move {
             Self::provider_from_config(&config)?.list_models().await
         })
+    }
+}
+
+/// Stage-1 neutral-layer golden (§7 / §10.1): a thinking-bearing block set must
+/// serialize to byte-identical Anthropic messages wire before and after the
+/// `ContentPart::Reasoning` refactor. The literal is the pre-refactor
+/// expectation — thinking as a plain `text` content block — which the reasoning
+/// arm of `From<&ContentPart> for WireContentBlock` must reproduce exactly.
+#[cfg(test)]
+mod stage1_reasoning_wire_golden {
+    use super::*;
+
+    fn block(id: i64, role: Option<ChatRole>, ty: &str, fields: &[(&str, &str)]) -> Block {
+        let mut m = serde_json::Map::new();
+        for (k, v) in fields {
+            m.insert((*k).into(), Value::String((*v).into()));
+        }
+        Block { id, role, block_type: ty.into(), created_at: String::new(), fields: m }
+    }
+
+    #[test]
+    fn thinking_bearing_blocks_produce_unchanged_wire() {
+        let blocks = vec![
+            block(1, Some(ChatRole::Assistant), "thinking", &[("content", "let me think")]),
+            block(2, Some(ChatRole::Assistant), "text", &[("content", "the answer")]),
+            block(3, Some(ChatRole::Assistant), "tool_call", &[
+                ("tool_call_id", "call_1"),
+                ("name", "search"),
+                ("input", "{\"q\":\"x\"}"),
+            ]),
+            block(4, Some(ChatRole::Assistant), "tool_result", &[
+                ("tool_call_id", "call_1"),
+                ("content", "result data"),
+            ]),
+        ];
+
+        let provider = AnthropicProvider::new("test-key".into(), None);
+        let (system, wire) = provider.convert_messages(&blocks_to_messages(&blocks));
+        assert!(system.is_none());
+
+        let actual = serde_json::to_value(&wire).expect("wire serializes");
+        let expected = serde_json::json!([
+            {
+                "role": "assistant",
+                "content": [
+                    { "type": "text", "text": "let me think" },
+                    { "type": "text", "text": "the answer" },
+                    { "type": "tool_use", "id": "call_1", "name": "search", "input": { "q": "x" } }
+                ]
+            },
+            {
+                "role": "user",
+                "content": [
+                    { "type": "tool_result", "tool_use_id": "call_1", "content": "result data" }
+                ]
+            }
+        ]);
+        assert_eq!(actual, expected);
     }
 }
 

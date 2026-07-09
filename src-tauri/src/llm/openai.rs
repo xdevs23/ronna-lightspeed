@@ -117,6 +117,9 @@ impl OpenAiProvider {
                     for part in parts {
                         match part {
                             ContentPart::Text { text } => text_parts.push(text.clone()),
+                            // Stage 1: reasoning folds into text exactly as before
+                            // the neutral-layer arm existed (§7). No wire change.
+                            ContentPart::Reasoning { text, .. } => text_parts.push(text.clone()),
                             ContentPart::ToolUse { id, name, input } => {
                                 tool_calls.push(WireToolCall {
                                     id: id.clone(),
@@ -1079,5 +1082,65 @@ mod openrouter_reasoning_tests {
     fn reasoning_omitted_yields_empty_capability() {
         let cap = openrouter_reasoning(&model(Value::Null));
         assert!(cap.is_empty());
+    }
+}
+
+/// Stage-1 neutral-layer golden (§7 / §10.1): a thinking-bearing block set must
+/// serialize to byte-identical chat-completions wire before and after the
+/// `ContentPart::Reasoning` refactor. The literal below is the pre-refactor
+/// expectation (thinking folded into assistant `content`); the reasoning arm
+/// must reproduce it exactly.
+#[cfg(test)]
+mod stage1_reasoning_wire_golden {
+    use super::*;
+    use crate::chat::{Block, Role as ChatRole};
+
+    fn block(id: i64, role: Option<ChatRole>, ty: &str, fields: &[(&str, &str)]) -> Block {
+        let mut m = serde_json::Map::new();
+        for (k, v) in fields {
+            m.insert((*k).into(), Value::String((*v).into()));
+        }
+        Block { id, role, block_type: ty.into(), created_at: String::new(), fields: m }
+    }
+
+    /// blocks → `render::blocks_to_messages` → `convert_messages` → wire JSON,
+    /// asserted against the fixed pre-refactor expectation.
+    #[test]
+    fn thinking_bearing_blocks_produce_unchanged_wire() {
+        let blocks = vec![
+            block(1, Some(ChatRole::Assistant), "thinking", &[("content", "let me think")]),
+            block(2, Some(ChatRole::Assistant), "text", &[("content", "the answer")]),
+            block(3, Some(ChatRole::Assistant), "tool_call", &[
+                ("tool_call_id", "call_1"),
+                ("name", "search"),
+                ("input", "{\"q\":\"x\"}"),
+            ]),
+            block(4, Some(ChatRole::Assistant), "tool_result", &[
+                ("tool_call_id", "call_1"),
+                ("content", "result data"),
+            ]),
+        ];
+
+        let provider = OpenAiProvider::new("test-key".into(), None);
+        let wire = provider.convert_messages(&super::super::render::blocks_to_messages(&blocks));
+
+        let actual = serde_json::to_value(&wire).expect("wire serializes");
+        let expected = serde_json::json!([
+            {
+                "role": "assistant",
+                "content": "let me think\nthe answer",
+                "tool_calls": [{
+                    "id": "call_1",
+                    "type": "function",
+                    "function": { "name": "search", "arguments": "{\"q\":\"x\"}" }
+                }]
+            },
+            {
+                "role": "tool",
+                "content": "result data",
+                "tool_call_id": "call_1"
+            }
+        ]);
+        assert_eq!(actual, expected);
     }
 }
