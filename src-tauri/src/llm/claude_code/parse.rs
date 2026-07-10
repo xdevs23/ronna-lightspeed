@@ -181,6 +181,7 @@ impl NdjsonParser {
                 let usage = Usage {
                     input_tokens: event["usage"]["input_tokens"].as_u64().unwrap_or(0) as u32,
                     output_tokens: event["usage"]["output_tokens"].as_u64().unwrap_or(0) as u32,
+                    reasoning_tokens: None,
                 };
                 self.pending_end = Some((usage, stop_reason));
                 vec![]
@@ -273,6 +274,7 @@ impl NdjsonParser {
             let usage = Usage {
                 input_tokens: value["usage"]["input_tokens"].as_u64().unwrap_or(0) as u32,
                 output_tokens: value["usage"]["output_tokens"].as_u64().unwrap_or(0) as u32,
+                reasoning_tokens: None,
             };
             warn!("claude stream: no message_stop received, emitting fallback MessageEnd from result");
             events.push(Ok(StreamEvent::MessageEnd {

@@ -73,7 +73,7 @@ export interface Usage {
   output_tokens: number
 }
 
-export type StopReason = 'end_turn' | 'tool_use' | 'max_tokens'
+export type StopReason = 'end_turn' | 'tool_use' | 'max_tokens' | 'content_filter'
 
 export type ProviderType = 'anthropic' | 'openai' | 'openrouter' | 'kimi-for-coding' | 'claude_code'
 

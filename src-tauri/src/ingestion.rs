@@ -86,6 +86,34 @@ async fn run_channel(
                     conversation_id: conv_id,
                     error,
                 });
+                // A terminal error ends the turn without a MessageEnd, so its
+                // uncommitted streaming blocks are never finalized. Discard them
+                // and reset the trackers — the same clean end-state a recoverable
+                // drop reaches via Restart, and that the exhausted-retry terminal
+                // Error already reaches (its last Restart cleaned up first). This
+                // is load-bearing, not cosmetic: the ingestion loop is long-lived
+                // per conversation, so a stale `current_streaming_block` would
+                // make the NEXT turn's first delta append to this failed turn's
+                // orphaned block (cross-turn content bleed). Reachable from Stage
+                // 2's in-band `response.failed`/`cancelled` terminals, which are
+                // the first non-recoverable errors that fire after partial content.
+                match store.delete_streaming_blocks(conv_id).await {
+                    Ok(deleted) => tracing::info!(
+                        conversation_id = conv_id,
+                        deleted,
+                        "provider error — discarded uncommitted streaming blocks"
+                    ),
+                    Err(e) => tracing::error!(
+                        conversation_id = conv_id,
+                        error = %e,
+                        "provider error — failed to delete streaming blocks"
+                    ),
+                }
+                current_streaming_block = None;
+                current_thinking_block = None;
+                content_final_received = false;
+                thinking_finalized = false;
+                current_streaming_tool_call = None;
             }
             ProviderResponse::Done => {
                 bus.send(BusEvent::StreamClosed {
@@ -312,6 +340,20 @@ async fn handle_stream_event(
                 });
             }
 
+            if stop_reason == crate::llm::types::StopReason::ContentFilter {
+                let _ = store
+                    .insert_status_block(
+                        conv_id,
+                        "error".into(),
+                        Some("Response stopped by content filter".into()),
+                    )
+                    .await;
+                bus.send(BusEvent::StreamError {
+                    conversation_id: conv_id,
+                    error: "Response stopped by content filter".into(),
+                });
+            }
+
             // Reset state for next turn
             *current_streaming_block = None;
             *current_thinking_block = None;
@@ -519,5 +561,27 @@ mod tests {
         .await;
 
         assert_eq!(count_type(&store, conv, "thinking").await, 1);
+    }
+
+    /// A `content_filter` stop inserts an error status block, mirroring the
+    /// `max_tokens` arm — the turn ends with a visible explanation, not silence.
+    #[tokio::test]
+    async fn content_filter_stop_inserts_error_status_block() {
+        let (store, bus, conv) = fixture().await;
+        drive(
+            &store,
+            &bus,
+            conv,
+            vec![
+                StreamEvent::TextDelta { text: "partial".into() },
+                StreamEvent::MessageEnd {
+                    usage: Usage::default(),
+                    stop_reason: StopReason::ContentFilter,
+                },
+            ],
+        )
+        .await;
+
+        assert_eq!(count_type(&store, conv, "status").await, 1, "one error status block");
     }
 }

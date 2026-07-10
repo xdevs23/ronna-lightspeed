@@ -406,6 +406,7 @@ When the provider finishes a response, it reports a `StopReason`:
 | `end_turn` | Model finished, awaits user input | Conversation → `inactive(stop)` |
 | `tool_use` | Model wants to execute tool calls | Execute tools → create tool result block → continue loop |
 | `max_tokens` | Context limit reached | Conversation → `inactive(error)` with context limit detail |
+| `content_filter` | Provider content filter halted the response | Conversation → `inactive(error)` with content-filter detail |
 
 The provider normalizes its wire format into this enum. The turn loop acts on the normalized `StopReason` — it never inspects provider-specific wire data.
 
@@ -691,7 +692,8 @@ The capability is **transport-only**: carried by the live `list_all_models` path
 **3. Translation — each provider maps the enum to its own API param via exhaustive match.** `ProviderRequest::Stream` and `CompletionRequest` carry `Option<ReasoningLevel>`; the provider request builder translates:
 
 - **Anthropic** → `thinking: { type: "adaptive" }` + top-level `effort` (Opus 4.7+ reject manual `budget_tokens`). `Auto` = adaptive, no effort.
-- **OpenAI/OpenRouter** → `reasoning_effort` string (`minimal`…`xhigh`).
+- **OpenAI** (Responses API) → nested `reasoning: { effort }` object (`minimal`…`xhigh`) — see `docs/reasoning-subsystem.md` §5.1.
+- **OpenRouter** (chat base) → top-level `reasoning_effort` string (`minimal`…`xhigh`).
 - **Kimi** → `thinking: { type: enabled/disabled }` + `reasoning_effort` (`minimal`→`low`, `xhigh`/`max`→`high`).
 
 The enum makes the canonical set a closed contract: a provider that forgets to handle a new level fails to compile, never silently drops it.

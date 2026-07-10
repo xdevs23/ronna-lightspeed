@@ -6,6 +6,7 @@ pub mod kimi;
 pub mod kimi_oauth;
 pub mod kimi_store;
 pub mod openai;
+pub mod openai_responses;
 pub mod provider_module;
 pub mod providers;
 pub mod registry;
@@ -41,7 +42,7 @@ pub async fn build_registry(
 ) -> ProviderRegistry {
     let mut registry = ProviderRegistry::new();
     registry.register(Box::new(anthropic::AnthropicModule::new(tx.clone()).await));
-    registry.register(Box::new(openai::OpenAiModule::new(tx.clone()).await));
+    registry.register(Box::new(openai_responses::OpenAiModule::new(tx.clone()).await));
     registry.register(Box::new(openai::OpenRouterModule::new(tx.clone()).await));
     registry.register(Box::new(kimi::KimiModule::new(tx.clone(), app_handle).await));
     registry.register(Box::new(claude_code::ClaudeCodeModule::new(mcp, tx).await));

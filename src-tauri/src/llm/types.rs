@@ -128,12 +128,21 @@ pub enum StopReason {
     EndTurn,
     ToolUse,
     MaxTokens,
+    /// The provider's content filter halted the response (e.g. an OpenAI
+    /// Responses `incomplete_details.reason == "content_filter"`).
+    ContentFilter,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 pub struct Usage {
     pub input_tokens: u32,
     pub output_tokens: u32,
+    /// Reasoning tokens spent this turn, when the provider reports them
+    /// (`output_tokens_details.reasoning_tokens` on Responses,
+    /// `completion_tokens_details.reasoning_tokens` on chat surfaces).
+    /// `None` when absent — never a fabricated zero.
+    #[serde(default)]
+    pub reasoning_tokens: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

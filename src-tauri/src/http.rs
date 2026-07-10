@@ -24,6 +24,16 @@ pub fn client() -> reqwest::Client {
         .expect("failed to build HTTP client")
 }
 
+/// Parse a `Retry-After` header as whole seconds, when present. Shared by the
+/// providers' 429 classification so rate-limit backoff honors the server hint.
+pub fn retry_after(response: &reqwest::Response) -> Option<u64> {
+    response
+        .headers()
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok())
+}
+
 /// HTTP client tuned for SSE streaming. Sets a per-read inactivity timeout
 /// (NOT an overall request timeout, which would kill legitimately long
 /// streams) so a stalled, half-open connection surfaces a transport error

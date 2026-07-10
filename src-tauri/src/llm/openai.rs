@@ -1,3 +1,11 @@
+//! The generic OpenAI-compatible chat-completions base (`/v1/chat/completions`).
+//!
+//! The OpenAI-branded provider itself moved to the Responses API
+//! (`openai_responses.rs`, docs/reasoning-subsystem.md §4) — this module
+//! remains as the shared chat-completions machinery for the vendors that
+//! speak that wire format: OpenRouter today, Mistral later. It carries no
+//! OpenAI-branded knowledge (slug maps live with the branded module).
+
 use std::future::Future;
 use std::pin::Pin;
 
@@ -15,7 +23,6 @@ use super::LlmProvider;
 use super::provider_module::{self, ProviderModule, StreamContext, StreamOutput};
 use super::types::*;
 
-const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 const OPENROUTER_BASE_URL: &str = "https://openrouter.ai/api/v1";
 const SSE_DONE: &str = "[DONE]";
 
@@ -26,19 +33,9 @@ pub struct OpenAiProvider {
     extra_headers: HeaderMap,
 }
 
-fn retry_after(response: &reqwest::Response) -> Option<u64> {
-    response
-        .headers()
-        .get("retry-after")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<u64>().ok())
-}
+use crate::http::retry_after;
 
 impl OpenAiProvider {
-    pub fn new(api_key: String, base_url: Option<String>) -> Self {
-        Self::with_headers(api_key, base_url, DEFAULT_BASE_URL, HeaderMap::new())
-    }
-
     pub fn openrouter(api_key: String, base_url: Option<String>) -> Self {
         let mut headers = HeaderMap::new();
         headers.insert("HTTP-Referer", HeaderValue::from_static("https://ronna-lightspeed.dev"));
@@ -87,7 +84,7 @@ impl OpenAiProvider {
             tools: if tools.is_empty() { None } else { Some(tools) },
             temperature: request.temperature,
             stream,
-            reasoning_effort: request.reasoning.and_then(openai_reasoning_effort),
+            reasoning_effort: request.reasoning.and_then(chat_reasoning_effort),
         }
     }
 
@@ -192,10 +189,12 @@ impl OpenAiProvider {
                     }
                 })
                 .unwrap_or_else(|| "Unknown".to_string())
-        } else if self.base_url == DEFAULT_BASE_URL {
-            "OpenAI".to_string()
         } else {
-            "OpenAI (custom)".to_string()
+            // This base is no longer shared with the OpenAI-branded provider
+            // (it moved to openai_responses.rs), so the fallback must stay
+            // vendor-neutral — a custom-base OpenRouter/Mistral instance is not
+            // OpenAI. Provider Module Isolation: no OpenAI-branded string here.
+            "Custom".to_string()
         }
     }
 }
@@ -236,10 +235,10 @@ impl OpenAiProvider {
     }
 
     /// List models, deriving each one's reasoning capability via `reasoning`.
-    /// OpenAI and OpenRouter share this provider but extract reasoning
-    /// differently (slug map vs the model's `reasoning` object), so the caller
-    /// supplies the per-model mapper — keeping that difference at the module
-    /// boundary rather than flagging the shared provider.
+    /// The caller supplies the per-model mapper, keeping each vendor's
+    /// capability extraction (OpenRouter's `reasoning` object, a future
+    /// vendor's slug map) at the module boundary rather than flagging the
+    /// shared provider.
     async fn list_models_with(
         &self,
         reasoning: impl Fn(&WireModel) -> ReasoningCapability,
@@ -284,11 +283,6 @@ fn openrouter_reasoning(model: &WireModel) -> ReasoningCapability {
 }
 
 impl LlmProvider for OpenAiProvider {
-    async fn list_models(&self) -> Result<Vec<ModelInfo>, LlmError> {
-        // Plain OpenAI: reasoning derives from the model slug.
-        self.list_models_with(|m| openai_reasoning_for_slug(&m.id)).await
-    }
-
     async fn stream(
         &self,
         request: CompletionRequest,
@@ -412,8 +406,9 @@ struct SseState {
 /// flattened `reasoning` string and the richer `reasoning_details` array of
 /// typed objects (each carrying `text` or `summary`). A chunk usually has one
 /// or the other; if both appear we take `reasoning_details` (the richer form)
-/// and ignore the flattened duplicate. Native OpenAI emits neither, so this is
-/// inert there. Returns the concatenated reasoning text, empty if none.
+/// and ignore the flattened duplicate. A vendor on this chat base that sends
+/// neither (e.g. a non-reasoning OpenAI-compatible model) makes this inert.
+/// Returns the concatenated reasoning text, empty if none.
 fn reasoning_text(delta: &Value) -> String {
     if let Some(details) = delta["reasoning_details"].as_array() {
         let mut text = String::new();
@@ -589,9 +584,9 @@ struct WireModelsResponse {
 struct WireModel {
     id: String,
     name: Option<String>,
-    /// OpenRouter's per-model reasoning descriptor. Absent on plain OpenAI,
-    /// whose models endpoint carries no capability data — that path uses a
-    /// base-slug map instead.
+    /// OpenRouter's per-model reasoning descriptor. Absent on chat bases whose
+    /// `/models` endpoint carries no capability data (e.g. the OpenAI-branded
+    /// Responses module, which uses a base-slug map in `openai_responses.rs`).
     #[serde(default)]
     reasoning: Option<WireModelReasoning>,
 }
@@ -607,11 +602,15 @@ struct WireModelReasoning {
 
 // --- Reasoning level helpers ---
 
-/// Translate a selected level into OpenAI/OpenRouter's `reasoning_effort`
-/// value. Off/Auto/Max have no `reasoning_effort` representation (and are
-/// never advertised for these providers), so they map to None — deferring to
-/// the model default rather than sending an invalid value.
-fn openai_reasoning_effort(level: ReasoningLevel) -> Option<String> {
+/// Translate a selected level into the chat-completions `reasoning_effort`
+/// value spoken by the OpenAI-compatible vendors on this base (OpenRouter
+/// today, Mistral excepted — it owns its own binary translation). Off/Auto/Max
+/// have no `reasoning_effort` representation here (and are never advertised
+/// through this base), so they map to None — deferring to the model default
+/// rather than sending an invalid value. Per-provider exhaustive-match
+/// translation is the project contract (`DECISIONS.md` → "Reasoning Effort"):
+/// the OpenAI-branded Responses module carries its own copy of this match.
+fn chat_reasoning_effort(level: ReasoningLevel) -> Option<String> {
     use ReasoningLevel::*;
     match level {
         Minimal => Some("minimal"),
@@ -624,56 +623,11 @@ fn openai_reasoning_effort(level: ReasoningLevel) -> Option<String> {
     .map(str::to_string)
 }
 
-/// OpenAI's `/v1/models` carries no capability data, so reasoning levels come
-/// from a base-slug map of the documented `reasoning_effort` enum
-/// (`minimal/low/medium/high/xhigh`). The slug is normalized first: a trailing
-/// dated snapshot suffix (`-2026-04-23`) is stripped so dated pins share their
-/// base entry, while identity suffixes (`-pro`/`-mini`/`-nano`/`-codex`) stay.
-fn openai_reasoning_for_slug(external_id: &str) -> ReasoningCapability {
-    use ReasoningLevel::*;
-    let slug = normalize_openai_slug(external_id);
-
-    // gpt-5.4 / gpt-5.5 (incl. -pro) add xhigh on top of the standard tiers.
-    if slug.starts_with("gpt-5.4") || slug.starts_with("gpt-5.5") {
-        return ReasoningCapability::new(vec![Minimal, Low, Medium, High, XHigh]);
-    }
-    // Other gpt-5 family members expose the standard reasoning_effort tiers.
-    if slug.starts_with("gpt-5") {
-        return ReasoningCapability::new(vec![Minimal, Low, Medium, High]);
-    }
-    // o-series reasoning models: low/medium/high (no minimal).
-    if slug.starts_with("o1") || slug.starts_with("o3") || slug.starts_with("o4") {
-        return ReasoningCapability::new(vec![Low, Medium, High]);
-    }
-    ReasoningCapability::default()
-}
-
-/// Strip a trailing dated snapshot suffix like `-2026-04-23` so dated model
-/// pins resolve to their base family entry.
-fn normalize_openai_slug(external_id: &str) -> &str {
-    let bytes = external_id.as_bytes();
-    // Match a `-YYYY-MM-DD` tail and trim it.
-    if bytes.len() > 11 {
-        let tail = &external_id[external_id.len() - 11..];
-        let t = tail.as_bytes();
-        if t[0] == b'-'
-            && t[1..5].iter().all(u8::is_ascii_digit)
-            && t[5] == b'-'
-            && t[6..8].iter().all(u8::is_ascii_digit)
-            && t[8] == b'-'
-            && t[9..11].iter().all(u8::is_ascii_digit)
-        {
-            return &external_id[..external_id.len() - 11];
-        }
-    }
-    external_id
-}
-
-/// Build an `OpenAiProvider` from instance config via `ctor` (either
-/// `OpenAiProvider::new` for OpenAI or `::openrouter` for OpenRouter).
-/// Single source of truth for reading `api_key`/`base_url` across the
-/// fallible operations of both modules. `provider_type` names the provider
-/// in the missing-key error.
+/// Build an `OpenAiProvider` from instance config via `ctor` (a vendor
+/// module's constructor, e.g. `OpenAiProvider::openrouter`). Single source of
+/// truth for reading `api_key`/`base_url` across the fallible operations of
+/// the modules on this base. `provider_type` names the provider in the
+/// missing-key error.
 fn provider_from_config(
     config: &Value,
     provider_type: &str,
@@ -688,126 +642,6 @@ fn provider_from_config(
 }
 
 // --- ProviderModule implementations ---
-
-// --- OpenAI ---
-
-pub struct OpenAiModule {
-    store: super::http_store::HttpProviderStore,
-}
-
-impl OpenAiModule {
-    pub async fn new(tx: crate::store::StoreTx) -> Self {
-        let store = super::http_store::HttpProviderStore::new(tx, "openai", "provider_openai")
-            .await
-            .expect("openai domain migration failed");
-        Self { store }
-    }
-}
-
-impl ProviderModule for OpenAiModule {
-    fn type_id(&self) -> &'static str {
-        "openai"
-    }
-
-    fn display_name(&self) -> &'static str {
-        "OpenAI"
-    }
-
-    fn description(&self) -> &'static str {
-        "GPT, o-series, or any compatible API"
-    }
-
-    fn get_config(&self, provider_id: String) -> Pin<Box<dyn Future<Output = Result<Option<Value>, StoreError>> + Send + '_>> {
-        Box::pin(async move {
-            let config = self.store.get_config(provider_id).await?;
-            Ok(config.map(|c| serde_json::to_value(c).unwrap()))
-        })
-    }
-
-    fn save_config(&self, provider_id: String, config: Value) -> Pin<Box<dyn Future<Output = Result<(), StoreError>> + Send + '_>> {
-        Box::pin(async move {
-            let typed: super::http_store::HttpProviderConfig = serde_json::from_value(config)
-                .map_err(|e| StoreError::Other(e.to_string()))?;
-            self.store.save_config(provider_id, typed).await
-        })
-    }
-
-    fn delete_config(&self, provider_id: String) -> Pin<Box<dyn Future<Output = Result<(), StoreError>> + Send + '_>> {
-        Box::pin(async move { self.store.delete_config(provider_id).await })
-    }
-
-    fn summary(&self, provider_id: String) -> Pin<Box<dyn Future<Output = Result<Option<String>, StoreError>> + Send + '_>> {
-        Box::pin(async move { self.store.summary(provider_id).await })
-    }
-
-    fn bind(&self, _conversation_id: i64, _provider_id: String, config: serde_json::Value) -> (ProviderTx, ProviderRx) {
-        let (req_tx, req_rx) = tokio::sync::mpsc::unbounded_channel();
-        let (resp_tx, resp_rx) = tokio::sync::mpsc::unbounded_channel();
-
-        let api_key = config["api_key"].as_str().unwrap_or("").to_string();
-        let base_url = config["base_url"].as_str().map(String::from);
-
-        tokio::spawn(provider_module::run_http_bind_loop(
-            req_rx,
-            resp_tx,
-            move |blocks, selector, tools, reasoning| {
-                let model = match selector {
-                    super::types::ModelSelector::Specific(m) => m,
-                    // TODO: get the correct model dynamically
-                    super::types::ModelSelector::Lightweight => "gpt-5-nano".into(),
-                };
-                let provider = OpenAiProvider::new(api_key.clone(), base_url.clone());
-                let request = CompletionRequest {
-                    model,
-                    messages: super::render::blocks_to_messages(&blocks),
-                    tools,
-                    max_tokens: None,
-                    temperature: None,
-                    stream: true,
-                    reasoning,
-                };
-                async move { provider.stream(request).await }
-            },
-        ));
-
-        (req_tx, resp_rx)
-    }
-
-    fn stream(
-        &self,
-        ctx: StreamContext,
-    ) -> Pin<Box<dyn Future<Output = Result<StreamOutput, LlmError>> + Send + '_>> {
-        Box::pin(async move {
-            let provider = provider_from_config(&ctx.config, "openai", OpenAiProvider::new)?;
-            let request = CompletionRequest {
-                model: ctx.model,
-                messages: super::render::blocks_to_messages(&ctx.blocks),
-                tools: ctx.tools.clone(),
-                max_tokens: None,
-                temperature: None,
-                stream: true,
-                // Legacy stream(ctx) path: no per-conversation reasoning.
-                reasoning: None,
-            };
-
-            let events = provider.stream(request).await?;
-            Ok(StreamOutput {
-                events,
-            })
-        })
-    }
-
-    fn list_models(
-        &self,
-        config: Value,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<ModelInfo>, LlmError>> + Send + '_>> {
-        Box::pin(async move {
-            provider_from_config(&config, "openai", OpenAiProvider::new)?
-                .list_models()
-                .await
-        })
-    }
-}
 
 // --- OpenRouter ---
 
@@ -1121,7 +955,7 @@ mod stage1_reasoning_wire_golden {
             ]),
         ];
 
-        let provider = OpenAiProvider::new("test-key".into(), None);
+        let provider = OpenAiProvider::openrouter("test-key".into(), None);
         let wire = provider.convert_messages(&super::super::render::blocks_to_messages(&blocks));
 
         let actual = serde_json::to_value(&wire).expect("wire serializes");

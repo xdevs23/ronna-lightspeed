@@ -484,6 +484,7 @@ fn parse_sse_event(data: &str, tool_buffer: &mut Vec<StreamEvent>) -> Vec<Result
             let usage = Usage {
                 input_tokens: 0,
                 output_tokens: value["usage"]["output_tokens"].as_u64().unwrap_or(0) as u32,
+                reasoning_tokens: None,
             };
 
             // Emit MessageEnd first, then buffered tool events
