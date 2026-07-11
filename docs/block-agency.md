@@ -30,19 +30,19 @@ still work because they are implied by the shape.
 One trait, implemented by every block kind, all hooks defaulting inert:
 
 ```rust
-pub enum Awaiting { Model, System, User, None }
-//  Model  – a model turn is warranted (user text, tool results, harness messages)
-//  System – the backend owes out-of-band work (an unresolved tool call, a pending request)
-//  User   – a human owes a chat reply (an interactive call)
-//  None   – a human owes an out-of-band UI action; parks exactly like User,
-//           the frontend additionally disables the chat box.
-// Returning Option<Awaiting>::None (no ask at all) makes the block invisible
+pub enum Awaiting { Model, System, User, OutOfBand }
+//  Model     – a model turn is warranted (user text, tool results, harness messages)
+//  System    – the backend owes out-of-band work (an unresolved call, a pending request)
+//  User      – a human owes a chat reply (an interactive call)
+//  OutOfBand – a human owes an out-of-band UI action (an approval); parks exactly like
+//              User, the frontend additionally disables the chat box. (Named OutOfBand,
+//              not None: Some(Awaiting::None) reads as Some(None) — an audit-flagged trap.)
+// Returning Option::<Awaiting>::None (no ask at all) makes the block invisible
 // to every gate — the default.
 
 pub enum GateDecision { Proceed, Refuse { reason: String }, Defer }
 
-#[async_trait]
-pub trait Agency {
+pub trait Agency {   // native async fn (closed enum, static dispatch — no async_trait dep)
     /// Who owes the next move, by this block's nature. Default: no ask.
     fn awaiting(&self) -> Option<Awaiting> { None }
 
@@ -109,8 +109,8 @@ letting logic accrete at the dispatch site, not sharing a file between empty imp
 | `status` (interrupted, …) | — | inert — caps the frontier, no turn fires past it |
 | `streaming_*` | — | inert (ephemeral UI tails) |
 | `system_prompt` | — | inert |
-| approval request | None | inert; `post_gate_id` routes to the call **only after** an approved decision exists and the call has no result yet |
-| approval decision | None | inert; approved → routes to the request (→ call) while unresolved; denied → routes nowhere |
+| approval request | OutOfBand | inert; `post_gate_id` routes to the call **only after** an approved decision exists and the call has no result yet |
+| approval decision | OutOfBand | inert; approved → routes to the request (→ call) while unresolved; denied → routes nowhere |
 | metadata `title_request` | System | emit fulfillment wakeup; false until the response block lands |
 | metadata `title_response` | — | inert |
 
@@ -125,7 +125,7 @@ driving. Each tick:
 
 ```
 for block in ledger where position >= cursor:      // inclusive re-drive on resume
-    done = block.run(ctx)
+    done = block.run(ctx)                           // Err: log, break WITHOUT advancing
     if !done { break }                              // park: re-drive next tick
     cursor = block.position; persist
 ```
@@ -161,11 +161,15 @@ for block in ledger where position >= cursor:      // inclusive re-drive on resu
 
 ### 3.2 Forks
 
-A fork initializes its cursor **to the last inherited ledger position, in the fork
-transaction**. Inherited history is confirmed by definition (its calls are resolved, its
-work done — the source conversation already drove it); the fork's new user blocks land
-beyond the cursor, where the first tick drives them. Re-deriving from 0 would also be
-correct (every run() is idempotent) but wastes a full-ledger drive per fork.
+A fork initializes its cursor to **min(the source's confirmed cursor, the last
+inherited ledger position)**, in the fork transaction. Inherited history is confirmed
+only insofar as the SOURCE confirmed it — stamping the fork's cursor past a block the
+source never drove to done is a skip-ahead (a dangling call would be declared
+confirmed: the forbidden state, and it renders as an unpaired tool use on the wire
+forever). Capped at the source's cursor, the fork's own first drive re-drives from
+there and heals anything the source had not yet settled, exactly as the source itself
+would. Re-deriving from 0 would also be correct (every run() is idempotent) but wastes
+a full-ledger drive per fork.
 
 ## 4. The frontier gate — the model-turn decision
 
@@ -207,9 +211,18 @@ frontier gate. They are orthogonal:
   unlatch command); **latch** — boot (the signal's initial value), the user's interrupt
   (their explicit stop), and an unrecoverable provider client error (a request WE built
   wrong fails identically on every retry; latch and surface it, never auto-retry).
-- The whole ratchet (cursor drive, frontier gate, redispatch walk) runs **only
-  unlatched** — matching today's scheduler short-circuit. A latched conversation
-  appends nothing and drives nothing.
+- **The latch gates ENGAGEMENT only** — initiating NEW work on the conversation's
+  behalf: firing a model turn (and any future settled-frontier observation). It does
+  NOT gate completing work the ledger already committed to: the cursor drive, the
+  redispatch walk, and the tool runner run latched or not — **a latched conversation
+  finishes what it owes; it never starts anything new.** A dangling tool call
+  therefore heals (executes, lands its result) even while latched; only the follow-up
+  turn waits for engagement. *Rejected alternative — resting the whole ratchet while
+  latched:* it leaves committed work dangling (an interrupted call stays unresolved
+  until the next unlatch, and a fork taken meanwhile inherits the dangle — the exact
+  precondition of the fork skip-ahead defect), and it conflates "may I act for the
+  user" with "may I finish what the ledger already records". This section originally
+  shipped with that rejected shape; the audit exposed it and it is corrected here.
 
 **Rejected alternative — latch as "turn finished" marker**: it made the latch a second,
 shadow copy of "work due", which the state broadcaster then had to reconcile. One axis
@@ -250,8 +263,10 @@ The tool-call block holds no registry and executes nothing. The pipeline inverts
 - The in-process `IN_FLIGHT` set stays, as the runner's same-process concurrency guard
   (the reactive loop can re-fire before the result row commits). It is an optimization
   guard; the ledger check is the correctness guard.
-- **The live-tail drive.** When a streamed tool-call block is inserted (the actor's
-  ToolCallReceived handling), the actor drives that block's `run()` once, immediately —
+- **The live-tail drive.** When a streamed tool-call block is inserted — at EVERY
+  insert site: the ingestion path (all HTTP providers) and the actor's ToolCallReceived
+  handling (subprocess providers) — the inserting site drives that block's `run()`
+  once, immediately —
   insert-first, then act. This is what keeps PARALLEL sibling calls parallel: each call
   emits its wakeup at insert, so the runner executes all siblings concurrently. The
   cursor's re-drive is the recovery/retry path, not the primary trigger — on its own it
