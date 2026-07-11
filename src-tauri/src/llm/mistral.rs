@@ -18,13 +18,15 @@ use std::future::Future;
 use std::pin::Pin;
 
 use reqwest::header::HeaderMap;
+use serde::Serialize;
 use serde_json::Value;
 
 use crate::store::StoreError;
 
 use super::LlmProvider;
 use super::openai::{
-    OpenAiProvider, SseState, decode_string_content, provider_from_config,
+    AssistantTextPart, OpenAiProvider, SseState, WireMessageContent, decode_string_content,
+    fold_assistant_content, provider_from_config,
 };
 use super::provider_module::{self, ProviderModule, StreamContext, StreamOutput};
 use super::types::*;
@@ -32,13 +34,82 @@ use super::types::*;
 const MISTRAL_BASE_URL: &str = "https://api.mistral.ai/v1";
 
 /// The chat base configured for Mistral: La Plateforme's endpoint, the binary
-/// effort translation, the typed-chunk content decoder, and a fixed vendor
-/// label (Mistral model ids carry no `vendor/` prefix).
+/// effort translation, the typed-chunk content decoder, the unit echo tag,
+/// the ThinkChunk replay encoder, and a fixed vendor label (Mistral model ids
+/// carry no `vendor/` prefix).
 fn mistral_provider(api_key: String, base_url: Option<String>) -> OpenAiProvider {
     OpenAiProvider::with_headers(api_key, base_url, MISTRAL_BASE_URL, HeaderMap::new())
         .effort_translation(mistral_reasoning_effort)
         .content_decoder(decode_mistral_content)
+        .thinking_end_payload(mistral_thinking_end_payload)
+        .assistant_content_encoder(mistral_assistant_content)
         .vendor_label("Mistral")
+}
+
+/// §8.3: Mistral has no extra continuity blob — the stored thinking text
+/// itself is the payload, so a closing thinking run carries just the unit
+/// tag. The tag alone gates replay (the ThinkChunk is rebuilt from the
+/// block's content on the next turn).
+fn mistral_thinking_end_payload(_state: &mut SseState) -> Option<OpaquePayload> {
+    Some(OpaquePayload::Mistral)
+}
+
+/// Mistral's typed assistant-content chunks (§8.3 wire-shape note): the
+/// module owns this shape — the chat base's `WireMessageContent::Chunks`
+/// carries it opaquely and never constructs it.
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum MistralChunk {
+    Thinking { thinking: Vec<MistralTextChunk> },
+    Text { text: String },
+}
+
+#[derive(Serialize)]
+struct MistralTextChunk {
+    r#type: &'static str,
+    text: String,
+}
+
+impl MistralTextChunk {
+    fn new(text: &str) -> Self {
+        Self { r#type: "text", text: text.to_string() }
+    }
+}
+
+/// The Mistral [`super::openai::AssistantContentEncoder`]: when the group
+/// carries reasoning tagged `OpaquePayload::Mistral` (and the §8.5 knob
+/// admits payloads), the assistant `content` becomes the typed chunk array —
+/// `[{type:"thinking", thinking:[{type:"text", text}]}, {type:"text", …}]` —
+/// echoing the ThinkChunk verbatim (§8.1: stripping it degrades quality).
+/// Otherwise it degrades to the base's plain text fold. Foreign-variant
+/// payloads are omitted (their text becomes a plain text chunk), per §8.3.
+fn mistral_assistant_content(
+    parts: &[AssistantTextPart<'_>],
+    include_reasoning_payloads: bool,
+) -> (Option<WireMessageContent>, bool) {
+    let replayable = include_reasoning_payloads
+        && parts.iter().any(|p| {
+            matches!(p, AssistantTextPart::Reasoning { opaque: Some(OpaquePayload::Mistral), .. })
+        });
+    if !replayable {
+        return fold_assistant_content(parts, include_reasoning_payloads);
+    }
+
+    let chunks = parts
+        .iter()
+        .map(|part| {
+            let chunk = match part {
+                AssistantTextPart::Reasoning { text, opaque: Some(OpaquePayload::Mistral) } => {
+                    MistralChunk::Thinking { thinking: vec![MistralTextChunk::new(text)] }
+                }
+                AssistantTextPart::Reasoning { text, .. } | AssistantTextPart::Text(text) => {
+                    MistralChunk::Text { text: (*text).to_string() }
+                }
+            };
+            serde_json::to_value(chunk).expect("mistral chunk serializes")
+        })
+        .collect();
+    (Some(WireMessageContent::Chunks(chunks)), true)
 }
 
 /// Mistral's `reasoning_effort` is a hard binary: the API accepts **only**
@@ -183,10 +254,10 @@ impl ProviderModule for MistralModule {
         let api_key = config["api_key"].as_str().unwrap_or("").to_string();
         let base_url = config["base_url"].as_str().map(String::from);
 
-        tokio::spawn(provider_module::run_http_bind_loop(
+        tokio::spawn(provider_module::run_http_bind_loop_with_replay(
             req_rx,
             resp_tx,
-            move |blocks, selector, tools, reasoning| {
+            move |blocks, selector, tools, reasoning, include_reasoning_payloads| {
                 let model = match selector {
                     ModelSelector::Specific(m) => m,
                     ModelSelector::Lightweight => "mistral-small-latest".into(),
@@ -201,7 +272,7 @@ impl ProviderModule for MistralModule {
                     stream: true,
                     reasoning,
                 };
-                async move { provider.stream(request).await }
+                async move { provider.open_turn(request, include_reasoning_payloads).await }
             },
         ));
 
@@ -256,7 +327,7 @@ mod mistral_parser_tests {
     use serde_json::json;
 
     fn state() -> SseState {
-        SseState::with_decoder(decode_mistral_content)
+        SseState::new(decode_mistral_content, mistral_thinking_end_payload)
     }
 
     fn parse(chunk: Value, state: &mut SseState) -> Vec<StreamEvent> {
@@ -333,7 +404,7 @@ mod mistral_parser_tests {
             events.as_slice(),
             [
                 StreamEvent::ThinkingDelta { text: thinking },
-                StreamEvent::ThinkingEnd,
+                StreamEvent::ThinkingEnd { opaque: Some(OpaquePayload::Mistral) },
                 StreamEvent::TextDelta { text },
             ] if thinking == "done pondering" && text == "the answer"
         ));
@@ -361,14 +432,16 @@ mod mistral_parser_tests {
         );
         assert!(matches!(second.as_slice(), [StreamEvent::ThinkingDelta { text }] if text == " part two"));
 
-        // Answer phase reverts to a plain string: one ThinkingEnd, then text.
+        // Answer phase reverts to a plain string: one ThinkingEnd — tagged
+        // with the unit Mistral payload (§8.3) — then text.
         let third = parse(
             json!({ "choices": [{ "delta": { "content": "answer" } }] }),
             &mut state,
         );
         assert!(matches!(
             third.as_slice(),
-            [StreamEvent::ThinkingEnd, StreamEvent::TextDelta { text }] if text == "answer"
+            [StreamEvent::ThinkingEnd { opaque: Some(OpaquePayload::Mistral) }, StreamEvent::TextDelta { text }]
+                if text == "answer"
         ));
 
         // No second ThinkingEnd afterwards.
@@ -441,7 +514,7 @@ mod mistral_request_tests {
             stream: true,
             reasoning: Some(ReasoningLevel::Max),
         };
-        let body = serde_json::to_value(provider.build_request_body(&request, true))
+        let body = serde_json::to_value(provider.build_request_body(&request, true, true).0)
             .expect("request serializes");
         assert_eq!(body["reasoning_effort"], "high");
         assert_eq!(body["stream_options"], json!({ "include_usage": true }));
@@ -458,5 +531,94 @@ mod mistral_request_tests {
         for slug in ["mistral-large-latest", "codestral-latest", "open-mistral-nemo", ""] {
             assert!(mistral_reasoning_for_slug(slug).is_empty(), "{slug:?} must have no picker");
         }
+    }
+}
+
+/// §8.3 Mistral replay: a thinking block tagged `OpaquePayload::Mistral`
+/// rebuilds as the module's typed ThinkChunk array on the assistant message.
+#[cfg(test)]
+mod mistral_replay_tests {
+    use super::*;
+    use crate::chat::{Block, Role as ChatRole};
+    use serde_json::json;
+
+    fn blocks_with_payload(payload: &OpaquePayload) -> Vec<Block> {
+        let mut thinking = serde_json::Map::new();
+        thinking.insert("content".into(), Value::String("pondered deeply".into()));
+        thinking.insert("opaque".into(), serde_json::to_value(payload).unwrap());
+        let mut text = serde_json::Map::new();
+        text.insert("content".into(), Value::String("the answer".into()));
+        let mut tool_call = serde_json::Map::new();
+        for (k, v) in [("tool_call_id", "call_1"), ("name", "search"), ("input", "{}")] {
+            tool_call.insert(k.into(), Value::String(v.into()));
+        }
+        vec![
+            Block { id: 1, role: Some(ChatRole::Assistant), block_type: "thinking".into(), created_at: String::new(), fields: thinking },
+            Block { id: 2, role: Some(ChatRole::Assistant), block_type: "text".into(), created_at: String::new(), fields: text },
+            Block { id: 3, role: Some(ChatRole::Assistant), block_type: "tool_call".into(), created_at: String::new(), fields: tool_call },
+        ]
+    }
+
+    fn body_for(payload: &OpaquePayload, include: bool) -> (Value, bool) {
+        let provider = mistral_provider("test-key".into(), None);
+        let request = CompletionRequest {
+            model: "mistral-medium-3-5".into(),
+            messages: super::super::render::blocks_to_messages(&blocks_with_payload(payload)),
+            tools: vec![],
+            max_tokens: None,
+            temperature: None,
+            stream: true,
+            reasoning: None,
+        };
+        let (body, carried) = provider.build_request_body(&request, true, include);
+        (serde_json::to_value(body).expect("body serializes"), carried)
+    }
+
+    /// Golden (§8.3): the assistant `content` becomes the typed array —
+    /// ThinkChunk rebuilt from the stored thinking text, then the answer as a
+    /// TextChunk — Mistral's own wire type, owned by this module.
+    #[test]
+    fn mistral_payload_rebuilds_typed_chunk_content() {
+        let (body, carried) = body_for(&OpaquePayload::Mistral, true);
+        assert!(carried, "the build reports the replayed ThinkChunk (§8.5)");
+        assert_eq!(
+            body["messages"][0]["content"],
+            json!([
+                { "type": "thinking", "thinking": [{ "type": "text", "text": "pondered deeply" }] },
+                { "type": "text", "text": "the answer" }
+            ])
+        );
+        assert_eq!(body["messages"][0]["role"], "assistant");
+    }
+
+    /// §8.3 variant gate: a foreign-variant payload (OpenRouter) on the
+    /// Mistral renderer is OMITTED — plain string fold, nothing adapted, and
+    /// no reasoning_details sibling either (Mistral doesn't echo details).
+    #[test]
+    fn foreign_variant_payload_is_omitted() {
+        let payload = OpaquePayload::OpenRouter {
+            entries: vec![ReasoningDetailEntry {
+                position: 0,
+                entry_type: "reasoning.text".into(),
+                entry_id: None,
+                upstream_format: "anthropic-claude-v1".into(),
+                index: None,
+                content: "foreign".into(),
+                signature: None,
+            }],
+        };
+        let (body, carried) = body_for(&payload, true);
+        assert!(!carried);
+        assert_eq!(body["messages"][0]["content"], "pondered deeply\nthe answer");
+        assert!(body["messages"][0].get("reasoning_details").is_none());
+    }
+
+    /// The §8.5 knob: payloads suppressed ⇒ the same plain text fold as a
+    /// vendor with no echo, and no payload reported.
+    #[test]
+    fn knob_off_folds_to_plain_text() {
+        let (body, carried) = body_for(&OpaquePayload::Mistral, false);
+        assert!(!carried);
+        assert_eq!(body["messages"][0]["content"], "pondered deeply\nthe answer");
     }
 }

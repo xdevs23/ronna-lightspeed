@@ -237,11 +237,16 @@ async fn handle_stream_event(
                 .await;
         }
 
-        StreamEvent::ThinkingEnd => {
+        StreamEvent::ThinkingEnd { opaque } => {
             if let Some(block_id) = current_thinking_block.take() {
                 if let Ok(Some(content)) = store.get_thinking_block_content(block_id).await {
                     if !content.is_empty() {
-                        let _ = store.insert_thinking_block_with_content(conv_id, Role::Assistant, content).await;
+                        // The captured continuity payload rides the same
+                        // finalization INSERT as the block — immutability
+                        // (§8.4 item 2): no UPDATE to a committed block.
+                        let _ = store
+                            .insert_thinking_block_with_content(conv_id, Role::Assistant, content, opaque)
+                            .await;
                         // This turn's thinking is now persisted from the live stream.
                         // A later `ContentFinal` (Claude Code's authoritative integrity
                         // event) must not re-insert it — mirrors the text guard below.
@@ -279,6 +284,21 @@ async fn handle_stream_event(
                                     )
                                     .await;
                             }
+                        }
+                    }
+                    crate::llm::types::FinalContentBlock::Reasoning { text, opaque } => {
+                        // Persisted exactly like Thinking, plus the payload —
+                        // same `thinking_finalized` guard (§8.4 item 4; in
+                        // practice `opaque` is always None on this path).
+                        if !*thinking_finalized {
+                            let _ = store
+                                .insert_thinking_block_with_content(
+                                    conv_id,
+                                    Role::Assistant,
+                                    text.clone(),
+                                    opaque.clone(),
+                                )
+                                .await;
                         }
                     }
                 }
@@ -487,7 +507,7 @@ mod tests {
                 StreamEvent::ThinkingStart,
                 StreamEvent::ThinkingDelta { text: "reasoning ".into() },
                 StreamEvent::ThinkingDelta { text: "trace".into() },
-                StreamEvent::ThinkingEnd,
+                StreamEvent::ThinkingEnd { opaque: None },
                 StreamEvent::TextBlockStart,
                 StreamEvent::TextDelta { text: "answer".into() },
                 StreamEvent::ContentFinal {
@@ -521,7 +541,7 @@ mod tests {
             vec![
                 StreamEvent::ThinkingStart,
                 StreamEvent::ThinkingDelta { text: "hmm".into() },
-                StreamEvent::ThinkingEnd,
+                StreamEvent::ThinkingEnd { opaque: None },
                 StreamEvent::TextBlockStart,
                 StreamEvent::TextDelta { text: "ok".into() },
                 StreamEvent::MessageEnd {
@@ -561,6 +581,89 @@ mod tests {
         .await;
 
         assert_eq!(count_type(&store, conv, "thinking").await, 1);
+    }
+
+    /// `ThinkingEnd { opaque }` threads the captured continuity payload into
+    /// the finalization insert — the committed thinking block reads back with
+    /// the payload on its `opaque` field (write path of §8.4 items 2–3).
+    #[tokio::test]
+    async fn thinking_end_payload_is_persisted_with_the_block() {
+        use crate::llm::types::OpaquePayload;
+        let (store, bus, conv) = fixture().await;
+        drive(
+            &store,
+            &bus,
+            conv,
+            vec![
+                StreamEvent::ThinkingDelta { text: "signed thought".into() },
+                StreamEvent::ThinkingEnd {
+                    opaque: Some(OpaquePayload::Anthropic { signature: "sig-abc".into() }),
+                },
+                StreamEvent::MessageEnd {
+                    usage: Usage::default(),
+                    stop_reason: StopReason::EndTurn,
+                },
+            ],
+        )
+        .await;
+
+        let blocks = store.list_blocks(conv).await.unwrap();
+        let thinking = blocks
+            .iter()
+            .find(|b| b.block_type == "thinking")
+            .expect("thinking block finalized");
+        let opaque: OpaquePayload =
+            serde_json::from_value(thinking.fields["opaque"].clone()).expect("payload read back");
+        assert_eq!(opaque, OpaquePayload::Anthropic { signature: "sig-abc".into() });
+    }
+
+    /// `ContentFinal` carrying the new `Reasoning` variant persists exactly
+    /// like `Thinking` — one block, payload threaded through, and the same
+    /// `thinking_finalized` guard suppressing a duplicate after a live
+    /// `ThinkingEnd` (§8.4 item 4).
+    #[tokio::test]
+    async fn content_final_reasoning_persists_like_thinking_with_guard() {
+        let (store, bus, conv) = fixture().await;
+        drive(
+            &store,
+            &bus,
+            conv,
+            vec![
+                StreamEvent::ContentFinal {
+                    blocks: vec![FinalContentBlock::Reasoning {
+                        text: "integrity reasoning".into(),
+                        opaque: None,
+                    }],
+                },
+                StreamEvent::MessageEnd {
+                    usage: Usage::default(),
+                    stop_reason: StopReason::EndTurn,
+                },
+            ],
+        )
+        .await;
+        assert_eq!(count_type(&store, conv, "thinking").await, 1);
+
+        // Second turn: a live ThinkingEnd finalizes first — the guard must
+        // suppress the ContentFinal Reasoning re-insert.
+        drive(
+            &store,
+            &bus,
+            conv,
+            vec![
+                StreamEvent::ThinkingDelta { text: "live".into() },
+                StreamEvent::ThinkingEnd { opaque: None },
+                StreamEvent::ContentFinal {
+                    blocks: vec![FinalContentBlock::Reasoning { text: "live".into(), opaque: None }],
+                },
+                StreamEvent::MessageEnd {
+                    usage: Usage::default(),
+                    stop_reason: StopReason::EndTurn,
+                },
+            ],
+        )
+        .await;
+        assert_eq!(count_type(&store, conv, "thinking").await, 2, "no duplicate from ContentFinal");
     }
 
     /// A `content_filter` stop inserts an error status block, mirroring the

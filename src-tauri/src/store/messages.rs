@@ -1,9 +1,28 @@
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::chat::{Block, InputBlock, Role};
+use crate::llm::types::OpaquePayload;
 
 use super::blocks::{load_blocks_for_conversation, load_single_block};
 use super::{Store, StoreError, now_iso8601};
+
+/// Decompose a payload into the `block_thinking` opaque columns (§8.4 item 1):
+/// the variant tag, the scalar payload (encrypted_content / signature), and
+/// the OpenAI reasoning-item id. OpenRouter's entries live in the
+/// `block_reasoning_detail` sidecar instead of a scalar column.
+fn opaque_columns(
+    opaque: &Option<OpaquePayload>,
+) -> (Option<&'static str>, Option<&str>, Option<&str>) {
+    match opaque {
+        None => (None, None, None),
+        Some(OpaquePayload::OpenAiResponses { item_id, encrypted_content }) => {
+            (Some("openai_responses"), Some(encrypted_content), Some(item_id))
+        }
+        Some(OpaquePayload::Anthropic { signature }) => (Some("anthropic"), Some(signature), None),
+        Some(OpaquePayload::OpenRouter { .. }) => (Some("openrouter"), None, None),
+        Some(OpaquePayload::Mistral) => (Some("mistral"), None, None),
+    }
+}
 
 /// Insert a block row and link it to a conversation. Returns the block ID.
 pub(super) fn insert_block(
@@ -124,18 +143,46 @@ impl Store {
         }).await
     }
 
+    /// Finalize a thinking block with its content and, when captured, its
+    /// opaque continuity payload — all in ONE transaction with the block
+    /// insert (§8.4 item 2: blocks are immutable once promoted, so the
+    /// payload rides the finalization INSERT; there is no UPDATE path).
     pub async fn insert_thinking_block_with_content(
         &self,
         conversation_id: i64,
         role: Role,
         content: String,
+        opaque: Option<OpaquePayload>,
     ) -> Result<i64, StoreError> {
         self.run(move |conn| {
-            let block_id = insert_block(conn, conversation_id, "thinking")?;
-            conn.execute(
-                "INSERT INTO block_thinking (block_id, role, content) VALUES (?1, ?2, ?3)",
-                params![block_id, role.as_str(), content],
+            let tx = conn.transaction()?;
+            let block_id = insert_block(&tx, conversation_id, "thinking")?;
+            let (kind, data, item_id) = opaque_columns(&opaque);
+            tx.execute(
+                "INSERT INTO block_thinking (block_id, role, content, opaque_kind, opaque_data, opaque_item_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![block_id, role.as_str(), content, kind, data, item_id],
             )?;
+            if let Some(OpaquePayload::OpenRouter { entries }) = &opaque {
+                for entry in entries {
+                    tx.execute(
+                        "INSERT INTO block_reasoning_detail
+                             (block_id, position, entry_type, entry_id, upstream_format, idx, content, signature)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                        params![
+                            block_id,
+                            entry.position,
+                            entry.entry_type,
+                            entry.entry_id,
+                            entry.upstream_format,
+                            entry.index,
+                            entry.content,
+                            entry.signature,
+                        ],
+                    )?;
+                }
+            }
+            tx.commit()?;
             Ok(block_id)
         }).await
     }
@@ -563,5 +610,159 @@ impl Store {
                 .collect();
             Ok(rows?)
         }).await
+    }
+}
+
+/// Round-trip of the opaque reasoning payloads (§8.4 items 1–2 + 6): the
+/// finalization INSERT writes the columns (and OpenRouter sidecar) in one
+/// transaction; `list_blocks` reconstructs the exact variant onto the block's
+/// `opaque` field; junction-shared continuations see the same payload with
+/// zero copy code.
+#[cfg(test)]
+mod reasoning_payload_tests {
+    use super::*;
+    use crate::llm::types::{OpaquePayload, ReasoningDetailEntry};
+
+    async fn fixture() -> (Store, i64) {
+        let store = Store::in_memory().unwrap();
+        let conv = store
+            .create_conversation("p".into(), "m".into(), "m".into(), "".into())
+            .await
+            .unwrap();
+        (store, conv)
+    }
+
+    async fn read_back(store: &Store, conv: i64, block_id: i64) -> OpaquePayload {
+        let blocks = store.list_blocks(conv).await.unwrap();
+        let block = blocks.iter().find(|b| b.id == block_id).expect("block listed");
+        assert_eq!(block.block_type, "thinking");
+        assert!(
+            !block.fields.contains_key("opaque_kind"),
+            "raw columns are resolved away, never leaked"
+        );
+        serde_json::from_value(block.fields["opaque"].clone()).expect("payload deserializes")
+    }
+
+    fn openrouter_payload() -> OpaquePayload {
+        OpaquePayload::OpenRouter {
+            entries: vec![
+                ReasoningDetailEntry {
+                    position: 0,
+                    entry_type: "reasoning.text".into(),
+                    entry_id: Some("rd_0".into()),
+                    upstream_format: "anthropic-claude-v1".into(),
+                    index: Some(0),
+                    content: "step one".into(),
+                    signature: Some("sig-1".into()),
+                },
+                ReasoningDetailEntry {
+                    position: 1,
+                    entry_type: "reasoning.encrypted".into(),
+                    entry_id: None,
+                    upstream_format: "google-gemini-v1".into(),
+                    index: None,
+                    content: "AAAA".into(),
+                    signature: None,
+                },
+            ],
+        }
+    }
+
+    /// Every scalar variant round-trips through its columns byte-exactly.
+    #[tokio::test]
+    async fn scalar_payload_variants_round_trip() {
+        let (store, conv) = fixture().await;
+        for payload in [
+            OpaquePayload::OpenAiResponses {
+                item_id: "rs_1".into(),
+                encrypted_content: "gAAAA".into(),
+            },
+            OpaquePayload::Anthropic { signature: "sig-xyz".into() },
+            OpaquePayload::Mistral,
+        ] {
+            let id = store
+                .insert_thinking_block_with_content(
+                    conv,
+                    Role::Assistant,
+                    "thought".into(),
+                    Some(payload.clone()),
+                )
+                .await
+                .unwrap();
+            assert_eq!(read_back(&store, conv, id).await, payload);
+        }
+    }
+
+    /// The OpenRouter variant round-trips through the relational sidecar —
+    /// entries come back in position order with every field intact.
+    #[tokio::test]
+    async fn openrouter_payload_round_trips_through_ordered_sidecar() {
+        let (store, conv) = fixture().await;
+        let payload = openrouter_payload();
+        let id = store
+            .insert_thinking_block_with_content(
+                conv,
+                Role::Assistant,
+                "thought".into(),
+                Some(payload.clone()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(read_back(&store, conv, id).await, payload);
+    }
+
+    /// A payload-less thinking block (the common case) reads back with no
+    /// `opaque` field at all — NULL kind means no continuity payload.
+    #[tokio::test]
+    async fn payload_less_block_has_no_opaque_field() {
+        let (store, conv) = fixture().await;
+        let id = store
+            .insert_thinking_block_with_content(conv, Role::Assistant, "plain".into(), None)
+            .await
+            .unwrap();
+        let blocks = store.list_blocks(conv).await.unwrap();
+        let block = blocks.iter().find(|b| b.id == id).unwrap();
+        assert!(!block.fields.contains_key("opaque"));
+    }
+
+    /// Junction share (§8.4 item 5): a Rerun continuation shares the payload-
+    /// bearing thinking block via junction rows — the fork reads the SAME row,
+    /// sidecar included, with zero copy code.
+    #[tokio::test]
+    async fn rerun_continuation_shares_payload_via_junction() {
+        use crate::chat::InputBlock;
+        use crate::store::conversations::{Continuation, ModelOverride};
+
+        let (store, conv) = fixture().await;
+        store.insert_text_block(conv, Role::User, "question".into()).await.unwrap();
+        let payload = openrouter_payload();
+        let thinking_id = store
+            .insert_thinking_block_with_content(
+                conv,
+                Role::Assistant,
+                "prior reasoning".into(),
+                Some(payload.clone()),
+            )
+            .await
+            .unwrap();
+        store.insert_text_block(conv, Role::Assistant, "answer".into()).await.unwrap();
+        let anchor = store
+            .insert_user_blocks(conv, vec![InputBlock::Text { content: "again?".into() }])
+            .await
+            .unwrap()[0];
+
+        let fork = store
+            .fork_continuation(conv, anchor, Continuation::Rerun, ModelOverride::default())
+            .await
+            .unwrap();
+
+        let fork_blocks = store.list_blocks(fork).await.unwrap();
+        let shared = fork_blocks
+            .iter()
+            .find(|b| b.id == thinking_id)
+            .expect("the fork shares the very same thinking block row");
+        let read: OpaquePayload =
+            serde_json::from_value(shared.fields["opaque"].clone()).unwrap();
+        assert_eq!(read, payload, "payload + sidecar intact through the junction share");
     }
 }

@@ -39,6 +39,41 @@ pub(super) type EffortTranslation = fn(ReasoningLevel) -> Option<String>;
 /// reasoning→content boundary via [`SseState::close_reasoning`].
 pub(super) type ContentDecoder = fn(&Value, &mut SseState) -> Vec<StreamEvent>;
 
+/// Vendor seam: build the opaque continuity payload for the `ThinkingEnd`
+/// that closes a thinking run (§8.4 item 3). The chat-base default drains any
+/// captured `reasoning_details` entries into `OpaquePayload::OpenRouter`
+/// (`None` when the stream carried none — chat completions has no other echo
+/// mechanism, §8.1); Mistral overrides with its unit tag, §8.3 — the stored
+/// thinking text itself is that vendor's payload.
+pub(super) type ThinkingEndPayload = fn(&mut SseState) -> Option<OpaquePayload>;
+
+/// One ordered text-bearing part of an assistant group, handed to the vendor
+/// content encoder: plain text, or reasoning that was not already replayed
+/// through a sibling wire field (OpenRouter's `reasoning_details`).
+pub(super) enum AssistantTextPart<'a> {
+    Text(&'a str),
+    Reasoning {
+        text: &'a str,
+        opaque: Option<&'a OpaquePayload>,
+    },
+}
+
+impl AssistantTextPart<'_> {
+    pub(super) fn text(&self) -> &str {
+        match self {
+            Self::Text(text) | Self::Reasoning { text, .. } => text,
+        }
+    }
+}
+
+/// Vendor seam: assemble an assistant group's ordered text/reasoning parts
+/// into the wire `content`, replaying vendor-native payloads. Returns the
+/// content plus whether a payload was actually replayed (§8.5 reporting).
+/// The default folds everything into the joined text string — the correct
+/// degradation for absent, foreign-variant, or knob-suppressed payloads (§7).
+pub(super) type AssistantContentEncoder =
+    for<'a> fn(&[AssistantTextPart<'a>], bool) -> (Option<WireMessageContent>, bool);
+
 pub struct OpenAiProvider {
     client: Client,
     api_key: String,
@@ -48,6 +83,15 @@ pub struct OpenAiProvider {
     effort: EffortTranslation,
     /// Vendor seam: `delta.content` decoder for the SSE parser.
     decoder: ContentDecoder,
+    /// Vendor seam: opaque payload for a closing thinking run (§8.4).
+    thinking_payload: ThinkingEndPayload,
+    /// Vendor seam: assistant `content` assembly, incl. native reasoning
+    /// replay (§8.3 — e.g. Mistral's typed ThinkChunk array).
+    assistant_content: AssistantContentEncoder,
+    /// Whether this endpoint accepts the `reasoning_details` echo on
+    /// assistant request messages (§8.1 — OpenRouter documents it as required
+    /// for Claude tool-call continuity; other chat surfaces do not speak it).
+    details_echo: bool,
     /// Vendor seam: fixed vendor name for listed models. `None` derives the
     /// vendor from the model id (the OpenRouter `vendor/model` convention).
     vendor: Option<&'static str>,
@@ -60,7 +104,11 @@ impl OpenAiProvider {
         let mut headers = HeaderMap::new();
         headers.insert("HTTP-Referer", HeaderValue::from_static("https://ronna-lightspeed.dev"));
         headers.insert("X-Title", HeaderValue::from_static("Ronna Lightspeed"));
-        Self::with_headers(api_key, base_url, OPENROUTER_BASE_URL, headers)
+        let mut provider = Self::with_headers(api_key, base_url, OPENROUTER_BASE_URL, headers);
+        // OpenRouter speaks the reasoning_details echo (§8.1) — replay the
+        // stored entries on assistant messages, format-gated per §8.3.
+        provider.details_echo = true;
+        provider
     }
 
     /// The vendor-module extension seam: construct the chat base with a
@@ -79,6 +127,9 @@ impl OpenAiProvider {
             extra_headers,
             effort: chat_reasoning_effort,
             decoder: decode_string_content,
+            thinking_payload: drain_reasoning_details_payload,
+            assistant_content: fold_assistant_content,
+            details_echo: false,
             vendor: None,
         }
     }
@@ -95,6 +146,19 @@ impl OpenAiProvider {
         self
     }
 
+    /// Override the ThinkingEnd payload capture (e.g. Mistral's unit tag).
+    pub(super) fn thinking_end_payload(mut self, payload: ThinkingEndPayload) -> Self {
+        self.thinking_payload = payload;
+        self
+    }
+
+    /// Override the assistant `content` assembly (e.g. Mistral's typed-chunk
+    /// reasoning replay).
+    pub(super) fn assistant_content_encoder(mut self, encoder: AssistantContentEncoder) -> Self {
+        self.assistant_content = encoder;
+        self
+    }
+
     /// Fix the vendor name reported on listed models, for vendors whose model
     /// ids carry no `vendor/` prefix.
     pub(super) fn vendor_label(mut self, label: &'static str) -> Self {
@@ -106,8 +170,18 @@ impl OpenAiProvider {
         format!("{}/chat/completions", self.base_url)
     }
 
-    pub(super) fn build_request_body(&self, request: &CompletionRequest, stream: bool) -> WireRequest {
-        let messages = self.convert_messages(&request.messages);
+    /// Build the wire request. `include_reasoning_payloads` is the §8.5 knob:
+    /// `false` short-circuits every reasoning replay to "omit" (text folds
+    /// instead, §7). The returned bool reports whether any payload was
+    /// actually replayed — the fallback trigger condition.
+    pub(super) fn build_request_body(
+        &self,
+        request: &CompletionRequest,
+        stream: bool,
+        include_reasoning_payloads: bool,
+    ) -> (WireRequest, bool) {
+        let (messages, carried_payloads) =
+            self.convert_messages(&request.messages, include_reasoning_payloads);
 
         let tools: Vec<WireTool> = request
             .tools
@@ -122,7 +196,7 @@ impl OpenAiProvider {
             })
             .collect();
 
-        WireRequest {
+        let body = WireRequest {
             model: request.model.clone(),
             max_tokens: request.max_tokens,
             messages,
@@ -133,11 +207,17 @@ impl OpenAiProvider {
             // it OpenAI-compatible streams carry no usage at all.
             stream_options: stream.then(|| WireStreamOptions { include_usage: true }),
             reasoning_effort: request.reasoning.and_then(self.effort),
-        }
+        };
+        (body, carried_payloads)
     }
 
-    fn convert_messages(&self, messages: &[Message]) -> Vec<WireMessage> {
+    fn convert_messages(
+        &self,
+        messages: &[Message],
+        include_reasoning_payloads: bool,
+    ) -> (Vec<WireMessage>, bool) {
         let mut wire_messages = Vec::new();
+        let mut carried_payloads = false;
 
         for msg in messages {
             match &msg.content {
@@ -149,22 +229,46 @@ impl OpenAiProvider {
                     };
                     wire_messages.push(WireMessage {
                         role: role.to_string(),
-                        content: Some(text.clone()),
+                        content: Some(WireMessageContent::Text(text.clone())),
                         tool_calls: None,
                         tool_call_id: None,
+                        reasoning_details: None,
                     });
                 }
                 MessageContent::Parts(parts) => {
-                    let mut text_parts = Vec::new();
+                    let mut content_parts: Vec<AssistantTextPart> = Vec::new();
+                    let mut details: Vec<WireReasoningDetail> = Vec::new();
                     let mut tool_calls = Vec::new();
                     let mut tool_results = Vec::new();
 
                     for part in parts {
                         match part {
-                            ContentPart::Text { text } => text_parts.push(text.clone()),
-                            // Stage 1: reasoning folds into text exactly as before
-                            // the neutral-layer arm existed (§7). No wire change.
-                            ContentPart::Reasoning { text, .. } => text_parts.push(text.clone()),
+                            ContentPart::Text { text } => {
+                                content_parts.push(AssistantTextPart::Text(text));
+                            }
+                            ContentPart::Reasoning { text, opaque } => {
+                                // §8.3 gate: only the OpenRouter variant replays
+                                // here, only on an endpoint that echoes
+                                // reasoning_details, and only while the §8.5
+                                // knob admits payloads. Everything else — a
+                                // foreign variant included — is OMITTED, never
+                                // adapted: the text folds into content instead.
+                                if include_reasoning_payloads
+                                    && self.details_echo
+                                    && let Some(OpaquePayload::OpenRouter { entries }) = opaque
+                                {
+                                    let rebuilt = rebuild_reasoning_details(entries);
+                                    if !rebuilt.is_empty() {
+                                        details.extend(rebuilt);
+                                        carried_payloads = true;
+                                        continue;
+                                    }
+                                }
+                                content_parts.push(AssistantTextPart::Reasoning {
+                                    text,
+                                    opaque: opaque.as_ref(),
+                                });
+                            }
                             ContentPart::ToolUse { id, name, input } => {
                                 tool_calls.push(WireToolCall {
                                     id: id.clone(),
@@ -185,38 +289,94 @@ impl OpenAiProvider {
                         }
                     }
 
-                    if !text_parts.is_empty() || !tool_calls.is_empty() {
+                    let (content, chunk_payloads) =
+                        (self.assistant_content)(&content_parts, include_reasoning_payloads);
+                    carried_payloads |= chunk_payloads;
+
+                    if content.is_some() || !tool_calls.is_empty() || !details.is_empty() {
                         wire_messages.push(WireMessage {
                             role: "assistant".to_string(),
-                            content: if text_parts.is_empty() {
-                                None
-                            } else {
-                                Some(text_parts.join("\n"))
-                            },
+                            content,
                             tool_calls: if tool_calls.is_empty() {
                                 None
                             } else {
                                 Some(tool_calls)
                             },
                             tool_call_id: None,
+                            reasoning_details: if details.is_empty() {
+                                None
+                            } else {
+                                Some(details)
+                            },
                         });
                     }
 
                     for (tool_call_id, content) in tool_results {
                         wire_messages.push(WireMessage {
                             role: "tool".to_string(),
-                            content: Some(content),
+                            content: Some(WireMessageContent::Text(content)),
                             tool_calls: None,
                             tool_call_id: Some(tool_call_id),
+                            reasoning_details: None,
                         });
                     }
                 }
             }
         }
 
-        wire_messages
+        (wire_messages, carried_payloads)
     }
 
+}
+
+/// The default [`AssistantContentEncoder`]: fold every part's text into one
+/// joined string — reasoning that reaches here has no natively replayable
+/// payload (§7 degradation), so it renders exactly as it always did.
+pub(super) fn fold_assistant_content(
+    parts: &[AssistantTextPart<'_>],
+    _include_reasoning_payloads: bool,
+) -> (Option<WireMessageContent>, bool) {
+    if parts.is_empty() {
+        return (None, false);
+    }
+    let text = parts.iter().map(AssistantTextPart::text).collect::<Vec<_>>().join("\n");
+    (Some(WireMessageContent::Text(text)), false)
+}
+
+/// Rebuild stored sidecar entries into the wire `reasoning_details` array in
+/// position order, SKIPPING ONLY entries where `entry_type ==
+/// "reasoning.encrypted"` AND `upstream_format == "google-gemini-v1"` — the
+/// exact §8.1 400-hazard predicate. A Gemini `reasoning.text` entry survives;
+/// every other format replays verbatim.
+fn rebuild_reasoning_details(entries: &[ReasoningDetailEntry]) -> Vec<WireReasoningDetail> {
+    entries
+        .iter()
+        .filter(|e| {
+            !(e.entry_type == "reasoning.encrypted" && e.upstream_format == "google-gemini-v1")
+        })
+        .map(|e| {
+            let mut detail = WireReasoningDetail {
+                r#type: e.entry_type.clone(),
+                id: e.entry_id.clone(),
+                format: e.upstream_format.clone(),
+                index: e.index,
+                text: None,
+                summary: None,
+                data: None,
+                signature: e.signature.clone(),
+            };
+            // The content column holds whichever field the entry type carries
+            // (§6.1); a metadata-only entry (empty content) rebuilds bare.
+            if !e.content.is_empty() {
+                match e.entry_type.as_str() {
+                    "reasoning.summary" => detail.summary = Some(e.content.clone()),
+                    "reasoning.encrypted" => detail.data = Some(e.content.clone()),
+                    _ => detail.text = Some(e.content.clone()),
+                }
+            }
+            detail
+        })
+        .collect()
 }
 
 impl OpenAiProvider {
@@ -338,6 +498,19 @@ impl LlmProvider for OpenAiProvider {
         &self,
         request: CompletionRequest,
     ) -> Result<EventStream, LlmError> {
+        Ok(self.open_turn(request, true).await?.events)
+    }
+}
+
+impl OpenAiProvider {
+    /// Open one streaming turn. `include_reasoning_payloads` is the §8.5
+    /// knob; the returned [`provider_module::OpenedTurn`] reports whether the
+    /// built request actually carried replayed payloads.
+    pub(super) async fn open_turn(
+        &self,
+        request: CompletionRequest,
+        include_reasoning_payloads: bool,
+    ) -> Result<provider_module::OpenedTurn, LlmError> {
         let msg_count = request.messages.len();
         info!(
             model = %request.model,
@@ -346,15 +519,16 @@ impl LlmProvider for OpenAiProvider {
         );
         debug!(body = ?serde_json::to_string(&request.messages), "request messages");
 
-        let body = self.build_request_body(&request, true);
+        let (body, carried_payloads) =
+            self.build_request_body(&request, true, include_reasoning_payloads);
         let client = self.client.clone();
         let api_key = self.api_key.clone();
         let endpoint = self.endpoint();
         let headers = self.extra_headers.clone();
         // Cross-chunk SSE state: tool events buffered until MessageEnd, the
         // reasoning→content boundary, the deferred MessageEnd, and the
-        // vendor's content decoder.
-        let state = SseState::with_decoder(self.decoder);
+        // vendor's content decoder + ThinkingEnd payload capture.
+        let state = SseState::new(self.decoder, self.thinking_payload);
 
         type Inner = EventStream; // Pin<Box<dyn Stream<Item = Result<StreamEvent, LlmError>> + Send>>
 
@@ -451,7 +625,10 @@ impl LlmProvider for OpenAiProvider {
             },
         );
 
-        Ok(Box::pin(lazy))
+        Ok(provider_module::OpenedTurn {
+            events: Box::pin(lazy),
+            carried_payloads,
+        })
     }
 }
 
@@ -464,6 +641,11 @@ pub(super) struct SseState {
     /// reasoning is streamed, cleared by the ThinkingEnd emitted at the
     /// reasoning→content boundary.
     reasoning_open: bool,
+    /// Every `reasoning_details` entry streamed so far (§8.4 item 3 capture):
+    /// all three entry types, order-preserving, content fields optional. The
+    /// ThinkingEnd payload capture drains them; inert for vendors that never
+    /// send the field.
+    reasoning_details: Vec<ReasoningDetailEntry>,
     /// Stop reason captured at `finish_reason`, held until the terminal usage
     /// chunk (or `[DONE]`) releases the MessageEnd. With
     /// `stream_options.include_usage` the usage arrives one chunk AFTER
@@ -471,21 +653,25 @@ pub(super) struct SseState {
     pending_stop: Option<StopReason>,
     /// Vendor seam: how this stream's `delta.content` decodes into events.
     decoder: ContentDecoder,
+    /// Vendor seam: the ThinkingEnd payload for a closing thinking run.
+    thinking_payload: ThinkingEndPayload,
 }
 
 impl Default for SseState {
     fn default() -> Self {
-        Self::with_decoder(decode_string_content)
+        Self::new(decode_string_content, drain_reasoning_details_payload)
     }
 }
 
 impl SseState {
-    pub(super) fn with_decoder(decoder: ContentDecoder) -> Self {
+    pub(super) fn new(decoder: ContentDecoder, thinking_payload: ThinkingEndPayload) -> Self {
         Self {
             tool_buffer: Vec::new(),
             reasoning_open: false,
+            reasoning_details: Vec::new(),
             pending_stop: None,
             decoder,
+            thinking_payload,
         }
     }
 
@@ -495,14 +681,51 @@ impl SseState {
     }
 
     /// Close an open thinking block, yielding the boundary ThinkingEnd exactly
-    /// once. Inert when no thinking block is open.
+    /// once — carrying the vendor's captured continuity payload (§8.4 item 3).
+    /// Inert when no thinking block is open.
     pub(super) fn close_reasoning(&mut self) -> Option<StreamEvent> {
         if !self.reasoning_open {
             return None;
         }
         self.reasoning_open = false;
-        Some(StreamEvent::ThinkingEnd)
+        let capture = self.thinking_payload;
+        Some(StreamEvent::ThinkingEnd { opaque: capture(self) })
     }
+
+    /// Capture one streamed `reasoning_details` entry, decomposed into its
+    /// relational form (§7): position preserves array order for the verbatim
+    /// rebuild; `content` holds whichever field the entry type carries (empty
+    /// for a metadata-only chunk); `upstream_format` defaults to the
+    /// documented `unknown` discriminator.
+    fn capture_reasoning_detail(&mut self, entry: &Value) {
+        let entry_type = entry["type"].as_str().unwrap_or_default().to_string();
+        let content = match entry_type.as_str() {
+            "reasoning.summary" => entry["summary"].as_str(),
+            "reasoning.encrypted" => entry["data"].as_str(),
+            _ => entry["text"].as_str(),
+        }
+        .unwrap_or_default()
+        .to_string();
+        self.reasoning_details.push(ReasoningDetailEntry {
+            position: self.reasoning_details.len() as u32,
+            entry_type,
+            entry_id: entry["id"].as_str().map(str::to_string),
+            upstream_format: entry["format"].as_str().unwrap_or("unknown").to_string(),
+            index: entry["index"].as_u64().map(|i| i as u32),
+            content,
+            signature: entry["signature"].as_str().map(str::to_string),
+        });
+    }
+}
+
+/// The default [`ThinkingEndPayload`]: drain the captured `reasoning_details`
+/// entries into the OpenRouter payload variant — `None` when the stream never
+/// carried the field (plain chat completions has no echo mechanism, §8.1).
+fn drain_reasoning_details_payload(state: &mut SseState) -> Option<OpaquePayload> {
+    if state.reasoning_details.is_empty() {
+        return None;
+    }
+    Some(OpaquePayload::OpenRouter { entries: state.reasoning_details.drain(..).collect() })
 }
 
 /// The reasoning ingest probe (§6.1): try `reasoning_details` (OpenRouter's
@@ -512,13 +735,21 @@ impl SseState {
 /// rename). When `reasoning_details` is present it wins outright — the flat
 /// `reasoning` string is a duplicate of it. A vendor that sends none of these
 /// (e.g. a non-reasoning OpenAI-compatible model) makes this inert.
-/// Returns the concatenated reasoning text, empty if none.
-fn reasoning_text(delta: &Value) -> String {
+///
+/// Every `reasoning_details` entry is also CAPTURED into the state (§8.4
+/// item 3) — including metadata-only ones — so the closing ThinkingEnd can
+/// carry the full echo payload. Returns the concatenated reasoning text,
+/// empty if none.
+fn ingest_reasoning(delta: &Value, state: &mut SseState) -> String {
     if let Some(details) = delta["reasoning_details"].as_array() {
-        return details
-            .iter()
-            .filter_map(|d| d["text"].as_str().or_else(|| d["summary"].as_str()))
-            .collect();
+        let mut text = String::new();
+        for entry in details {
+            if let Some(t) = entry["text"].as_str().or_else(|| entry["summary"].as_str()) {
+                text.push_str(t);
+            }
+            state.capture_reasoning_detail(entry);
+        }
+        return text;
     }
     if let Some(content) = delta["reasoning_content"].as_str() {
         return content.to_string();
@@ -602,7 +833,7 @@ pub(super) fn parse_sse_chunk(data: &str, state: &mut SseState) -> Vec<Result<St
     let mut events = vec![];
 
     // Reasoning precedes content. Emit it first and mark the thinking block open.
-    let reasoning = reasoning_text(delta);
+    let reasoning = ingest_reasoning(delta, state);
     if !reasoning.is_empty() {
         state.open_reasoning();
         events.push(Ok(StreamEvent::ThinkingDelta { text: reasoning }));
@@ -689,11 +920,48 @@ struct WireStreamOptions {
 struct WireMessage {
     role: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    content: Option<String>,
+    content: Option<WireMessageContent>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_calls: Option<Vec<WireToolCall>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_call_id: Option<String>,
+    /// The verbatim reasoning echo (§8.1/§8.3): stored `reasoning_details`
+    /// entries rebuilt in position order, Gemini-encrypted entries filtered.
+    /// Only populated on endpoints with `details_echo`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_details: Option<Vec<WireReasoningDetail>>,
+}
+
+/// A message's `content`: chat-completions content is legitimately
+/// `string | array` on the OpenAI-compatible surface. The base only ever
+/// constructs `Text`; `Chunks` is an opaque pass-through a vendor module
+/// injects via its `AssistantContentEncoder` (§8.3 wire-shape note).
+#[derive(Serialize)]
+#[serde(untagged)]
+pub(super) enum WireMessageContent {
+    Text(String),
+    Chunks(Vec<Value>),
+}
+
+/// One rebuilt `reasoning_details` entry (§6.1 variants): exactly one of
+/// `text`/`summary`/`data` is populated per the entry type; `signature` rides
+/// on `reasoning.text` entries that carried one.
+#[derive(Serialize)]
+struct WireReasoningDetail {
+    r#type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<String>,
+    format: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    index: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    summary: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    data: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    signature: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -862,10 +1130,10 @@ impl ProviderModule for OpenRouterModule {
         let api_key = config["api_key"].as_str().unwrap_or("").to_string();
         let base_url = config["base_url"].as_str().map(String::from);
 
-        tokio::spawn(provider_module::run_http_bind_loop(
+        tokio::spawn(provider_module::run_http_bind_loop_with_replay(
             req_rx,
             resp_tx,
-            move |blocks, selector, tools, reasoning| {
+            move |blocks, selector, tools, reasoning, include_reasoning_payloads| {
                 let model = match selector {
                     super::types::ModelSelector::Specific(m) => m,
                     // TODO: get the correct model dynamically
@@ -881,7 +1149,7 @@ impl ProviderModule for OpenRouterModule {
                     stream: true,
                     reasoning,
                 };
-                async move { provider.stream(request).await }
+                async move { provider.open_turn(request, include_reasoning_payloads).await }
             },
         ));
 
@@ -982,7 +1250,7 @@ mod sse_reasoning_tests {
         );
         assert!(matches!(
             second.as_slice(),
-            [StreamEvent::ThinkingEnd, StreamEvent::TextDelta { text }] if text == "answer"
+            [StreamEvent::ThinkingEnd { .. }, StreamEvent::TextDelta { text }] if text == "answer"
         ));
         assert!(!state.reasoning_open);
 
@@ -1018,7 +1286,7 @@ mod sse_reasoning_tests {
             json!({ "choices": [{ "delta": {}, "finish_reason": "stop" }] }),
             &mut state,
         );
-        assert!(matches!(events.as_slice(), [StreamEvent::ThinkingEnd]));
+        assert!(matches!(events.as_slice(), [StreamEvent::ThinkingEnd { .. }]));
 
         let done: Vec<StreamEvent> = finish_stream(&mut state)
             .into_iter()
@@ -1071,6 +1339,78 @@ mod sse_reasoning_tests {
         );
         assert!(events.is_empty());
     }
+
+    /// §8.4 item 3 capture: every streamed `reasoning_details` entry — all
+    /// three types, metadata-only chunks included — is decomposed in order
+    /// onto the boundary ThinkingEnd's OpenRouter payload, with content
+    /// slotted per entry type and the signature preserved.
+    #[test]
+    fn reasoning_details_entries_are_captured_onto_thinking_end() {
+        let mut state = SseState::default();
+        parse(
+            json!({ "choices": [{ "delta": { "reasoning_details": [
+                { "type": "reasoning.text", "id": "rd_1", "format": "anthropic-claude-v1",
+                  "index": 0, "text": "step one", "signature": "sig-1" },
+                { "type": "reasoning.summary", "format": "openai-responses-v1", "summary": "a summary" },
+            ] } }] }),
+            &mut state,
+        );
+        parse(
+            json!({ "choices": [{ "delta": { "reasoning_details": [
+                { "type": "reasoning.encrypted", "id": "rd_3", "format": "google-gemini-v1", "data": "AAAA" }
+            ] } }] }),
+            &mut state,
+        );
+
+        let events = parse(
+            json!({ "choices": [{ "delta": { "content": "answer" } }] }),
+            &mut state,
+        );
+        let [StreamEvent::ThinkingEnd { opaque: Some(OpaquePayload::OpenRouter { entries }) }, StreamEvent::TextDelta { .. }] =
+            events.as_slice()
+        else {
+            panic!("expected ThinkingEnd with OpenRouter payload, got {events:?}");
+        };
+
+        assert_eq!(entries.len(), 3, "all entries captured, encrypted included");
+        assert_eq!(
+            entries[0],
+            ReasoningDetailEntry {
+                position: 0,
+                entry_type: "reasoning.text".into(),
+                entry_id: Some("rd_1".into()),
+                upstream_format: "anthropic-claude-v1".into(),
+                index: Some(0),
+                content: "step one".into(),
+                signature: Some("sig-1".into()),
+            }
+        );
+        assert_eq!(entries[1].entry_type, "reasoning.summary");
+        assert_eq!(entries[1].content, "a summary");
+        assert_eq!(entries[1].entry_id, None);
+        assert_eq!(entries[2].entry_type, "reasoning.encrypted");
+        assert_eq!(entries[2].content, "AAAA");
+        assert_eq!(entries[2].position, 2, "array order preserved across chunks");
+    }
+
+    /// A stream without `reasoning_details` (flat `reasoning` string only)
+    /// closes with NO payload — plain chat completions has no echo (§8.1).
+    #[test]
+    fn flat_reasoning_string_closes_with_no_payload() {
+        let mut state = SseState::default();
+        parse(
+            json!({ "choices": [{ "delta": { "reasoning": "pondering" } }] }),
+            &mut state,
+        );
+        let events = parse(
+            json!({ "choices": [{ "delta": { "content": "answer" } }] }),
+            &mut state,
+        );
+        assert!(matches!(
+            events.as_slice(),
+            [StreamEvent::ThinkingEnd { opaque: None }, StreamEvent::TextDelta { .. }]
+        ));
+    }
 }
 
 /// The chat-base usage support (§6.3): `stream_options.include_usage` on every
@@ -1112,11 +1452,11 @@ mod usage_tests {
     #[test]
     fn streaming_request_sends_include_usage() {
         let provider = OpenAiProvider::openrouter("test-key".into(), None);
-        let streaming = serde_json::to_value(provider.build_request_body(&request(None), true))
+        let streaming = serde_json::to_value(provider.build_request_body(&request(None), true, true).0)
             .expect("request serializes");
         assert_eq!(streaming["stream_options"], json!({ "include_usage": true }));
 
-        let blocking = serde_json::to_value(provider.build_request_body(&request(None), false))
+        let blocking = serde_json::to_value(provider.build_request_body(&request(None), false, true).0)
             .expect("request serializes");
         assert!(blocking.get("stream_options").is_none());
     }
@@ -1308,6 +1648,165 @@ mod openrouter_reasoning_tests {
     }
 }
 
+/// §8.3 OpenRouter replay: stored `reasoning_details` entries rebuild onto
+/// the assistant request message in position order, gated on the variant, the
+/// exact Gemini-encrypted filter predicate, and the §8.5 knob.
+#[cfg(test)]
+mod openrouter_replay_tests {
+    use super::*;
+    use crate::chat::{Block, Role as ChatRole};
+    use serde_json::json;
+
+    fn entry(position: u32, entry_type: &str, format: &str, content: &str) -> ReasoningDetailEntry {
+        ReasoningDetailEntry {
+            position,
+            entry_type: entry_type.into(),
+            entry_id: Some(format!("rd_{position}")),
+            upstream_format: format.into(),
+            index: Some(position),
+            content: content.into(),
+            signature: None,
+        }
+    }
+
+    /// A tool-bearing turn whose thinking block carries a stored OpenRouter
+    /// payload — mirroring exactly what the store read-back (§8.4 item 6)
+    /// places on the block's `opaque` field.
+    fn blocks_with_payload(payload: &OpaquePayload) -> Vec<Block> {
+        let mut thinking = serde_json::Map::new();
+        thinking.insert("content".into(), Value::String("let me think".into()));
+        thinking.insert("opaque".into(), serde_json::to_value(payload).unwrap());
+        let mut tool_call = serde_json::Map::new();
+        for (k, v) in [("tool_call_id", "call_1"), ("name", "search"), ("input", "{}")] {
+            tool_call.insert(k.into(), Value::String(v.into()));
+        }
+        let mut text = serde_json::Map::new();
+        text.insert("content".into(), Value::String("the answer".into()));
+        vec![
+            Block { id: 1, role: Some(ChatRole::Assistant), block_type: "thinking".into(), created_at: String::new(), fields: thinking },
+            Block { id: 2, role: Some(ChatRole::Assistant), block_type: "text".into(), created_at: String::new(), fields: text },
+            Block { id: 3, role: Some(ChatRole::Assistant), block_type: "tool_call".into(), created_at: String::new(), fields: tool_call },
+        ]
+    }
+
+    fn assistant_message(provider: &OpenAiProvider, payload: &OpaquePayload, include: bool) -> (Value, bool) {
+        let messages = super::super::render::blocks_to_messages(&blocks_with_payload(payload));
+        let (wire, carried) = provider.convert_messages(&messages, include);
+        (serde_json::to_value(&wire).expect("wire serializes"), carried)
+    }
+
+    /// Golden: the rebuilt array preserves entry order and every documented
+    /// field, the reasoning text is carried by the details (not duplicated
+    /// into `content`), and the build reports the payload.
+    #[test]
+    fn openrouter_payload_rebuilds_reasoning_details_in_order() {
+        let payload = OpaquePayload::OpenRouter {
+            entries: vec![
+                ReasoningDetailEntry {
+                    position: 0,
+                    entry_type: "reasoning.text".into(),
+                    entry_id: Some("rd_0".into()),
+                    upstream_format: "anthropic-claude-v1".into(),
+                    index: Some(0),
+                    content: "step one".into(),
+                    signature: Some("sig-1".into()),
+                },
+                entry(1, "reasoning.summary", "openai-responses-v1", "a summary"),
+                entry(2, "reasoning.encrypted", "anthropic-claude-v1", "AAAA"),
+            ],
+        };
+        let provider = OpenAiProvider::openrouter("test-key".into(), None);
+        let (actual, carried) = assistant_message(&provider, &payload, true);
+        assert!(carried, "the build reports the replayed payload (§8.5)");
+
+        let expected = json!([{
+            "role": "assistant",
+            "content": "the answer",
+            "tool_calls": [{
+                "id": "call_1",
+                "type": "function",
+                "function": { "name": "search", "arguments": "{}" }
+            }],
+            "reasoning_details": [
+                { "type": "reasoning.text", "id": "rd_0", "format": "anthropic-claude-v1",
+                  "index": 0, "text": "step one", "signature": "sig-1" },
+                { "type": "reasoning.summary", "id": "rd_1", "format": "openai-responses-v1",
+                  "index": 1, "summary": "a summary" },
+                { "type": "reasoning.encrypted", "id": "rd_2", "format": "anthropic-claude-v1",
+                  "index": 2, "data": "AAAA" }
+            ]
+        }]);
+        assert_eq!(actual, expected);
+    }
+
+    /// The §8.1 hazard filter, exact predicate: a `reasoning.encrypted` +
+    /// `google-gemini-v1` entry is dropped; a Gemini `reasoning.text` entry
+    /// SURVIVES; order of the survivors is intact.
+    #[test]
+    fn gemini_encrypted_entries_filtered_gemini_text_survives() {
+        let payload = OpaquePayload::OpenRouter {
+            entries: vec![
+                entry(0, "reasoning.text", "google-gemini-v1", "gemini thought"),
+                entry(1, "reasoning.encrypted", "google-gemini-v1", "POISON"),
+                entry(2, "reasoning.encrypted", "anthropic-claude-v1", "SAFE"),
+            ],
+        };
+        let provider = OpenAiProvider::openrouter("test-key".into(), None);
+        let (actual, carried) = assistant_message(&provider, &payload, true);
+        assert!(carried);
+
+        let details = &actual[0]["reasoning_details"];
+        assert_eq!(details.as_array().unwrap().len(), 2);
+        assert_eq!(details[0]["text"], "gemini thought", "Gemini reasoning.text survives");
+        assert_eq!(details[1]["data"], "SAFE");
+        assert!(
+            !details.to_string().contains("POISON"),
+            "the Gemini-encrypted 400-hazard entry is dropped"
+        );
+    }
+
+    /// A payload whose every entry is filtered replays nothing: the reasoning
+    /// text folds back into content and no payload is reported (§8.5 interplay).
+    #[test]
+    fn fully_filtered_payload_degrades_to_text_fold() {
+        let payload = OpaquePayload::OpenRouter {
+            entries: vec![entry(0, "reasoning.encrypted", "google-gemini-v1", "POISON")],
+        };
+        let provider = OpenAiProvider::openrouter("test-key".into(), None);
+        let (actual, carried) = assistant_message(&provider, &payload, true);
+        assert!(!carried, "nothing replayed ⇒ no payload reported");
+        assert_eq!(actual[0]["content"], "let me think\nthe answer");
+        assert!(actual[0].get("reasoning_details").is_none());
+    }
+
+    /// §8.3 variant gate: a foreign-variant payload (Anthropic) on the
+    /// OpenRouter renderer is OMITTED — the text folds, nothing is adapted.
+    #[test]
+    fn foreign_variant_payload_is_omitted() {
+        let payload = OpaquePayload::Anthropic { signature: "sig".into() };
+        let provider = OpenAiProvider::openrouter("test-key".into(), None);
+        let (actual, carried) = assistant_message(&provider, &payload, true);
+        assert!(!carried);
+        assert_eq!(actual[0]["content"], "let me think\nthe answer");
+        assert!(actual[0].get("reasoning_details").is_none());
+        assert!(!actual.to_string().contains("sig"), "the foreign blob never reaches the wire");
+    }
+
+    /// The §8.5 knob: `include_reasoning_payloads == false` short-circuits the
+    /// gate to "omit" — same wire as a vendor without echo support.
+    #[test]
+    fn knob_off_omits_payloads_and_reports_none() {
+        let payload = OpaquePayload::OpenRouter {
+            entries: vec![entry(0, "reasoning.text", "anthropic-claude-v1", "step")],
+        };
+        let provider = OpenAiProvider::openrouter("test-key".into(), None);
+        let (actual, carried) = assistant_message(&provider, &payload, false);
+        assert!(!carried);
+        assert_eq!(actual[0]["content"], "let me think\nthe answer");
+        assert!(actual[0].get("reasoning_details").is_none());
+    }
+}
+
 /// Stage-1 neutral-layer golden (§7 / §10.1): a thinking-bearing block set must
 /// serialize to byte-identical chat-completions wire before and after the
 /// `ContentPart::Reasoning` refactor. The literal below is the pre-refactor
@@ -1345,7 +1844,9 @@ mod stage1_reasoning_wire_golden {
         ];
 
         let provider = OpenAiProvider::openrouter("test-key".into(), None);
-        let wire = provider.convert_messages(&super::super::render::blocks_to_messages(&blocks));
+        let (wire, carried) = provider
+            .convert_messages(&super::super::render::blocks_to_messages(&blocks), true);
+        assert!(!carried, "no stored payload — nothing replayed");
 
         let actual = serde_json::to_value(&wire).expect("wire serializes");
         let expected = serde_json::json!([

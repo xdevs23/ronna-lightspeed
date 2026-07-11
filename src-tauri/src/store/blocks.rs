@@ -2,6 +2,7 @@ use rusqlite::Connection;
 use serde_json::Value;
 
 use crate::chat::{Block, Role};
+use crate::llm::types::{OpaquePayload, ReasoningDetailEntry};
 
 use super::StoreError;
 
@@ -15,6 +16,7 @@ const BLOCKS_QUERY: &str = "SELECT
             btr.tool_call_id AS btr_tool_call_id, btr.content AS btr_content,
             bte.tool_call_id AS bte_tool_call_id, bte.error AS bte_error,
             bth.role AS bth_role, bth.content AS bth_content, bth.title AS bth_title,
+            bth.opaque_kind AS bth_opaque_kind, bth.opaque_data AS bth_opaque_data, bth.opaque_item_id AS bth_opaque_item_id,
             bs.status AS bs_status, bs.subtitle AS bs_subtitle,
             bta.tool_call_block_id, bta.activity_type, bta.query AS bta_query,
             bsr.activity_block_id AS bsr_activity, bsr.title AS bsr_title, bsr.url AS bsr_url, bsr.snippet AS bsr_snippet,
@@ -53,7 +55,7 @@ pub(super) fn load_blocks_for_conversation(
             Err(e) => tracing::warn!(conversation_id, error = %e, "row_to_block failed — skipping block"),
         }
     }
-    Ok(resolve_quotes(conn, blocks))
+    Ok(resolve_quotes(conn, resolve_reasoning_payloads(conn, blocks)))
 }
 
 pub(super) fn load_single_block(
@@ -62,7 +64,12 @@ pub(super) fn load_single_block(
 ) -> Result<Option<Block>, StoreError> {
     let mut stmt = conn.prepare(&format!("{BLOCKS_QUERY} WHERE b.id = ?1"))?;
     let block = stmt.query_row([block_id], row_to_block).ok();
-    Ok(block.map(|b| resolve_quotes(conn, vec![b]).into_iter().next().unwrap()))
+    Ok(block.map(|b| {
+        resolve_quotes(conn, resolve_reasoning_payloads(conn, vec![b]))
+            .into_iter()
+            .next()
+            .unwrap()
+    }))
 }
 
 fn parse_role(s: Option<String>) -> Option<Role> {
@@ -137,6 +144,18 @@ fn row_to_block(row: &rusqlite::Row<'_>) -> rusqlite::Result<Block> {
         "thinking" | "streaming_thinking" => {
             role = parse_role(col_opt(row, "bth_role")?);
             fields.insert("content".into(), Value::String(col_str(row, "bth_content")?));
+            // Raw opaque columns — reconstructed into one `opaque` field by
+            // `resolve_reasoning_payloads` (which also fetches the OpenRouter
+            // sidecar rows; a row callback has no connection to query with).
+            if let Some(kind) = col_opt::<String>(row, "bth_opaque_kind")? {
+                fields.insert("opaque_kind".into(), Value::String(kind));
+                if let Some(data) = col_opt::<String>(row, "bth_opaque_data")? {
+                    fields.insert("opaque_data".into(), Value::String(data));
+                }
+                if let Some(item_id) = col_opt::<String>(row, "bth_opaque_item_id")? {
+                    fields.insert("opaque_item_id".into(), Value::String(item_id));
+                }
+            }
         }
         "status" => {
             fields.insert("status".into(), Value::String(col_str(row, "bs_status")?));
@@ -173,6 +192,82 @@ fn row_to_block(row: &rusqlite::Row<'_>) -> rusqlite::Result<Block> {
         created_at,
         fields,
     })
+}
+
+/// Reconstruct each thinking block's stored `OpaquePayload` (§8.4 item 6)
+/// from the raw `opaque_*` columns — plus the `block_reasoning_detail`
+/// sidecar for the OpenRouter variant — replacing them with a single
+/// `opaque` field the renderers deserialize into
+/// `ContentPart::Reasoning { opaque }` on the next turn.
+fn resolve_reasoning_payloads(conn: &Connection, mut blocks: Vec<Block>) -> Vec<Block> {
+    for block in &mut blocks {
+        let Some(Value::String(kind)) = block.fields.remove("opaque_kind") else {
+            continue;
+        };
+        let data = match block.fields.remove("opaque_data") {
+            Some(Value::String(s)) => Some(s),
+            _ => None,
+        };
+        let item_id = match block.fields.remove("opaque_item_id") {
+            Some(Value::String(s)) => Some(s),
+            _ => None,
+        };
+
+        let payload = match kind.as_str() {
+            "openai_responses" => match (item_id, data) {
+                (Some(item_id), Some(encrypted_content)) => {
+                    Some(OpaquePayload::OpenAiResponses { item_id, encrypted_content })
+                }
+                _ => {
+                    tracing::warn!(block_id = block.id, "openai_responses payload missing item id or data");
+                    None
+                }
+            },
+            "anthropic" => data.map(|signature| OpaquePayload::Anthropic { signature }),
+            "openrouter" => Some(OpaquePayload::OpenRouter {
+                entries: load_reasoning_details(conn, block.id),
+            }),
+            "mistral" => Some(OpaquePayload::Mistral),
+            other => {
+                tracing::warn!(block_id = block.id, kind = other, "unknown opaque_kind — payload dropped");
+                None
+            }
+        };
+
+        if let Some(payload) = payload
+            && let Ok(value) = serde_json::to_value(&payload)
+        {
+            block.fields.insert("opaque".into(), value);
+        }
+    }
+    blocks
+}
+
+/// Fetch a block's OpenRouter sidecar rows in position order — the verbatim
+/// rebuild order for the replayed `reasoning_details` array.
+fn load_reasoning_details(conn: &Connection, block_id: i64) -> Vec<ReasoningDetailEntry> {
+    conn.prepare(
+        "SELECT position, entry_type, entry_id, upstream_format, idx, content, signature
+         FROM block_reasoning_detail WHERE block_id = ?1 ORDER BY position",
+    )
+    .and_then(|mut stmt| {
+        let rows: Vec<ReasoningDetailEntry> = stmt
+            .query_map([block_id], |row| {
+                Ok(ReasoningDetailEntry {
+                    position: row.get::<_, i64>(0)? as u32,
+                    entry_type: row.get(1)?,
+                    entry_id: row.get(2)?,
+                    upstream_format: row.get(3)?,
+                    index: row.get::<_, Option<i64>>(4)?.map(|i| i as u32),
+                    content: row.get(5)?,
+                    signature: row.get(6)?,
+                })
+            })?
+            .filter_map(|r| r.ok())
+            .collect();
+        Ok(rows)
+    })
+    .unwrap_or_default()
 }
 
 fn resolve_quotes(conn: &Connection, mut blocks: Vec<Block>) -> Vec<Block> {

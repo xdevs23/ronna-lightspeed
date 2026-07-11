@@ -42,6 +42,17 @@ fn str_field<'a>(block: &'a Block, key: &str) -> &'a str {
     block.fields.get(key).and_then(|v| v.as_str()).unwrap_or("")
 }
 
+/// Deserialize a thinking block's stored opaque continuity payload — the
+/// read-back (§8.4 item 6) places it on the block's `opaque` field. Shared by
+/// every `render_group` so each renderer can build
+/// `ContentPart::Reasoning { opaque }` generically.
+pub(super) fn block_opaque_payload(block: &Block) -> Option<super::types::OpaquePayload> {
+    block
+        .fields
+        .get("opaque")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+}
+
 fn opt_str_field<'a>(block: &'a Block, key: &str) -> Option<&'a str> {
     block.fields.get(key).and_then(|v| v.as_str())
 }
@@ -167,10 +178,10 @@ fn render_group(blocks: &[Block]) -> MessageContent {
                 ),
             }),
             // Reasoning is a first-class neutral part (§7), never stringified.
-            // Stage 1 carries no continuity payload — `opaque` is None.
+            // The stored continuity payload (§8.4 read-back) rides along.
             "thinking" | "streaming_thinking" => Some(super::types::ContentPart::Reasoning {
                 text: str_field(block, "content").to_string(),
-                opaque: None,
+                opaque: block_opaque_payload(block),
             }),
             // Skip streaming and internal blocks
             "streaming" | "streaming_tool_call" | "status" | "tool_activity"

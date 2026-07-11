@@ -205,11 +205,15 @@ pub struct ModelSelectorAction {
 pub(crate) const STREAM_IDLE: Duration = crate::http::STREAM_READ_TIMEOUT;
 
 /// How a single pumped stream concluded, reported back to the bind loop so it
-/// can decide between finishing, reconnecting, or tearing down.
+/// can decide between finishing, reconnecting, falling back, or tearing down.
 enum PumpOutcome {
-    /// The stream finished cleanly (`None`) or hit a terminal error. In both
-    /// cases the channel has been fully driven; the bind loop must close it.
+    /// The stream finished cleanly (`None`); the bind loop must close the
+    /// channel with `Done`.
     Finished,
+    /// A terminal (non-recoverable) error. NOT yet sent to the channel — the
+    /// cycle decides whether it earns the §8.5 payload-omitting fallback
+    /// before surfacing it.
+    Terminal(LlmError),
     /// A recoverable mid-stream drop (transport error or idle stall). No
     /// terminal error or `Done` was sent — the bind loop should restart-clean
     /// and re-open the same turn.
@@ -217,6 +221,14 @@ enum PumpOutcome {
     /// The active turn was cancelled (interrupt / superseded). The channel was
     /// left untouched — no `Done` (a new turn or teardown follows).
     Cancelled,
+}
+
+/// A successfully opened turn stream plus whether the built request actually
+/// carried replayed reasoning payloads. Only a payload-carrying attempt earns
+/// the §8.5 one-shot payload-omitting fallback on a terminal API error.
+pub(crate) struct OpenedTurn {
+    pub events: EventStream,
+    pub carried_payloads: bool,
 }
 
 /// Pump events from an EventStream into a ProviderResponse channel until the
@@ -254,8 +266,9 @@ async fn pump_stream(
                         warn!(error = %e, "recoverable mid-stream error — reconnecting");
                         return PumpOutcome::Recoverable(e);
                     }
-                    let _ = tx.send(ProviderResponse::Error(e.to_string()));
-                    return PumpOutcome::Finished;
+                    // Terminal: hand the error back — the cycle owns whether
+                    // it surfaces or triggers the §8.5 fallback first.
+                    return PumpOutcome::Terminal(e);
                 }
                 Ok(None) => return PumpOutcome::Finished,
             },
@@ -263,13 +276,13 @@ async fn pump_stream(
     }
 }
 
-/// Run the bind loop for an HTTP-based provider.
-///
-/// Waits for `ProviderRequest::Stream`, calls `open_stream` to create the
-/// event stream, then pumps it. `ProviderRequest::Interrupt` cancels the
-/// active stream. The loop exits when the request channel is dropped.
+/// Run the bind loop for an HTTP-based provider whose requests never carry
+/// replayed reasoning payloads (e.g. Kimi's text-only echo). The
+/// `include_reasoning_payloads` knob is inert and the §8.5 fallback never
+/// fires (no payloads are ever reported). Delegates to
+/// [`run_http_bind_loop_with_replay`].
 pub(crate) async fn run_http_bind_loop<F, Fut>(
-    mut req_rx: tokio::sync::mpsc::UnboundedReceiver<ProviderRequest>,
+    req_rx: tokio::sync::mpsc::UnboundedReceiver<ProviderRequest>,
     resp_tx: tokio::sync::mpsc::UnboundedSender<ProviderResponse>,
     open_stream: F,
 )
@@ -279,6 +292,41 @@ where
         + Sync
         + 'static,
     Fut: Future<Output = Result<EventStream, LlmError>> + Send + 'static,
+{
+    run_http_bind_loop_with_replay(
+        req_rx,
+        resp_tx,
+        move |blocks, model, tools, reasoning, _include_reasoning_payloads| {
+            let events = open_stream(blocks, model, tools, reasoning);
+            async move { Ok(OpenedTurn { events: events.await?, carried_payloads: false }) }
+        },
+    )
+    .await
+}
+
+/// Run the bind loop for an HTTP-based provider that replays stored reasoning
+/// payloads (§8.5).
+///
+/// Waits for `ProviderRequest::Stream`, calls `open_stream` to create the
+/// event stream, then pumps it. `ProviderRequest::Interrupt` cancels the
+/// active stream. The loop exits when the request channel is dropped.
+///
+/// `open_stream`'s final argument is the `include_reasoning_payloads` knob
+/// (§8.5): `true` on the first attempt; the cycle re-opens exactly once with
+/// `false` when a payload-carrying attempt dies on a terminal API error. The
+/// returned [`OpenedTurn`] reports whether the built request actually carried
+/// payloads — no payloads, no fallback.
+pub(crate) async fn run_http_bind_loop_with_replay<F, Fut>(
+    mut req_rx: tokio::sync::mpsc::UnboundedReceiver<ProviderRequest>,
+    resp_tx: tokio::sync::mpsc::UnboundedSender<ProviderResponse>,
+    open_stream: F,
+)
+where
+    F: Fn(Vec<crate::chat::Block>, ModelSelector, Vec<ToolDefinition>, Option<ReasoningLevel>, bool) -> Fut
+        + Send
+        + Sync
+        + 'static,
+    Fut: Future<Output = Result<OpenedTurn, LlmError>> + Send + 'static,
 {
     let open_stream = std::sync::Arc::new(open_stream);
     let mut active: Option<CancellationToken> = None;
@@ -327,18 +375,28 @@ const MAX_BACKOFF_SECS: u64 = 300; // 5 minutes
 ///
 /// State machine (`Done` is sent only on the final two terminal states):
 /// ```text
-///   Opening ──Ok──▶ Pumping ──Finished──▶ (channel already terminal) ─▶ Done
+///   Opening ──Ok──▶ Pumping ──Finished──▶ Done
 ///      │ │              │
-///      │ │              └─Recoverable──▶ Reconnecting ──(< MAX)──▶ Opening
-///      │ │                                    └─(= MAX)──▶ Error ─▶ Done
+///      │ │              ├─Recoverable──▶ Reconnecting ──(< MAX)──▶ Opening
+///      │ │              │                     └─(= MAX)──▶ Error ─▶ Done
+///      │ │              └─Terminal(Api, payloads carried, first time)
+///      │ │                     └──▶ §8.5 fallback: Restart ─▶ Opening (payloads OFF)
+///      │ │                └─Terminal(otherwise)──▶ Error ─▶ Done
 ///      │ └─RateLimited(< MAX)──▶ (backoff) ─▶ Opening
 ///      │ └─RateLimited(= MAX)/other Err──▶ Error ─▶ Done
 ///      └─Cancelled (any state) ──▶ (silent: no Done — a new turn/teardown follows)
 /// ```
 /// `Restart` (discard uncommitted streaming blocks) is emitted to ingestion at
-/// the Pumping→Reconnecting edge, BEFORE the re-open, so the regenerated stream
-/// writes onto a clean slate. A reconnect never emits `Done` (the stream is not
-/// closed); only the terminal Error/Finished states do.
+/// the Pumping→Reconnecting edge and at the §8.5 fallback edge, BEFORE the
+/// re-open, so the regenerated stream writes onto a clean slate. A reconnect
+/// never emits `Done` (the stream is not closed); only the terminal
+/// Error/Finished states do.
+///
+/// The §8.5 fallback is a deliberate ONE-SHOT request-shape retry, distinct
+/// from transport reconnects: a terminal `LlmError::Api` from an attempt whose
+/// build reported replayed reasoning payloads re-opens exactly once with the
+/// payloads omitted (degraded continuity — the reasoning text still renders,
+/// §7). An attempt that carried no payloads surfaces the error directly.
 async fn run_stream_cycle<F, Fut>(
     open_stream: std::sync::Arc<F>,
     resp_tx: tokio::sync::mpsc::UnboundedSender<ProviderResponse>,
@@ -348,14 +406,17 @@ async fn run_stream_cycle<F, Fut>(
     tools: Vec<ToolDefinition>,
     reasoning: Option<ReasoningLevel>,
 ) where
-    F: Fn(Vec<crate::chat::Block>, ModelSelector, Vec<ToolDefinition>, Option<ReasoningLevel>) -> Fut
+    F: Fn(Vec<crate::chat::Block>, ModelSelector, Vec<ToolDefinition>, Option<ReasoningLevel>, bool) -> Fut
         + Send
         + Sync,
-    Fut: Future<Output = Result<EventStream, LlmError>> + Send,
+    Fut: Future<Output = Result<OpenedTurn, LlmError>> + Send,
 {
     // Counts recoverable mid-stream reconnects across the whole turn.
     let mut reconnects = 0u32;
     let mut reconnect_backoff = MIN_BACKOFF_SECS;
+    // §8.5: payloads ride the request until (at most once) the fallback fires.
+    let mut include_payloads = true;
+    let mut payload_fallback_spent = false;
 
     loop {
         // ── Opening (with rate-limit retry) ───────────────────────────────
@@ -363,7 +424,7 @@ async fn run_stream_cycle<F, Fut>(
         let mut rl_attempt = 0;
         let events = loop {
             rl_attempt += 1;
-            match open_stream(blocks.clone(), model.clone(), tools.clone(), reasoning.clone()).await {
+            match open_stream(blocks.clone(), model.clone(), tools.clone(), reasoning, include_payloads).await {
                 Ok(events) => break Ok(events),
                 Err(LlmError::RateLimited { retry_after_secs }) => {
                     if rl_attempt > MAX_RETRIES {
@@ -384,8 +445,8 @@ async fn run_stream_cycle<F, Fut>(
             }
         };
 
-        let mut events = match events {
-            Ok(events) => events,
+        let OpenedTurn { mut events, carried_payloads } = match events {
+            Ok(turn) => turn,
             Err(e) => {
                 let _ = resp_tx.send(ProviderResponse::Error(e.to_string()));
                 let _ = resp_tx.send(ProviderResponse::Done);
@@ -400,6 +461,27 @@ async fn run_stream_cycle<F, Fut>(
                 return;
             }
             PumpOutcome::Cancelled => return,
+            PumpOutcome::Terminal(err) => {
+                // ── §8.5 one-shot payload-omitting fallback ───────────────
+                if carried_payloads
+                    && !payload_fallback_spent
+                    && matches!(err, LlmError::Api { .. })
+                {
+                    payload_fallback_spent = true;
+                    include_payloads = false;
+                    warn!(error = %err, "payload-carrying request rejected — retrying once without reasoning payloads");
+                    let _ = resp_tx.send(ProviderResponse::Event(StreamEvent::ProviderStatus {
+                        label: "Stored reasoning rejected — retrying without it (continuity degraded)".into(),
+                    }));
+                    // Discard the failed attempt's uncommitted streaming
+                    // blocks before the re-open, same as a reconnect.
+                    let _ = resp_tx.send(ProviderResponse::Restart);
+                    continue; // → Opening, payloads off
+                }
+                let _ = resp_tx.send(ProviderResponse::Error(err.to_string()));
+                let _ = resp_tx.send(ProviderResponse::Done);
+                return;
+            }
             PumpOutcome::Recoverable(err) => {
                 // ── Reconnecting (restart-clean) ──────────────────────────
                 reconnects += 1;
@@ -553,5 +635,140 @@ mod bind_loop_tests {
         let done_positions: Vec<usize> = out.iter().enumerate().filter(|(_, r)| matches!(r, ProviderResponse::Done)).map(|(i, _)| i).collect();
         assert_eq!(done_positions, vec![out.len() - 1]);
         assert_eq!(error_idx, out.len() - 2, "Error immediately precedes the single Done");
+    }
+}
+
+/// §8.5 payload-omitting fallback: a terminal API error from an attempt that
+/// carried replayed reasoning payloads earns exactly one retry with the
+/// payloads omitted; a payload-free attempt surfaces the error directly.
+#[cfg(test)]
+mod payload_fallback_tests {
+    use super::*;
+    use futures::stream;
+    use std::sync::{Arc, Mutex};
+    use super::super::types::{StopReason, Usage};
+
+    /// Drive `run_http_bind_loop_with_replay` with a single Stream request,
+    /// recording each attempt's `include_reasoning_payloads` knob value.
+    async fn drive_replay(
+        open: impl Fn(bool) -> Result<OpenedTurn, LlmError> + Send + Sync + 'static,
+    ) -> (Vec<ProviderResponse>, Vec<bool>) {
+        let knobs = Arc::new(Mutex::new(Vec::new()));
+        let seen = knobs.clone();
+
+        let (req_tx, req_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (resp_tx, mut resp_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let loop_handle = tokio::spawn(run_http_bind_loop_with_replay(
+            req_rx,
+            resp_tx,
+            move |_b, _m, _t, _r, include| {
+                seen.lock().unwrap().push(include);
+                let turn = open(include);
+                async move { turn }
+            },
+        ));
+
+        req_tx
+            .send(ProviderRequest::Stream {
+                blocks: vec![],
+                model: ModelSelector::Lightweight,
+                tools: vec![],
+                reasoning: None,
+            })
+            .unwrap();
+        drop(req_tx);
+
+        let mut out = Vec::new();
+        while let Some(resp) = resp_rx.recv().await {
+            let done = matches!(resp, ProviderResponse::Done);
+            out.push(resp);
+            if done {
+                break;
+            }
+        }
+        loop_handle.abort();
+        let knobs = knobs.lock().unwrap().clone();
+        (out, knobs)
+    }
+
+    fn api_error_stream() -> EventStream {
+        Box::pin(stream::iter(vec![
+            Ok(StreamEvent::Connected),
+            Ok(StreamEvent::TextDelta { text: "partial".into() }),
+            Err(LlmError::Api { status: 400, message: "reasoning item invalid".into() }),
+        ]))
+    }
+
+    fn clean_stream() -> EventStream {
+        Box::pin(stream::iter(vec![
+            Ok(StreamEvent::Connected),
+            Ok(StreamEvent::TextDelta { text: "degraded but alive".into() }),
+            Ok(StreamEvent::MessageEnd { usage: Usage::default(), stop_reason: StopReason::EndTurn }),
+        ]))
+    }
+
+    /// Terminal Api error on a payload-carrying attempt ⇒ exactly one retry
+    /// with the knob off (+ degraded-continuity status + Restart), and the
+    /// turn succeeds — no Error surfaced.
+    #[tokio::test(start_paused = true)]
+    async fn api_error_on_payload_attempt_retries_once_without_payloads() {
+        let (out, knobs) = drive_replay(|include| {
+            if include {
+                Ok(OpenedTurn { events: api_error_stream(), carried_payloads: true })
+            } else {
+                Ok(OpenedTurn { events: clean_stream(), carried_payloads: false })
+            }
+        })
+        .await;
+
+        assert_eq!(knobs, vec![true, false], "exactly one fallback attempt, payloads off");
+        assert!(
+            out.iter().any(|r| matches!(
+                r,
+                ProviderResponse::Event(StreamEvent::ProviderStatus { label })
+                    if label.contains("continuity degraded")
+            )),
+            "a ProviderStatus notes the degraded continuity"
+        );
+        assert!(
+            out.iter().any(|r| matches!(r, ProviderResponse::Restart)),
+            "the failed attempt's uncommitted blocks are discarded before the re-open"
+        );
+        assert!(!out.iter().any(|r| matches!(r, ProviderResponse::Error(_))), "no Error on success");
+        assert!(matches!(out.last(), Some(ProviderResponse::Done)));
+    }
+
+    /// The fallback attempt failing too ⇒ the error surfaces; the fallback is
+    /// strictly one-shot (two attempts total, never a third).
+    #[tokio::test(start_paused = true)]
+    async fn second_failure_surfaces_error_after_single_fallback() {
+        let (out, knobs) = drive_replay(|include| {
+            Ok(OpenedTurn { events: api_error_stream(), carried_payloads: include })
+        })
+        .await;
+
+        assert_eq!(knobs, vec![true, false], "one-shot: exactly two attempts");
+        let error_idx = out
+            .iter()
+            .position(|r| matches!(r, ProviderResponse::Error(e) if e.contains("reasoning item invalid")))
+            .expect("terminal error surfaced after the failed fallback");
+        assert_eq!(error_idx, out.len() - 2, "Error immediately precedes the single Done");
+        assert!(matches!(out.last(), Some(ProviderResponse::Done)));
+    }
+
+    /// An attempt whose build reported NO payloads gets no fallback — the
+    /// terminal Api error surfaces directly after a single attempt.
+    #[tokio::test(start_paused = true)]
+    async fn no_payload_attempt_surfaces_error_without_retry() {
+        let (out, knobs) = drive_replay(|_include| {
+            Ok(OpenedTurn { events: api_error_stream(), carried_payloads: false })
+        })
+        .await;
+
+        assert_eq!(knobs, vec![true], "no payloads ⇒ no fallback attempt");
+        assert!(out.iter().any(|r| matches!(r, ProviderResponse::Error(_))));
+        assert!(!out.iter().any(|r| matches!(r, ProviderResponse::Restart)));
+        assert!(matches!(out.last(), Some(ProviderResponse::Done)));
     }
 }

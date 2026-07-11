@@ -52,11 +52,19 @@ impl OpenAiResponsesProvider {
     ///   `include: ["reasoning.encrypted_content"]` only for reasoning-capable
     ///   models (slug-map capability non-empty) — the API rejects the reasoning
     ///   object on non-reasoning models, which stay listed and selectable.
-    ///   In Stage 2 the arriving `encrypted_content` is discarded by the parser
-    ///   (§10 stage boundary); sending the include early keeps the request
-    ///   shape stable across stages.
-    fn build_request_body(&self, request: &CompletionRequest, stream: bool) -> ResponsesRequest {
-        let (instructions, input) = convert_input(&request.messages);
+    ///   The arriving `encrypted_content` is captured onto
+    ///   `ThinkingEnd { opaque }` (§8.4 item 3) for the stateless replay.
+    ///
+    /// `include_reasoning_payloads` is the §8.5 knob; the returned bool
+    /// reports whether any stored payload was actually replayed.
+    fn build_request_body(
+        &self,
+        request: &CompletionRequest,
+        stream: bool,
+        include_reasoning_payloads: bool,
+    ) -> (ResponsesRequest, bool) {
+        let (instructions, input, carried_payloads) =
+            convert_input(&request.messages, include_reasoning_payloads);
 
         let tools: Vec<ResponsesTool> = request
             .tools
@@ -71,7 +79,7 @@ impl OpenAiResponsesProvider {
 
         let reasoning_capable = !openai_reasoning_for_slug(&request.model).is_empty();
 
-        ResponsesRequest {
+        let body = ResponsesRequest {
             model: request.model.clone(),
             input,
             instructions,
@@ -85,18 +93,30 @@ impl OpenAiResponsesProvider {
                 effort: request.reasoning.and_then(openai_reasoning_effort),
             }),
             include: reasoning_capable.then(|| vec!["reasoning.encrypted_content"]),
-        }
+        };
+        (body, carried_payloads)
     }
 }
 
 /// Convert neutral messages into the Responses `instructions` string plus the
 /// typed `input` items array (§5.1 mapping table). System content becomes the
-/// top-level `instructions` — never an input item. Reasoning parts render as
-/// the text they carry (Stage-1 parity); native reasoning echo items are
-/// Stage 4 (§8).
-fn convert_input(messages: &[Message]) -> (Option<String>, Vec<InputItem>) {
+/// top-level `instructions` — never an input item.
+///
+/// Reasoning echo (§8.1/§8.3): a reasoning part carrying the
+/// `OpenAiResponses` payload — gated on that exact variant and the §8.5 knob
+/// — replays as a `reasoning` input item preserving the server-assigned id,
+/// the visible summary, the constant-null status, and the encrypted blob
+/// verbatim, placed BEFORE the group's message/function_call items so the
+/// reasoning precedes its required following item. Any other reasoning part
+/// folds into the message text (§7 degradation — foreign variants are
+/// omitted, never adapted).
+fn convert_input(
+    messages: &[Message],
+    include_reasoning_payloads: bool,
+) -> (Option<String>, Vec<InputItem>, bool) {
     let mut instructions: Vec<String> = Vec::new();
     let mut items: Vec<InputItem> = Vec::new();
+    let mut carried_payloads = false;
 
     for msg in messages {
         let role = match msg.role {
@@ -124,18 +144,54 @@ fn convert_input(messages: &[Message]) -> (Option<String>, Vec<InputItem>) {
                 items.push(InputItem::Message { role, content: text.clone() });
             }
             MessageContent::Parts(parts) => {
-                let mut text_parts: Vec<String> = Vec::new();
-                let mut calls: Vec<InputItem> = Vec::new();
-                let mut outputs: Vec<InputItem> = Vec::new();
+                // Emit each item at its ORIGINAL block position — a reasoning
+                // item must be immediately followed by its own required item
+                // (§8.1: "reasoning item provided without its required
+                // following item"), so bucketing-then-concatenating by type
+                // would corrupt a multi-pair turn like [Reasoning, Call,
+                // Reasoning, Call]. Assistant text (plus any folded/degraded
+                // reasoning, §7) buffers into one message flushed at its
+                // position ahead of the next ordering item.
+                let mut pending_text: Vec<String> = Vec::new();
+                macro_rules! flush_text {
+                    () => {
+                        if !pending_text.is_empty() {
+                            items.push(InputItem::Message {
+                                role,
+                                content: pending_text.join("\n"),
+                            });
+                            pending_text.clear();
+                        }
+                    };
+                }
 
                 for part in parts {
                     match part {
-                        ContentPart::Text { text } => text_parts.push(text.clone()),
-                        // Stage-1 parity: reasoning renders as the text it
-                        // carries, exactly like the chat base (§7).
-                        ContentPart::Reasoning { text, .. } => text_parts.push(text.clone()),
+                        ContentPart::Text { text } => pending_text.push(text.clone()),
+                        ContentPart::Reasoning { text, opaque } => match opaque {
+                            Some(OpaquePayload::OpenAiResponses { item_id, encrypted_content })
+                                if include_reasoning_payloads =>
+                            {
+                                flush_text!();
+                                carried_payloads = true;
+                                items.push(InputItem::Reasoning {
+                                    id: item_id.clone(),
+                                    summary: vec![ReasoningSummaryText {
+                                        r#type: "summary_text",
+                                        text: text.clone(),
+                                    }],
+                                    // Constant null per §5.3 — never stored.
+                                    status: None,
+                                    encrypted_content: encrypted_content.clone(),
+                                });
+                            }
+                            // Absent, foreign-variant, or knob-suppressed
+                            // payload: fold the text (§7), omit the blob.
+                            _ => pending_text.push(text.clone()),
+                        },
                         ContentPart::ToolUse { id, name, input } => {
-                            calls.push(InputItem::FunctionCall {
+                            flush_text!();
+                            items.push(InputItem::FunctionCall {
                                 call_id: id.clone(),
                                 name: name.clone(),
                                 arguments: serde_json::to_string(input).unwrap_or_default(),
@@ -145,7 +201,8 @@ fn convert_input(messages: &[Message]) -> (Option<String>, Vec<InputItem>) {
                         // error text — render_group already folds tool_error
                         // into ToolResult, mirroring every renderer.
                         ContentPart::ToolResult { tool_use_id, content } => {
-                            outputs.push(InputItem::FunctionCallOutput {
+                            flush_text!();
+                            items.push(InputItem::FunctionCallOutput {
                                 call_id: tool_use_id.clone(),
                                 output: content.clone(),
                             });
@@ -153,22 +210,31 @@ fn convert_input(messages: &[Message]) -> (Option<String>, Vec<InputItem>) {
                     }
                 }
 
-                if !text_parts.is_empty() {
-                    items.push(InputItem::Message { role, content: text_parts.join("\n") });
-                }
-                items.extend(calls);
-                items.extend(outputs);
+                flush_text!();
             }
         }
     }
 
     let instructions =
         if instructions.is_empty() { None } else { Some(instructions.join("\n\n")) };
-    (instructions, items)
+    (instructions, items, carried_payloads)
 }
 
 impl LlmProvider for OpenAiResponsesProvider {
     async fn stream(&self, request: CompletionRequest) -> Result<EventStream, LlmError> {
+        Ok(self.open_turn(request, true).await?.events)
+    }
+}
+
+impl OpenAiResponsesProvider {
+    /// Open one streaming turn. `include_reasoning_payloads` is the §8.5
+    /// knob; the returned [`provider_module::OpenedTurn`] reports whether the
+    /// built request actually carried replayed payloads.
+    pub(super) async fn open_turn(
+        &self,
+        request: CompletionRequest,
+        include_reasoning_payloads: bool,
+    ) -> Result<provider_module::OpenedTurn, LlmError> {
         info!(
             model = %request.model,
             messages = request.messages.len(),
@@ -176,7 +242,8 @@ impl LlmProvider for OpenAiResponsesProvider {
         );
         debug!(body = ?serde_json::to_string(&request.messages), "request messages");
 
-        let body = self.build_request_body(&request, true);
+        let (body, carried_payloads) =
+            self.build_request_body(&request, true, include_reasoning_payloads);
         let client = self.client.clone();
         let api_key = self.api_key.clone();
         let endpoint = self.endpoint();
@@ -257,7 +324,10 @@ impl LlmProvider for OpenAiResponsesProvider {
             },
         );
 
-        Ok(Box::pin(lazy))
+        Ok(provider_module::OpenedTurn {
+            events: Box::pin(lazy),
+            carried_payloads,
+        })
     }
 }
 
@@ -306,6 +376,9 @@ struct DeferredReasoning {
     /// The item's `output_item.done` arrived while another item was open; the
     /// full run is flushed once the open slot frees.
     done: bool,
+    /// The continuity payload captured from the item's `output_item.done`
+    /// (§8.4 item 3), attached to the buffered run's ThinkingEnd on flush.
+    opaque: Option<OpaquePayload>,
 }
 
 /// `response.status` is a six-value enum `[proven]`; the terminal handler
@@ -408,12 +481,10 @@ fn parse_responses_event(
                     finalize_function_call(state, item);
                     vec![]
                 }
-                // Stage boundary (§10): the reasoning item's encrypted_content
-                // is deliberately DISCARDED here — ThinkingEnd { opaque }
-                // capture is the Stage-4 extension; the trigger is the same.
-                Some("reasoning") => {
-                    reasoning_done(state, item["id"].as_str().unwrap_or_default())
-                }
+                // The reasoning item's `done` is the only event carrying the
+                // completed item's `encrypted_content` + id (§5.2) — the
+                // ThinkingEnd { opaque } capture point (§8.4 item 3).
+                Some("reasoning") => reasoning_done(state, item),
                 _ => vec![],
             }
         }
@@ -520,6 +591,7 @@ fn defer_reasoning(state: &mut ResponsesSseState, item_id: &str, text: &str) {
             item_id: item_id.to_string(),
             deltas: vec![text.to_string()],
             done: false,
+            opaque: None,
         }),
     }
 }
@@ -531,20 +603,30 @@ fn take_deferred(state: &mut ResponsesSseState, item_id: &str) -> Vec<String> {
     }
 }
 
-/// The reasoning item's `output_item.done` triggers `ThinkingEnd` (§5.2). If
-/// the item holds the open slot, close it and flush any deferred items whose
-/// lifecycles completed in the meantime. Otherwise mark it closed in the
-/// deferred buffer so its run flushes contiguously later — this also lets a
-/// delta that races in after its own `done` (§5.2/O-3) still append to the
+/// The reasoning item's `output_item.done` triggers `ThinkingEnd` (§5.2) and
+/// is the capture point for the item's continuity payload: the
+/// server-assigned id plus `encrypted_content`, when present (§8.4 item 3).
+/// If the item holds the open slot, close it and flush any deferred items
+/// whose lifecycles completed in the meantime. Otherwise mark it closed in
+/// the deferred buffer so its run flushes contiguously later — this also lets
+/// a delta that races in after its own `done` (§5.2/O-3) still append to the
 /// item instead of reopening a spurious new block.
 fn reasoning_done(
     state: &mut ResponsesSseState,
-    item_id: &str,
+    item: &Value,
 ) -> Vec<Result<StreamEvent, LlmError>> {
+    let item_id = item["id"].as_str().unwrap_or_default();
+    let opaque = item["encrypted_content"].as_str().map(|encrypted_content| {
+        OpaquePayload::OpenAiResponses {
+            item_id: item_id.to_string(),
+            encrypted_content: encrypted_content.to_string(),
+        }
+    });
+
     match state.open_reasoning.as_deref() {
         Some(open) if open == item_id => {
             state.open_reasoning = None;
-            let mut events = vec![Ok(StreamEvent::ThinkingEnd)];
+            let mut events = vec![Ok(StreamEvent::ThinkingEnd { opaque })];
             events.extend(flush_completed_deferred(state));
             events
         }
@@ -559,11 +641,15 @@ fn reasoning_done(
         // `ThinkingEnd` with no open thinking block.
         _ => {
             match state.deferred_reasoning.iter_mut().find(|d| d.item_id == item_id) {
-                Some(entry) => entry.done = true,
+                Some(entry) => {
+                    entry.done = true;
+                    entry.opaque = opaque;
+                }
                 None => state.deferred_reasoning.push(DeferredReasoning {
                     item_id: item_id.to_string(),
                     deltas: vec![],
                     done: true,
+                    opaque,
                 }),
             }
             vec![]
@@ -572,7 +658,8 @@ fn reasoning_done(
 }
 
 /// Drain deferred reasoning items whose `output_item.done` already arrived,
-/// each as a contiguous `ThinkingDelta… → ThinkingEnd` run.
+/// each as a contiguous `ThinkingDelta… → ThinkingEnd` run carrying its
+/// captured payload.
 fn flush_completed_deferred(state: &mut ResponsesSseState) -> Vec<Result<StreamEvent, LlmError>> {
     let mut events = vec![];
     while let Some(idx) = state.deferred_reasoning.iter().position(|d| d.done) {
@@ -580,24 +667,25 @@ fn flush_completed_deferred(state: &mut ResponsesSseState) -> Vec<Result<StreamE
         for text in entry.deltas {
             events.push(Ok(StreamEvent::ThinkingDelta { text }));
         }
-        events.push(Ok(StreamEvent::ThinkingEnd));
+        events.push(Ok(StreamEvent::ThinkingEnd { opaque: entry.opaque }));
     }
     events
 }
 
 /// Close whatever reasoning is still in flight before the terminal event:
-/// the open item ends, and every deferred item (done or not) flushes as a
-/// contiguous run so no streamed reasoning is lost.
+/// the open item ends (no `done` was seen, so it has no payload), and every
+/// deferred item flushes as a contiguous run with whatever payload its `done`
+/// captured — no streamed reasoning is lost.
 fn flush_all_reasoning(state: &mut ResponsesSseState) -> Vec<Result<StreamEvent, LlmError>> {
     let mut events = vec![];
     if state.open_reasoning.take().is_some() {
-        events.push(Ok(StreamEvent::ThinkingEnd));
+        events.push(Ok(StreamEvent::ThinkingEnd { opaque: None }));
     }
     for entry in state.deferred_reasoning.drain(..) {
         for text in entry.deltas {
             events.push(Ok(StreamEvent::ThinkingDelta { text }));
         }
-        events.push(Ok(StreamEvent::ThinkingEnd));
+        events.push(Ok(StreamEvent::ThinkingEnd { opaque: entry.opaque }));
     }
     events
 }
@@ -733,6 +821,23 @@ enum InputItem {
     Message { role: &'static str, content: String },
     FunctionCall { call_id: String, name: String, arguments: String },
     FunctionCallOutput { call_id: String, output: String },
+    /// The replayed reasoning item (§5.3/§8.3): the server-assigned id, the
+    /// visible summary, the constant-null `status` (hardcoded, never stored),
+    /// and the encrypted continuity blob — all verbatim, per the
+    /// replay-all-items-since-last-user-message requirement (§8.1).
+    Reasoning {
+        id: String,
+        summary: Vec<ReasoningSummaryText>,
+        status: Option<String>,
+        encrypted_content: String,
+    },
+}
+
+/// One `summary` entry of a replayed reasoning item (§5.3).
+#[derive(Serialize)]
+struct ReasoningSummaryText {
+    r#type: &'static str,
+    text: String,
 }
 
 /// Responses function tools are flat — no Chat-style `function` nesting.
@@ -891,10 +996,10 @@ impl ProviderModule for OpenAiModule {
         let api_key = config["api_key"].as_str().unwrap_or("").to_string();
         let base_url = config["base_url"].as_str().map(String::from);
 
-        tokio::spawn(provider_module::run_http_bind_loop(
+        tokio::spawn(provider_module::run_http_bind_loop_with_replay(
             req_rx,
             resp_tx,
-            move |blocks, selector, tools, reasoning| {
+            move |blocks, selector, tools, reasoning, include_reasoning_payloads| {
                 let model = match selector {
                     super::types::ModelSelector::Specific(m) => m,
                     // TODO: get the correct model dynamically
@@ -910,7 +1015,7 @@ impl ProviderModule for OpenAiModule {
                     stream: true,
                     reasoning,
                 };
-                async move { provider.stream(request).await }
+                async move { provider.open_turn(request, include_reasoning_payloads).await }
             },
         ));
 
@@ -1042,7 +1147,8 @@ mod request_builder_goldens {
             stream: true,
             reasoning,
         };
-        serde_json::to_value(provider.build_request_body(&request, true)).expect("body serializes")
+        serde_json::to_value(provider.build_request_body(&request, true, true).0)
+            .expect("body serializes")
     }
 
     /// A thinking + text + tool turn against a reasoning-capable model: system
@@ -1279,9 +1385,9 @@ mod parser_fixtures {
     }
 
     /// A reasoning-item turn: summary deltas stream live as ThinkingDelta;
-    /// the item's `output_item.done` — correlated by item id — emits the unit
-    /// ThinkingEnd and its `encrypted_content` is discarded (Stage-2 boundary).
-    /// No ThinkingStart is ever emitted.
+    /// the item's `output_item.done` — correlated by item id — emits the
+    /// ThinkingEnd CARRYING the item's `encrypted_content` + id as the
+    /// continuity payload (§8.4 item 3). No ThinkingStart is ever emitted.
     #[test]
     fn reasoning_item_turn_correlates_deltas_with_item_done() {
         let out = drive(vec![
@@ -1292,7 +1398,7 @@ mod parser_fixtures {
                 "type": "reasoning", "id": "rs_1",
                 "summary": [{ "type": "summary_text", "text": "weighing options" }],
                 "status": null,
-                "encrypted_content": "gAAAA-discarded-in-stage-2"
+                "encrypted_content": "gAAAA-encrypted-blob"
             } }),
             json!({ "type": "response.output_text.delta", "item_id": "msg_1", "delta": "answer" }),
             completed(json!({ "input_tokens": 3, "output_tokens": 7,
@@ -1302,7 +1408,11 @@ mod parser_fixtures {
 
         assert!(matches!(&out[0], StreamEvent::ThinkingDelta { text } if text == "weighing "));
         assert!(matches!(&out[1], StreamEvent::ThinkingDelta { text } if text == "options"));
-        assert!(matches!(&out[2], StreamEvent::ThinkingEnd));
+        assert!(matches!(
+            &out[2],
+            StreamEvent::ThinkingEnd { opaque: Some(OpaquePayload::OpenAiResponses { item_id, encrypted_content }) }
+                if item_id == "rs_1" && encrypted_content == "gAAAA-encrypted-blob"
+        ));
         assert!(matches!(&out[3], StreamEvent::TextDelta { text } if text == "answer"));
         match &out[4] {
             StreamEvent::MessageEnd { usage, stop_reason } => {
@@ -1386,10 +1496,10 @@ mod parser_fixtures {
         // rs_1's ThinkingEnd (its own done arrived while rs_1 was open).
         assert!(matches!(&out[0], StreamEvent::ThinkingDelta { text } if text == "first "));
         assert!(matches!(&out[1], StreamEvent::ThinkingDelta { text } if text == "item"));
-        assert!(matches!(&out[2], StreamEvent::ThinkingEnd));
+        assert!(matches!(&out[2], StreamEvent::ThinkingEnd { .. }));
         assert!(matches!(&out[3], StreamEvent::ThinkingDelta { text } if text == "second "));
         assert!(matches!(&out[4], StreamEvent::ThinkingDelta { text } if text == "item"));
-        assert!(matches!(&out[5], StreamEvent::ThinkingEnd));
+        assert!(matches!(&out[5], StreamEvent::ThinkingEnd { .. }));
         assert!(matches!(&out[6], StreamEvent::MessageEnd { .. }));
         assert_eq!(out.len(), 7);
     }
@@ -1409,10 +1519,10 @@ mod parser_fixtures {
         let out: Vec<StreamEvent> = out.into_iter().map(|r| r.unwrap()).collect();
         // Exactly one contiguous run for the single logical item — no reopen.
         assert!(matches!(&out[0], StreamEvent::ThinkingDelta { text } if text == "late thought"));
-        assert!(matches!(&out[1], StreamEvent::ThinkingEnd));
+        assert!(matches!(&out[1], StreamEvent::ThinkingEnd { .. }));
         assert!(matches!(&out[2], StreamEvent::MessageEnd { .. }));
         assert_eq!(
-            out.iter().filter(|e| matches!(e, StreamEvent::ThinkingEnd)).count(),
+            out.iter().filter(|e| matches!(e, StreamEvent::ThinkingEnd { .. })).count(),
             1,
             "one ThinkingEnd — the late delta did not split off a second block"
         );
@@ -1452,8 +1562,56 @@ mod parser_fixtures {
         ]);
         let out: Vec<StreamEvent> = out.into_iter().map(|r| r.unwrap()).collect();
         assert!(matches!(&out[0], StreamEvent::ThinkingDelta { text } if text == "dangling"));
-        assert!(matches!(&out[1], StreamEvent::ThinkingEnd));
+        assert!(matches!(&out[1], StreamEvent::ThinkingEnd { opaque: None }));
         assert!(matches!(&out[2], StreamEvent::MessageEnd { .. }));
+    }
+
+    /// A reasoning item whose `done` carries no `encrypted_content` (include
+    /// not honored / non-reasoning tier) finalizes with NO payload — never a
+    /// fabricated blob.
+    #[test]
+    fn reasoning_item_without_encrypted_content_ends_with_no_payload() {
+        let out = drive(vec![
+            json!({ "type": "response.reasoning_summary_text.delta", "item_id": "rs_1", "delta": "thought" }),
+            json!({ "type": "response.output_item.done", "item": {
+                "type": "reasoning", "id": "rs_1",
+                "summary": [{ "type": "summary_text", "text": "thought" }],
+                "status": null
+            } }),
+            completed(json!({ "input_tokens": 1, "output_tokens": 2 })),
+        ]);
+        let out: Vec<StreamEvent> = out.into_iter().map(|r| r.unwrap()).collect();
+        assert!(matches!(&out[1], StreamEvent::ThinkingEnd { opaque: None }));
+    }
+
+    /// A deferred reasoning item (its `done` fired while another item held
+    /// the slot) keeps its captured payload through the buffer: the flushed
+    /// run's ThinkingEnd carries it.
+    #[test]
+    fn deferred_reasoning_item_keeps_its_payload_through_the_buffer() {
+        let out = drive(vec![
+            json!({ "type": "response.reasoning_summary_text.delta", "item_id": "rs_1", "delta": "first" }),
+            json!({ "type": "response.reasoning_summary_text.delta", "item_id": "rs_2", "delta": "second" }),
+            json!({ "type": "response.output_item.done", "item": {
+                "type": "reasoning", "id": "rs_2", "encrypted_content": "blob-2" } }),
+            json!({ "type": "response.output_item.done", "item": {
+                "type": "reasoning", "id": "rs_1", "encrypted_content": "blob-1" } }),
+            completed(json!({ "input_tokens": 1, "output_tokens": 2 })),
+        ]);
+        let out: Vec<StreamEvent> = out.into_iter().map(|r| r.unwrap()).collect();
+
+        // rs_1 closes live with blob-1; rs_2's buffered run flushes with blob-2.
+        assert!(matches!(
+            &out[1],
+            StreamEvent::ThinkingEnd { opaque: Some(OpaquePayload::OpenAiResponses { item_id, encrypted_content }) }
+                if item_id == "rs_1" && encrypted_content == "blob-1"
+        ));
+        assert!(matches!(&out[2], StreamEvent::ThinkingDelta { text } if text == "second"));
+        assert!(matches!(
+            &out[3],
+            StreamEvent::ThinkingEnd { opaque: Some(OpaquePayload::OpenAiResponses { item_id, encrypted_content }) }
+                if item_id == "rs_2" && encrypted_content == "blob-2"
+        ));
     }
 
     /// `response.status` is a six-value enum: non-terminal statuses riding a
@@ -1478,6 +1636,154 @@ mod parser_fixtures {
             matches!(&out[0], Err(LlmError::Api { message, .. }) if message.contains("cancelled")),
             "terminal cancelled is an error"
         );
+    }
+}
+
+/// §8.3 OpenAI Responses replay: a stored `OpenAiResponses` payload renders
+/// as a verbatim `reasoning` input item — id preserved, summary from the
+/// stored text, constant-null status, encrypted blob intact — placed before
+/// its function_call, gated on the variant and the §8.5 knob.
+#[cfg(test)]
+mod reasoning_echo_replay_tests {
+    use super::*;
+    use crate::chat::{Block, Role as ChatRole};
+
+    fn blocks_with_payload(payload: &OpaquePayload) -> Vec<Block> {
+        let mut thinking = serde_json::Map::new();
+        thinking.insert("content".into(), Value::String("weighing options".into()));
+        thinking.insert("opaque".into(), serde_json::to_value(payload).unwrap());
+        let mut tool_call = serde_json::Map::new();
+        for (k, v) in [("tool_call_id", "call_1"), ("name", "search"), ("input", "{}")] {
+            tool_call.insert(k.into(), Value::String(v.into()));
+        }
+        let mut tool_result = serde_json::Map::new();
+        for (k, v) in [("tool_call_id", "call_1"), ("content", "result data")] {
+            tool_result.insert(k.into(), Value::String(v.into()));
+        }
+        vec![
+            Block { id: 1, role: Some(ChatRole::Assistant), block_type: "thinking".into(), created_at: String::new(), fields: thinking },
+            Block { id: 2, role: Some(ChatRole::Assistant), block_type: "tool_call".into(), created_at: String::new(), fields: tool_call },
+            Block { id: 3, role: Some(ChatRole::Assistant), block_type: "tool_result".into(), created_at: String::new(), fields: tool_result },
+        ]
+    }
+
+    fn input_for(payload: &OpaquePayload, include: bool) -> (Value, bool) {
+        let messages = super::super::render::blocks_to_messages(&blocks_with_payload(payload));
+        let (_, items, carried) = convert_input(&messages, include);
+        (serde_json::to_value(&items).expect("items serialize"), carried)
+    }
+
+    fn openai_payload() -> OpaquePayload {
+        OpaquePayload::OpenAiResponses {
+            item_id: "rs_abc".into(),
+            encrypted_content: "gAAAA-blob".into(),
+        }
+    }
+
+    /// Golden (§5.3/§8.3): the verbatim reasoning item, id included, PRECEDES
+    /// its function_call — dropping or reordering it is the documented
+    /// "reasoning item provided without its required following item" failure.
+    #[test]
+    fn openai_payload_replays_verbatim_reasoning_item_before_its_call() {
+        let (items, carried) = input_for(&openai_payload(), true);
+        assert!(carried, "the build reports the replayed payload (§8.5)");
+
+        let expected = serde_json::json!([
+            {
+                "type": "reasoning",
+                "id": "rs_abc",
+                "summary": [{ "type": "summary_text", "text": "weighing options" }],
+                "status": null,
+                "encrypted_content": "gAAAA-blob"
+            },
+            { "type": "function_call", "call_id": "call_1", "name": "search", "arguments": "{}" },
+            { "type": "function_call_output", "call_id": "call_1", "output": "result data" }
+        ]);
+        assert_eq!(items, expected);
+    }
+
+    /// §8.1/§8.3 verbatim ordering: two reasoning+function_call pairs in ONE
+    /// contiguous assistant group must replay in their exact interleaved block
+    /// order — [ReasoningA, CallA, ReasoningB, CallB] — never regrouped by type
+    /// to [ReasoningA, ReasoningB, CallA, CallB], which strands each reasoning
+    /// item from its required following item and 400s the Responses API.
+    #[test]
+    fn multi_pair_turn_preserves_interleaved_item_order() {
+        let block = |id: i64, block_type: &str, pairs: &[(&str, &str)]| {
+            let mut fields = serde_json::Map::new();
+            for (k, v) in pairs {
+                fields.insert((*k).into(), Value::String((*v).into()));
+            }
+            Block {
+                id,
+                role: Some(ChatRole::Assistant),
+                block_type: block_type.into(),
+                created_at: String::new(),
+                fields,
+            }
+        };
+        let reasoning = |id: i64, item: &str, text: &str, blob: &str| {
+            let mut fields = serde_json::Map::new();
+            fields.insert("content".into(), Value::String(text.into()));
+            fields.insert(
+                "opaque".into(),
+                serde_json::to_value(OpaquePayload::OpenAiResponses {
+                    item_id: item.into(),
+                    encrypted_content: blob.into(),
+                })
+                .unwrap(),
+            );
+            Block {
+                id,
+                role: Some(ChatRole::Assistant),
+                block_type: "thinking".into(),
+                created_at: String::new(),
+                fields,
+            }
+        };
+        let blocks = vec![
+            reasoning(1, "rs_a", "step one", "blob-a"),
+            block(2, "tool_call", &[("tool_call_id", "call_a"), ("name", "search"), ("input", "{}")]),
+            reasoning(3, "rs_b", "step two", "blob-b"),
+            block(4, "tool_call", &[("tool_call_id", "call_b"), ("name", "fetch"), ("input", "{}")]),
+        ];
+        let messages = super::super::render::blocks_to_messages(&blocks);
+        let (_, items, carried) = convert_input(&messages, true);
+        let items = serde_json::to_value(&items).unwrap();
+        assert!(carried);
+
+        let expected = serde_json::json!([
+            { "type": "reasoning", "id": "rs_a", "summary": [{ "type": "summary_text", "text": "step one" }], "status": null, "encrypted_content": "blob-a" },
+            { "type": "function_call", "call_id": "call_a", "name": "search", "arguments": "{}" },
+            { "type": "reasoning", "id": "rs_b", "summary": [{ "type": "summary_text", "text": "step two" }], "status": null, "encrypted_content": "blob-b" },
+            { "type": "function_call", "call_id": "call_b", "name": "fetch", "arguments": "{}" }
+        ]);
+        assert_eq!(items, expected);
+    }
+
+    /// §8.3 variant gate: a foreign-variant payload (Anthropic) on the
+    /// Responses renderer is OMITTED — the reasoning text folds into a plain
+    /// message, no reasoning item, no adapted blob.
+    #[test]
+    fn foreign_variant_payload_is_omitted() {
+        let payload = OpaquePayload::Anthropic { signature: "FOREIGN-SIG".into() };
+        let (items, carried) = input_for(&payload, true);
+        assert!(!carried);
+        assert_eq!(items[0]["type"], "message");
+        assert_eq!(items[0]["content"], "weighing options");
+        assert!(!items.to_string().contains("FOREIGN-SIG"));
+        assert!(!items.to_string().contains("\"reasoning\""));
+    }
+
+    /// The §8.5 knob: payloads suppressed ⇒ text-only degradation, and the
+    /// build reports no payloads.
+    #[test]
+    fn knob_off_folds_reasoning_to_message_text() {
+        let (items, carried) = input_for(&openai_payload(), false);
+        assert!(!carried);
+        assert_eq!(items[0]["type"], "message");
+        assert_eq!(items[0]["content"], "weighing options");
+        assert!(!items.to_string().contains("gAAAA-blob"));
     }
 }
 

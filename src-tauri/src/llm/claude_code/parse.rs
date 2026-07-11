@@ -162,7 +162,8 @@ impl NdjsonParser {
                 self.active_block = ActiveBlock::None;
                 match prev {
                     ActiveBlock::ToolUse => vec![],
-                    ActiveBlock::Thinking => vec![Ok(StreamEvent::ThinkingEnd)],
+                    // Claude Code is not an echo vendor (§8.1) — no payload.
+                    ActiveBlock::Thinking => vec![Ok(StreamEvent::ThinkingEnd { opaque: None })],
                     _ => vec![],
                 }
             }

@@ -102,10 +102,10 @@ fn render_group(blocks: &[Block]) -> MessageContent {
                 })
             }
             // Reasoning is a first-class neutral part (§7), never stringified.
-            // Stage 1 carries no continuity payload — `opaque` is None.
+            // The stored continuity payload (§8.4 read-back) rides along.
             "thinking" | "streaming_thinking" => Some(ContentPart::Reasoning {
                 text: str_field(block, "content").to_string(),
-                opaque: None,
+                opaque: super::render::block_opaque_payload(block),
             }),
             "status" | "streaming" | "streaming_tool_call" => None,
             "quote" => Some(ContentPart::Text {
@@ -150,8 +150,16 @@ impl AnthropicProvider {
         }
     }
 
-    fn build_request_body(&self, request: &CompletionRequest, stream: bool) -> WireRequest {
-        let (system, messages) = self.convert_messages(&request.messages);
+    /// Build the wire request. `include_reasoning_payloads` is the §8.5 knob;
+    /// the returned bool reports whether any stored payload was replayed.
+    fn build_request_body(
+        &self,
+        request: &CompletionRequest,
+        stream: bool,
+        include_reasoning_payloads: bool,
+    ) -> (WireRequest, bool) {
+        let (system, messages, carried_payloads) =
+            self.convert_messages(&request.messages, include_reasoning_payloads);
 
         let tools: Vec<WireTool> = request
             .tools
@@ -174,7 +182,7 @@ impl AnthropicProvider {
             None => (None, None),
         };
 
-        WireRequest {
+        let body = WireRequest {
             model: request.model.clone(),
             max_tokens: request.max_tokens.unwrap_or(32768),
             system,
@@ -184,12 +192,18 @@ impl AnthropicProvider {
             stream,
             thinking,
             effort,
-        }
+        };
+        (body, carried_payloads)
     }
 
-    fn convert_messages(&self, messages: &[Message]) -> (Option<String>, Vec<WireMessage>) {
+    fn convert_messages(
+        &self,
+        messages: &[Message],
+        include_reasoning_payloads: bool,
+    ) -> (Option<String>, Vec<WireMessage>, bool) {
         let mut system = None;
         let mut wire_messages = Vec::new();
+        let mut carried_payloads = false;
 
         for msg in messages {
             if msg.role == Role::System {
@@ -209,9 +223,14 @@ impl AnthropicProvider {
                 MessageContent::Text(text) => {
                     WireContent::Array(vec![WireContentBlock::Text { text: text.clone() }])
                 }
-                MessageContent::Parts(parts) => {
-                    WireContent::Array(parts.iter().map(|p| p.into()).collect())
-                }
+                MessageContent::Parts(parts) => WireContent::Array(
+                    parts
+                        .iter()
+                        .map(|p| {
+                            wire_content_block(p, include_reasoning_payloads, &mut carried_payloads)
+                        })
+                        .collect(),
+                ),
             };
 
             wire_messages.push(WireMessage {
@@ -220,9 +239,46 @@ impl AnthropicProvider {
             });
         }
 
-        (system, wire_messages)
+        (system, wire_messages, carried_payloads)
     }
 
+}
+
+/// Route one neutral part into its Anthropic wire block. §8.3 gate: reasoning
+/// replays natively — `{type:"thinking", thinking, signature}` — only for the
+/// Anthropic payload variant while the §8.5 knob admits payloads; a foreign
+/// variant or absent payload is OMITTED (the text renders as the plain text
+/// block it always was — never adapted).
+fn wire_content_block(
+    part: &ContentPart,
+    include_reasoning_payloads: bool,
+    carried_payloads: &mut bool,
+) -> WireContentBlock {
+    match part {
+        ContentPart::Text { text } => WireContentBlock::Text { text: text.clone() },
+        ContentPart::Reasoning { text, opaque } => match opaque {
+            Some(OpaquePayload::Anthropic { signature }) if include_reasoning_payloads => {
+                *carried_payloads = true;
+                WireContentBlock::Thinking {
+                    thinking: text.clone(),
+                    signature: signature.clone(),
+                }
+            }
+            _ => WireContentBlock::Text { text: text.clone() },
+        },
+        ContentPart::ToolUse { id, name, input } => WireContentBlock::ToolUse {
+            id: id.clone(),
+            name: name.clone(),
+            input: input.clone(),
+        },
+        ContentPart::ToolResult {
+            tool_use_id,
+            content,
+        } => WireContentBlock::ToolResult {
+            tool_use_id: tool_use_id.clone(),
+            content: content.clone(),
+        },
+    }
 }
 
 impl AnthropicProvider {
@@ -335,6 +391,19 @@ impl LlmProvider for AnthropicProvider {
         &self,
         request: CompletionRequest,
     ) -> Result<EventStream, LlmError> {
+        Ok(self.open_turn(request, true).await?.events)
+    }
+}
+
+impl AnthropicProvider {
+    /// Open one streaming turn. `include_reasoning_payloads` is the §8.5
+    /// knob; the returned [`provider_module::OpenedTurn`] reports whether the
+    /// built request actually carried replayed payloads.
+    pub(super) async fn open_turn(
+        &self,
+        request: CompletionRequest,
+        include_reasoning_payloads: bool,
+    ) -> Result<provider_module::OpenedTurn, LlmError> {
         let msg_count = request.messages.len();
         info!(
             model = %request.model,
@@ -343,7 +412,8 @@ impl LlmProvider for AnthropicProvider {
         );
         debug!(body = ?serde_json::to_string(&request.messages), "request messages");
 
-        let body = self.build_request_body(&request, true);
+        let (body, carried_payloads) =
+            self.build_request_body(&request, true, include_reasoning_payloads);
         let client = self.client.clone();
         let api_key = self.api_key.clone();
         let url = format!("{}/v1/messages", self.base_url);
@@ -398,15 +468,14 @@ impl LlmProvider for AnthropicProvider {
                         }
 
                         info!("anthropic stream connected");
-                        
-                        // Buffer for tool events - they're emitted after MessageEnd
-                        let tool_buffer: Vec<StreamEvent> = Vec::new();
-                        
+
+                        let state = AnthropicSseState::default();
+
                         let sse = response.bytes_stream().eventsource()
-                            .scan(tool_buffer, |buffer, result| {
+                            .scan(state, |state, result| {
                                 let events: Vec<Result<StreamEvent, LlmError>> = match result {
                                     Ok(event) => {
-                                        parse_sse_event(&event.data, buffer)
+                                        parse_sse_event(&event.data, state)
                                     }
                                     Err(e) => {
                                         warn!("SSE stream error: {e}");
@@ -428,11 +497,26 @@ impl LlmProvider for AnthropicProvider {
             },
         );
 
-        Ok(Box::pin(lazy))
+        Ok(provider_module::OpenedTurn {
+            events: Box::pin(lazy),
+            carried_payloads,
+        })
     }
 }
 
-fn parse_sse_event(data: &str, tool_buffer: &mut Vec<StreamEvent>) -> Vec<Result<StreamEvent, LlmError>> {
+/// Cross-event SSE state: tool events buffered until MessageEnd (existing
+/// behavior), plus the open `thinking` content block's accumulated signature
+/// (§8.1 — the signature IS the Anthropic continuity payload, streamed in
+/// `signature_delta` fragments and captured onto the closing ThinkingEnd).
+#[derive(Default)]
+struct AnthropicSseState {
+    tool_buffer: Vec<StreamEvent>,
+    /// `Some` while a `thinking` content block is open; the accumulated
+    /// signature (possibly empty — not every stream signs).
+    thinking: Option<String>,
+}
+
+fn parse_sse_event(data: &str, state: &mut AnthropicSseState) -> Vec<Result<StreamEvent, LlmError>> {
     let value: Value = match serde_json::from_str(data) {
         Ok(v) => v,
         Err(e) => return vec![Err(LlmError::Json(e))],
@@ -454,25 +538,56 @@ fn parse_sse_event(data: &str, tool_buffer: &mut Vec<StreamEvent>) -> Vec<Result
                     let text = value["delta"]["text"].as_str().unwrap_or("").to_string();
                     vec![Ok(StreamEvent::TextDelta { text })]
                 }
+                // Thinking streams live; the block itself is created lazily by
+                // ingestion on the first ThinkingDelta (no ThinkingStart —
+                // the chat-base pattern, §5.2). Opening the state defensively
+                // here also covers a delta without its content_block_start.
+                "thinking_delta" => {
+                    state.thinking.get_or_insert_with(String::new);
+                    let text = value["delta"]["thinking"].as_str().unwrap_or("").to_string();
+                    vec![Ok(StreamEvent::ThinkingDelta { text })]
+                }
+                // The signature arrives in fragments alongside/after the
+                // thinking text; accumulate until content_block_stop.
+                "signature_delta" => {
+                    let fragment = value["delta"]["signature"].as_str().unwrap_or("");
+                    state.thinking.get_or_insert_with(String::new).push_str(fragment);
+                    vec![]
+                }
                 "input_json_delta" => {
                     let json = value["delta"]["partial_json"].as_str().unwrap_or("").to_string();
-                    tool_buffer.push(StreamEvent::ToolUseInputDelta { json });
+                    state.tool_buffer.push(StreamEvent::ToolUseInputDelta { json });
                     vec![]
                 }
                 _ => vec![],
             }
         }
         "content_block_start" => {
-            let block_type = value["content_block"]["type"].as_str().unwrap_or("");
-            if block_type == "tool_use" {
-                let id = value["content_block"]["id"].as_str().unwrap_or("").to_string();
-                let name = value["content_block"]["name"].as_str().unwrap_or("").to_string();
-                tool_buffer.push(StreamEvent::ToolUseStart { id, name });
+            match value["content_block"]["type"].as_str().unwrap_or("") {
+                "tool_use" => {
+                    let id = value["content_block"]["id"].as_str().unwrap_or("").to_string();
+                    let name = value["content_block"]["name"].as_str().unwrap_or("").to_string();
+                    state.tool_buffer.push(StreamEvent::ToolUseStart { id, name });
+                }
+                "thinking" => {
+                    state.thinking = Some(String::new());
+                }
+                _ => {}
             }
             vec![]
         }
         "content_block_stop" => {
-            tool_buffer.push(StreamEvent::ToolUseEnd);
+            // Anthropic streams content blocks sequentially, so an open
+            // thinking state means this stop closes THE thinking block: emit
+            // ThinkingEnd live (ingestion finalizes on it — buffering past
+            // MessageEnd would orphan the block) carrying the accumulated
+            // signature as the continuity payload (§8.4 item 3).
+            if let Some(signature) = state.thinking.take() {
+                let opaque =
+                    (!signature.is_empty()).then(|| OpaquePayload::Anthropic { signature });
+                return vec![Ok(StreamEvent::ThinkingEnd { opaque })];
+            }
+            state.tool_buffer.push(StreamEvent::ToolUseEnd);
             vec![]
         }
         "message_delta" => {
@@ -489,7 +604,7 @@ fn parse_sse_event(data: &str, tool_buffer: &mut Vec<StreamEvent>) -> Vec<Result
 
             // Emit MessageEnd first, then buffered tool events
             let mut events = vec![Ok(StreamEvent::MessageEnd { usage, stop_reason })];
-            for event in tool_buffer.drain(..) {
+            for event in state.tool_buffer.drain(..) {
                 events.push(Ok(event));
             }
             events
@@ -544,6 +659,13 @@ enum WireContentBlock {
     Text {
         text: String,
     },
+    /// The native reasoning echo (§8.1): the block's thinking text plus the
+    /// server's `signature` — the Anthropic continuity payload, replayed
+    /// verbatim so tool-call turns keep their chain.
+    Thinking {
+        thinking: String,
+        signature: String,
+    },
     #[serde(rename = "tool_use")]
     ToolUse {
         id: String,
@@ -555,29 +677,6 @@ enum WireContentBlock {
         tool_use_id: String,
         content: String,
     },
-}
-
-impl From<&ContentPart> for WireContentBlock {
-    fn from(part: &ContentPart) -> Self {
-        match part {
-            ContentPart::Text { text } => WireContentBlock::Text { text: text.clone() },
-            // Stage 1: reasoning renders as the same text block it always did
-            // (§7). Native `thinking`+`signature` routing lands in Stage 4.
-            ContentPart::Reasoning { text, .. } => WireContentBlock::Text { text: text.clone() },
-            ContentPart::ToolUse { id, name, input } => WireContentBlock::ToolUse {
-                id: id.clone(),
-                name: name.clone(),
-                input: input.clone(),
-            },
-            ContentPart::ToolResult {
-                tool_use_id,
-                content,
-            } => WireContentBlock::ToolResult {
-                tool_use_id: tool_use_id.clone(),
-                content: content.clone(),
-            },
-        }
-    }
 }
 
 #[derive(Serialize)]
@@ -715,10 +814,10 @@ impl ProviderModule for AnthropicModule {
         let api_key = config["api_key"].as_str().unwrap_or("").to_string();
         let base_url = config["base_url"].as_str().map(String::from);
 
-        tokio::spawn(provider_module::run_http_bind_loop(
+        tokio::spawn(provider_module::run_http_bind_loop_with_replay(
             req_rx,
             resp_tx,
-            move |blocks, selector, tools, reasoning| {
+            move |blocks, selector, tools, reasoning, include_reasoning_payloads| {
                 let model = match selector {
                     super::types::ModelSelector::Specific(m) => m,
                     // TODO: get the correct model dynamically
@@ -734,7 +833,7 @@ impl ProviderModule for AnthropicModule {
                     stream: true,
                     reasoning,
                 };
-                async move { provider.stream(request).await }
+                async move { provider.open_turn(request, include_reasoning_payloads).await }
             },
         ));
 
@@ -775,11 +874,213 @@ impl ProviderModule for AnthropicModule {
     }
 }
 
+/// The net-new thinking ingest (§8.1 prerequisite — the direct Anthropic API
+/// previously discarded all reasoning): `content_block_start` type
+/// `thinking`, `thinking_delta`, `signature_delta`, and the stop → the
+/// signature-carrying ThinkingEnd.
+#[cfg(test)]
+mod thinking_ingest_fixtures {
+    use super::*;
+    use serde_json::json;
+
+    fn parse(state: &mut AnthropicSseState, event: Value) -> Vec<StreamEvent> {
+        parse_sse_event(&event.to_string(), state)
+            .into_iter()
+            .map(|r| r.expect("event parses cleanly"))
+            .collect()
+    }
+
+    fn start_thinking() -> Value {
+        json!({ "type": "content_block_start", "index": 0, "content_block": { "type": "thinking", "thinking": "" } })
+    }
+
+    fn thinking_delta(text: &str) -> Value {
+        json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "thinking_delta", "thinking": text } })
+    }
+
+    fn signature_delta(sig: &str) -> Value {
+        json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "signature_delta", "signature": sig } })
+    }
+
+    fn block_stop() -> Value {
+        json!({ "type": "content_block_stop", "index": 0 })
+    }
+
+    /// thinking_deltas stream live (no ThinkingStart — lazy block creation);
+    /// signature_delta fragments accumulate silently; the stop emits one
+    /// ThinkingEnd carrying the assembled signature (§8.4 item 3).
+    #[test]
+    fn thinking_stream_accumulates_and_ends_with_signature() {
+        let mut state = AnthropicSseState::default();
+        assert!(parse(&mut state, start_thinking()).is_empty());
+        let d1 = parse(&mut state, thinking_delta("weighing "));
+        assert!(matches!(d1.as_slice(), [StreamEvent::ThinkingDelta { text }] if text == "weighing "));
+        let d2 = parse(&mut state, thinking_delta("options"));
+        assert!(matches!(d2.as_slice(), [StreamEvent::ThinkingDelta { text }] if text == "options"));
+        assert!(parse(&mut state, signature_delta("sig-part-1/")).is_empty());
+        assert!(parse(&mut state, signature_delta("sig-part-2")).is_empty());
+
+        let end = parse(&mut state, block_stop());
+        let [StreamEvent::ThinkingEnd { opaque: Some(OpaquePayload::Anthropic { signature }) }] =
+            end.as_slice()
+        else {
+            panic!("expected signature-carrying ThinkingEnd, got {end:?}");
+        };
+        assert_eq!(signature, "sig-part-1/sig-part-2", "fragments accumulate in order");
+    }
+
+    /// A thinking block that never received a signature still finalizes —
+    /// ThinkingEnd with no payload (§8.4: NULL kind = no continuity payload).
+    #[test]
+    fn thinking_without_signature_ends_with_no_payload() {
+        let mut state = AnthropicSseState::default();
+        parse(&mut state, start_thinking());
+        parse(&mut state, thinking_delta("unsigned thought"));
+        let end = parse(&mut state, block_stop());
+        assert!(matches!(end.as_slice(), [StreamEvent::ThinkingEnd { opaque: None }]));
+    }
+
+    /// A stream with no thinking blocks behaves exactly as before the ingest
+    /// landed: text streams, a tool lifecycle buffers, message_delta releases
+    /// MessageEnd then the buffered tool events — no thinking events at all.
+    #[test]
+    fn stream_without_thinking_is_unchanged() {
+        let mut state = AnthropicSseState::default();
+        let text = parse(
+            &mut state,
+            json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "text_delta", "text": "hello" } }),
+        );
+        assert!(matches!(text.as_slice(), [StreamEvent::TextDelta { text }] if text == "hello"));
+
+        parse(
+            &mut state,
+            json!({ "type": "content_block_start", "index": 1, "content_block": { "type": "tool_use", "id": "call_1", "name": "search" } }),
+        );
+        parse(
+            &mut state,
+            json!({ "type": "content_block_delta", "index": 1, "delta": { "type": "input_json_delta", "partial_json": "{}" } }),
+        );
+        assert!(parse(&mut state, json!({ "type": "content_block_stop", "index": 1 })).is_empty());
+
+        let end = parse(
+            &mut state,
+            json!({ "type": "message_delta", "delta": { "stop_reason": "tool_use" }, "usage": { "output_tokens": 7 } }),
+        );
+        assert!(matches!(
+            end.as_slice(),
+            [
+                StreamEvent::MessageEnd { stop_reason: StopReason::ToolUse, .. },
+                StreamEvent::ToolUseStart { .. },
+                StreamEvent::ToolUseInputDelta { .. },
+                StreamEvent::ToolUseEnd,
+            ]
+        ));
+    }
+
+    /// A thinking turn followed by a tool call: ThinkingEnd fires live at the
+    /// thinking block's own stop (never buffered past MessageEnd — ingestion
+    /// finalizes on it), while the tool lifecycle stays buffered.
+    #[test]
+    fn thinking_end_fires_live_before_buffered_tool_events() {
+        let mut state = AnthropicSseState::default();
+        parse(&mut state, start_thinking());
+        parse(&mut state, thinking_delta("plan"));
+        parse(&mut state, signature_delta("sig"));
+        let end = parse(&mut state, block_stop());
+        assert!(matches!(end.as_slice(), [StreamEvent::ThinkingEnd { opaque: Some(_) }]));
+
+        parse(
+            &mut state,
+            json!({ "type": "content_block_start", "index": 1, "content_block": { "type": "tool_use", "id": "call_1", "name": "search" } }),
+        );
+        // The tool block's stop buffers ToolUseEnd — the thinking state is
+        // already closed, so this cannot emit a second ThinkingEnd.
+        let stop = parse(&mut state, json!({ "type": "content_block_stop", "index": 1 }));
+        assert!(stop.is_empty());
+    }
+}
+
+/// §8.3 Anthropic replay: a stored `Anthropic { signature }` payload renders
+/// as the native `{type:"thinking", thinking, signature}` wire block, gated
+/// on the variant and the §8.5 knob.
+#[cfg(test)]
+mod anthropic_replay_tests {
+    use super::*;
+
+    fn blocks_with_payload(payload: &OpaquePayload) -> Vec<Block> {
+        let mut thinking = serde_json::Map::new();
+        thinking.insert("content".into(), Value::String("let me think".into()));
+        thinking.insert("opaque".into(), serde_json::to_value(payload).unwrap());
+        let mut text = serde_json::Map::new();
+        text.insert("content".into(), Value::String("the answer".into()));
+        let mut tool_call = serde_json::Map::new();
+        for (k, v) in [("tool_call_id", "call_1"), ("name", "search"), ("input", "{}")] {
+            tool_call.insert(k.into(), Value::String(v.into()));
+        }
+        vec![
+            Block { id: 1, role: Some(ChatRole::Assistant), block_type: "thinking".into(), created_at: String::new(), fields: thinking },
+            Block { id: 2, role: Some(ChatRole::Assistant), block_type: "text".into(), created_at: String::new(), fields: text },
+            Block { id: 3, role: Some(ChatRole::Assistant), block_type: "tool_call".into(), created_at: String::new(), fields: tool_call },
+        ]
+    }
+
+    fn wire_for(payload: &OpaquePayload, include: bool) -> (Value, bool) {
+        let provider = AnthropicProvider::new("test-key".into(), None);
+        let (_, wire, carried) =
+            provider.convert_messages(&blocks_to_messages(&blocks_with_payload(payload)), include);
+        (serde_json::to_value(&wire).expect("wire serializes"), carried)
+    }
+
+    /// Golden: the native thinking block, signature echoed verbatim.
+    #[test]
+    fn anthropic_payload_renders_native_thinking_block() {
+        let (actual, carried) =
+            wire_for(&OpaquePayload::Anthropic { signature: "sig-xyz".into() }, true);
+        assert!(carried, "the build reports the replayed payload (§8.5)");
+        assert_eq!(
+            actual[0]["content"][0],
+            serde_json::json!({ "type": "thinking", "thinking": "let me think", "signature": "sig-xyz" })
+        );
+        assert_eq!(actual[0]["content"][1]["type"], "text");
+    }
+
+    /// §8.3 variant gate: a foreign-variant payload (OpenAI Responses) on the
+    /// Anthropic renderer is OMITTED — the reasoning renders as the plain
+    /// text block it always was; the foreign blob never reaches the wire.
+    #[test]
+    fn foreign_variant_payload_is_omitted() {
+        let payload = OpaquePayload::OpenAiResponses {
+            item_id: "rs_1".into(),
+            encrypted_content: "FOREIGN-BLOB".into(),
+        };
+        let (actual, carried) = wire_for(&payload, true);
+        assert!(!carried);
+        assert_eq!(
+            actual[0]["content"][0],
+            serde_json::json!({ "type": "text", "text": "let me think" })
+        );
+        assert!(!actual.to_string().contains("FOREIGN-BLOB"));
+    }
+
+    /// The §8.5 knob: payloads suppressed ⇒ the payload-free wire, and the
+    /// build reports no payloads (no fallback loop is possible).
+    #[test]
+    fn knob_off_renders_plain_text_and_reports_none() {
+        let (actual, carried) =
+            wire_for(&OpaquePayload::Anthropic { signature: "sig".into() }, false);
+        assert!(!carried);
+        assert_eq!(
+            actual[0]["content"][0],
+            serde_json::json!({ "type": "text", "text": "let me think" })
+        );
+    }
+}
+
 /// Stage-1 neutral-layer golden (§7 / §10.1): a thinking-bearing block set must
 /// serialize to byte-identical Anthropic messages wire before and after the
 /// `ContentPart::Reasoning` refactor. The literal is the pre-refactor
-/// expectation — thinking as a plain `text` content block — which the reasoning
-/// arm of `From<&ContentPart> for WireContentBlock` must reproduce exactly.
+/// expectation — thinking as a plain `text` content block — which the
+/// payload-less reasoning arm of `wire_content_block` must reproduce exactly.
 #[cfg(test)]
 mod stage1_reasoning_wire_golden {
     use super::*;
@@ -809,8 +1110,10 @@ mod stage1_reasoning_wire_golden {
         ];
 
         let provider = AnthropicProvider::new("test-key".into(), None);
-        let (system, wire) = provider.convert_messages(&blocks_to_messages(&blocks));
+        let (system, wire, carried) =
+            provider.convert_messages(&blocks_to_messages(&blocks), true);
         assert!(system.is_none());
+        assert!(!carried, "no stored payload — nothing replayed");
 
         let actual = serde_json::to_value(&wire).expect("wire serializes");
         let expected = serde_json::json!([

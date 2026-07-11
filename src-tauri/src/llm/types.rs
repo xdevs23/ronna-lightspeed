@@ -80,7 +80,7 @@ pub enum ContentPart {
 /// core: captured from the stream, replayed faithfully, never interpreted. Shaped
 /// per vendor because the vendors' payloads are structurally different — a flat
 /// `{format, data}` scalar cannot hold OpenRouter's multi-entry array verbatim.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OpaquePayload {
     /// `encrypted_content` + the server-assigned reasoning-item id (`rs_…`),
@@ -102,7 +102,7 @@ pub enum OpaquePayload {
 /// reasoning.summary, reasoning.encrypted}; `content` holds the variant's
 /// text/summary/data; `upstream_format` is the per-entry discriminator (e.g.
 /// google-gemini-v1) that drives the replay filter.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReasoningDetailEntry {
     /// Array order, preserved for verbatim rebuild.
     pub position: u32,
@@ -160,7 +160,11 @@ pub enum StreamEvent {
     /// A new thinking content block has started.
     ThinkingStart,
     ThinkingDelta { text: String },
-    ThinkingEnd,
+    /// The thinking block finalized. `opaque` carries the provider-native
+    /// continuity payload captured from the stream (§8.4 item 3) — persisted
+    /// in the same finalization insert as the block, replayed verbatim on the
+    /// next turn. `None` for vendors without one.
+    ThinkingEnd { opaque: Option<OpaquePayload> },
     ToolUseStart { id: String, name: String },
     ToolUseInputDelta { json: String },
     ToolUseEnd,
@@ -175,6 +179,14 @@ pub enum StreamEvent {
 pub enum FinalContentBlock {
     Text { text: String },
     Thinking { text: String },
+    /// Thinking plus its opaque continuity payload (§8.4 item 4). In practice
+    /// `opaque` is always `None` on this path — `ContentFinal` is emitted only
+    /// by Claude Code, which is not an echo vendor; the variant exists for
+    /// type symmetry with the primary `ThinkingEnd { opaque }` capture path.
+    Reasoning {
+        text: String,
+        opaque: Option<OpaquePayload>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

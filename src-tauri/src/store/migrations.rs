@@ -326,6 +326,27 @@ const MIGRATIONS: &[&str] = &[
     // v10: per-conversation reasoning effort. NULL = defer to the provider's
     //      own default; otherwise a canonical level key (e.g. "low", "xhigh").
     "ALTER TABLE conversations ADD COLUMN reasoning TEXT;",
+    // v11: opaque reasoning continuity payloads (docs/reasoning-subsystem.md §8.4).
+    //      SQLite allows one ADD COLUMN per ALTER TABLE — separate statements,
+    //      the v5 precedent. All nullable: NULL opaque_kind = a reasoning block
+    //      with no continuity payload (the common case). The sidecar table holds
+    //      OpenRouter's reasoning_details entries relationally, one row each,
+    //      order-preserving for verbatim rebuild and format-gated replay.
+    "ALTER TABLE block_thinking ADD COLUMN opaque_kind TEXT;      -- variant tag: openai_responses|anthropic|openrouter|mistral
+     ALTER TABLE block_thinking ADD COLUMN opaque_data TEXT;      -- scalar payload (encrypted_content / signature); NULL for openrouter|mistral
+     ALTER TABLE block_thinking ADD COLUMN opaque_item_id TEXT;   -- OpenAI reasoning-item id (rs_…); NULL otherwise
+
+     CREATE TABLE IF NOT EXISTS block_reasoning_detail (
+         block_id        INTEGER NOT NULL REFERENCES blocks(id) ON DELETE CASCADE,
+         position        INTEGER NOT NULL,
+         entry_type      TEXT NOT NULL,
+         entry_id        TEXT,
+         upstream_format TEXT NOT NULL,
+         idx             INTEGER,
+         content         TEXT NOT NULL,
+         signature       TEXT,
+         PRIMARY KEY (block_id, position)
+     );",
 ];
 
 pub fn run(conn: &Connection) -> rusqlite::Result<()> {
@@ -371,5 +392,89 @@ mod tests {
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
         assert_eq!(version, MIGRATIONS.len() as u32);
+    }
+
+    fn table_columns(conn: &Connection, table: &str) -> Vec<String> {
+        conn.prepare(&format!("PRAGMA table_info({table})"))
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(1))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    /// v11 (§8.4 item 1): a fresh database carries the three nullable opaque
+    /// columns on block_thinking and the block_reasoning_detail sidecar with
+    /// its (block_id, position) primary key.
+    #[test]
+    fn v11_adds_opaque_columns_and_reasoning_detail_sidecar() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        run(&conn).unwrap();
+
+        let thinking = table_columns(&conn, "block_thinking");
+        for col in ["opaque_kind", "opaque_data", "opaque_item_id"] {
+            assert!(thinking.contains(&col.to_string()), "block_thinking has {col}");
+        }
+
+        let sidecar = table_columns(&conn, "block_reasoning_detail");
+        assert_eq!(
+            sidecar,
+            vec![
+                "block_id", "position", "entry_type", "entry_id",
+                "upstream_format", "idx", "content", "signature",
+            ]
+        );
+
+        // (block_id, position) is the primary key — a duplicate position for
+        // the same block must be rejected.
+        conn.execute_batch(
+            "INSERT INTO blocks (block_type) VALUES ('thinking');
+             INSERT INTO block_reasoning_detail (block_id, position, entry_type, upstream_format, content)
+                 VALUES (1, 0, 'reasoning.text', 'anthropic-claude-v1', 'x');",
+        )
+        .unwrap();
+        let dup = conn.execute(
+            "INSERT INTO block_reasoning_detail (block_id, position, entry_type, upstream_format, content)
+                 VALUES (1, 0, 'reasoning.text', 'anthropic-claude-v1', 'y')",
+            [],
+        );
+        assert!(dup.is_err(), "duplicate (block_id, position) violates the PK");
+    }
+
+    /// A v10-shaped database (pre-Stage-4) upgrades in place: existing
+    /// thinking rows survive with NULL opaque columns.
+    #[test]
+    fn v10_database_upgrades_to_v11() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+
+        // Replay only the first 10 migrations — the on-disk shape before v11.
+        for (i, sql) in MIGRATIONS[..10].iter().enumerate() {
+            conn.execute_batch(sql).unwrap();
+            conn.pragma_update(None, "user_version", (i + 1) as u32).unwrap();
+        }
+        conn.execute_batch(
+            "INSERT INTO blocks (block_type) VALUES ('thinking');
+             INSERT INTO block_thinking (block_id, role, content) VALUES (1, 'assistant', 'old row');",
+        )
+        .unwrap();
+
+        run(&conn).unwrap();
+
+        let version: u32 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, MIGRATIONS.len() as u32);
+
+        let (content, kind): (String, Option<String>) = conn
+            .query_row(
+                "SELECT content, opaque_kind FROM block_thinking WHERE block_id = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(content, "old row");
+        assert_eq!(kind, None, "pre-v11 rows read back with no payload");
     }
 }
