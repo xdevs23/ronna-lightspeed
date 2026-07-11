@@ -216,6 +216,11 @@
           shellHook = ''
             export LD_LIBRARY_PATH="${pkgs.lib.makeLibraryPath tauriDevDeps}:$LD_LIBRARY_PATH"
 
+            # Keep cargo build artifacts OUT of the flake tree: a `path:` fetch copies
+            # the whole directory into the nix store, and an in-tree target/ turns every
+            # such copy into a multi-GB store path (observed: 7 x 17 GB in one session).
+            export CARGO_TARGET_DIR="''${XDG_CACHE_HOME:-$HOME/.cache}/ronna-lightspeed/target"
+
             # Match wrapGAppsHook4 environment so webkit2gtk renders correctly on Wayland
             export GIO_EXTRA_MODULES="${pkgs.glib-networking}/lib/gio/modules:${pkgs.dconf.lib}/lib/gio/modules''${GIO_EXTRA_MODULES:+:$GIO_EXTRA_MODULES}"
             export XDG_DATA_DIRS="${pkgs.gsettings-desktop-schemas}/share/gsettings-schemas/${pkgs.gsettings-desktop-schemas.name}:${pkgs.gtk4}/share/gsettings-schemas/${pkgs.gtk4.name}:${pkgs.gtk3}/share/gsettings-schemas/${pkgs.gtk3.name}''${XDG_DATA_DIRS:+:$XDG_DATA_DIRS}"
