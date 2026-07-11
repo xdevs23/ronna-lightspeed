@@ -205,6 +205,15 @@ pub enum BusEvent {
         conversation_id: i64,
         tool_call_id: String,
     },
+    /// A metadata request awaits fulfillment. Same wakeup contract as
+    /// `ToolCallReady`: IDs only, never payloads-as-truth — the fulfillment
+    /// subsystem re-reads the metadata ledger and acts iff the request is
+    /// still unanswered. Re-emitted on every re-drive of the unsettled
+    /// request, so a dropped event is harmless.
+    MetadataRequestReady {
+        conversation_id: i64,
+        request_id: i64,
+    },
     InterruptRequested {
         conversation_id: i64,
     },
@@ -294,6 +303,7 @@ impl BusEvent {
             | Self::ToolCallReceived { conversation_id, .. }
             | Self::ApprovalSubmitted { conversation_id, .. }
             | Self::ToolCallReady { conversation_id, .. }
+            | Self::MetadataRequestReady { conversation_id, .. }
             | Self::InterruptRequested { conversation_id, .. }
             | Self::UnlatchRequested { conversation_id, .. }
             | Self::ConversationState { conversation_id, .. } => Some(*conversation_id),

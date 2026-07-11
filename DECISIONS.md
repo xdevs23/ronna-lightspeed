@@ -369,21 +369,29 @@ Each conversation spawns a **metadata actor** alongside its conversation actor. 
 
 Watches the conversation blocks table. Cross-references the metadata table to determine what metadata is needed. When a conversation has blocks but no title metadata, it inserts a `title_request` block into the metadata table (linked to the triggering conversation block). This watcher only expresses intent — it never talks to a provider.
 
-**Watcher 2 — Metadata block watcher (fulfillment)**
+**Fulfillment — the generic ratchet over the metadata ledger**
 
-Watches the metadata table. Detects unanswered requests (a `title_request` without a corresponding `title_response`). Binds to a provider via `bind()`, streams, and ingests the response as a `title_response` metadata block. This watcher is generic — it doesn't know why the request exists, just that it's unanswered.
+There is no bespoke unanswered-request poll. The metadata ledger rides the SAME ratchet
+as conversation blocks (docs/block-agency.md §8) with its own cursor
+(`last_processed_metadata_id`): a `title_request` block awaits the system, its `run()`
+emits a `MetadataRequestReady` wakeup and parks the metadata cursor until its
+`title_response` lands later in the ledger. The fulfillment actor is wakeup-driven —
+latch-checked and ledger-checked at delivery (a duplicate or stale wakeup is a no-op) —
+binds a provider via `bind()`, streams `Lightweight`, and ingests the response as a
+`title_response` metadata block. It stays generic: it doesn't know why the request
+exists, only that the block asked. One machinery, two ledgers; the cursors never
+interact, and a latched conversation drives neither.
 
 **Reactive chain:**
 
 ```
 1. Conversation block written to DB
-2. Watcher 1 reacts → checks metadata table → no title exists
-3. Watcher 1 inserts `title_request` metadata block (linked to conversation block)
-4. Watcher 1 exits — its job is done
-5. Watcher 2 reacts → detects unanswered `title_request`
-6. Watcher 2 binds to provider, streams, ingests `title_response`
-7. `title_response` written to metadata table
-8. Bus notification → frontend picks it up
+2. Policy watcher reacts → checks metadata table → no title exists
+3. Policy watcher inserts `title_request` metadata block (linked to conversation block)
+4. Metadata ratchet (unlatched) parks on the request → emits MetadataRequestReady
+5. Fulfillment actor (unlatched, unsettled) binds provider, streams, ingests `title_response`
+6. `title_response` written to metadata table → next tick settles the request, cursor advances
+7. Bus notification → frontend picks it up
 ```
 
 **Properties:**

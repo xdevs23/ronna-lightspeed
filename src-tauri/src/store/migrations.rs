@@ -371,6 +371,12 @@ const MIGRATIONS: &[&str] = &[
          system_reason TEXT,
          user_reason   TEXT
      );",
+    // v13: the metadata ledger's own processed cursor (docs/block-agency.md
+    //      §8: one machinery, two ledgers — each ledger carries its own
+    //      cursor and the two never interact). Same contract as v12's
+    //      last_processed_block_id: 0 = nothing confirmed, the first drive
+    //      re-derives the metadata ledger from the start.
+    "ALTER TABLE conversations ADD COLUMN last_processed_metadata_id INTEGER NOT NULL DEFAULT 0;",
 ];
 
 pub fn run(conn: &Connection) -> rusqlite::Result<()> {
@@ -559,5 +565,60 @@ mod tests {
             .query_row("SELECT interactive FROM block_tool_call WHERE block_id = 1", [], |row| row.get(0))
             .unwrap();
         assert_eq!(interactive, 0, "pre-v12 tool calls read back non-interactive");
+    }
+
+    /// v13 (block-agency §8): a fresh database carries the metadata ledger's
+    /// own cursor column, defaulting to 0 — distinct from the conversation
+    /// cursor of v12.
+    #[test]
+    fn v13_adds_the_metadata_cursor() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        run(&conn).unwrap();
+
+        let columns = table_columns(&conn, "conversations");
+        assert!(columns.contains(&"last_processed_metadata_id".to_string()));
+        assert!(
+            columns.contains(&"last_processed_block_id".to_string()),
+            "the two cursors coexist as separate columns"
+        );
+    }
+
+    /// A v12-shaped database upgrades in place: existing conversations read
+    /// back with metadata cursor 0 (nothing confirmed — the first metadata
+    /// drive re-derives from the start), and re-running is idempotent.
+    #[test]
+    fn v12_database_upgrades_to_v13() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+
+        for (i, sql) in MIGRATIONS[..12].iter().enumerate() {
+            conn.execute_batch(sql).unwrap();
+            conn.pragma_update(None, "user_version", (i + 1) as u32).unwrap();
+        }
+        conn.execute_batch(
+            "INSERT INTO models (external_id, display_name, provider_id) VALUES ('m', 'M', 'p');
+             INSERT INTO conversations (model_id) VALUES (1);
+             INSERT INTO metadata (conversation_id, meta_type) VALUES (1, 'title_request');",
+        )
+        .unwrap();
+
+        run(&conn).unwrap();
+        run(&conn).unwrap(); // idempotent
+
+        let version: u32 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, MIGRATIONS.len() as u32);
+
+        let cursor: i64 = conn
+            .query_row("SELECT last_processed_metadata_id FROM conversations WHERE id = 1", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(cursor, 0, "pre-v13 conversations start with nothing confirmed");
+
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM metadata WHERE conversation_id = 1", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 1, "existing metadata rows survive the upgrade");
     }
 }

@@ -685,12 +685,9 @@ impl PerConversationActor for ConversationActor {
             read_latched.clone(),
             read_outcome,
         ));
-        let policy_watcher = tokio::spawn(crate::metadata::run_policy_watcher(
-            id,
-            app.clone(),
-        ));
-        let (fulfillment_scheduler, fulfillment_actor) =
-            crate::metadata::spawn_fulfillment(id, app.clone());
+        // The metadata subsystem rides the SAME latch signal: a latched
+        // conversation drives neither ledger (docs/block-agency.md §5, §8).
+        let metadata_handles = crate::metadata::spawn(id, app.clone(), read_latched.clone());
 
         let actor = ConversationActor {
             id,
@@ -706,10 +703,7 @@ impl PerConversationActor for ConversationActor {
             actor.run().await;
             scheduler.abort();
             state_broadcaster.abort();
-            policy_watcher.abort();
-            fulfillment_scheduler.abort();
-            fulfillment_actor.abort();
-            for h in &tool_handles {
+            for h in metadata_handles.iter().chain(&tool_handles) {
                 h.abort();
             }
         });

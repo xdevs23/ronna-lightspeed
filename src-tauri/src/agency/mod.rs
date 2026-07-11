@@ -15,6 +15,8 @@ use crate::turns::EventBus;
 mod approval_decision;
 mod approval_request;
 mod code;
+mod metadata_title_request;
+mod metadata_title_response;
 mod quote;
 pub mod ratchet;
 mod records;
@@ -27,6 +29,8 @@ mod tool_result;
 pub use approval_decision::{ApprovalDecision, denial_error_text};
 pub use approval_request::ApprovalRequest;
 pub use code::Code;
+pub use metadata_title_request::MetadataTitleRequest;
+pub use metadata_title_response::MetadataTitleResponse;
 pub use quote::Quote;
 pub use records::{
     SearchComplete, SearchResult, Status, Streaming, StreamingThinking, StreamingToolCall,
@@ -139,6 +143,8 @@ pub enum BlockKind {
     SearchComplete(SearchComplete),
     ApprovalRequest(ApprovalRequest),
     ApprovalDecision(ApprovalDecision),
+    MetadataTitleRequest(MetadataTitleRequest),
+    MetadataTitleResponse(MetadataTitleResponse),
     /// A block type this build does not know — fully inert, so an old build
     /// reading a newer ledger fails safe instead of misinterpreting.
     Unknown(Unknown),
@@ -164,6 +170,8 @@ impl BlockKind {
             "search_complete" => Self::SearchComplete(SearchComplete),
             "approval_request" => Self::ApprovalRequest(ApprovalRequest::parse(block)),
             "approval_decision" => Self::ApprovalDecision(ApprovalDecision::parse(block)),
+            "title_request" => Self::MetadataTitleRequest(MetadataTitleRequest::parse(block)),
+            "title_response" => Self::MetadataTitleResponse(MetadataTitleResponse),
             other => {
                 tracing::warn!(block_id = block.id, block_type = other, "unknown block_type — inert agency");
                 Self::Unknown(Unknown)
@@ -193,6 +201,8 @@ macro_rules! dispatch {
             BlockKind::SearchComplete($kind) => $call,
             BlockKind::ApprovalRequest($kind) => $call,
             BlockKind::ApprovalDecision($kind) => $call,
+            BlockKind::MetadataTitleRequest($kind) => $call,
+            BlockKind::MetadataTitleResponse($kind) => $call,
             BlockKind::Unknown($kind) => $call,
         }
     };

@@ -113,6 +113,8 @@ fn every_stored_type_parses_to_its_variant() {
     assert!(matches!(kind("search_complete", None), BlockKind::SearchComplete(_)));
     assert!(matches!(kind("approval_request", None), BlockKind::ApprovalRequest(_)));
     assert!(matches!(kind("approval_decision", None), BlockKind::ApprovalDecision(_)));
+    assert!(matches!(kind("title_request", None), BlockKind::MetadataTitleRequest(_)));
+    assert!(matches!(kind("title_response", None), BlockKind::MetadataTitleResponse(_)));
     assert!(matches!(kind("holographic_block", None), BlockKind::Unknown(_)));
 }
 
@@ -145,6 +147,15 @@ fn inert_kinds_have_no_ask() {
 fn tool_outcomes_await_the_model() {
     assert_eq!(kind("tool_result", None).awaiting(), Some(Awaiting::Model));
     assert_eq!(kind("tool_error", None).awaiting(), Some(Awaiting::Model));
+}
+
+/// §2.2 metadata rows: the request awaits the SYSTEM (the backend owes the
+/// derivation), the response asks nothing. Their run() behavior is pinned
+/// with the metadata ratchet in metadata/agency_tests.rs (group I).
+#[test]
+fn metadata_request_awaits_the_system_and_the_response_awaits_nothing() {
+    assert_eq!(kind("title_request", None).awaiting(), Some(Awaiting::System));
+    assert_eq!(kind("title_response", None).awaiting(), None);
 }
 
 #[test]

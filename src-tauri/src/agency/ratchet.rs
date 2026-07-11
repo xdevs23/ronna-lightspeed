@@ -1,12 +1,44 @@
-//! The ratchet — the ONE place the processed cursor moves
+//! The ratchet — the ONE place a processed cursor moves
 //! (docs/block-agency.md §3–§4). It drives every block's Agency hooks
 //! blindly, forward from the persisted cursor, and reports whether the
 //! frontier owes a model turn. It never names a block type and never
 //! branches on a domain concept; per-kind behavior lives on the kinds.
+//! One machinery, two ledgers (§8): the drive runs over whatever
+//! [`LedgerSource`] the caller instantiates it with and never knows which.
 
+use crate::chat::Block;
 use crate::store::StoreError;
 
 use super::{Agency, AgencyCtx, Awaiting, BlockKind};
+
+/// The drive's one seam onto persistence: list the ledger, read its cursor,
+/// persist its cursor. Each instantiation hands in its own triple — the
+/// ratchet stays ledger-blind (§8: one machinery, two ledgers). Closed set,
+/// in-crate consumers only, so native `async fn` with static dispatch.
+#[allow(async_fn_in_trait)]
+pub trait LedgerSource {
+    async fn list(&self, ctx: &AgencyCtx) -> Result<Vec<Block>, StoreError>;
+    async fn cursor(&self, ctx: &AgencyCtx) -> Result<i64, StoreError>;
+    async fn persist_cursor(&self, ctx: &AgencyCtx, confirmed_id: i64) -> Result<(), StoreError>;
+}
+
+/// The conversation ledger: junction-ordered blocks, cursor on
+/// `conversations.last_processed_block_id` (§3.1).
+pub struct ConversationLedger;
+
+impl LedgerSource for ConversationLedger {
+    async fn list(&self, ctx: &AgencyCtx) -> Result<Vec<Block>, StoreError> {
+        ctx.store.list_blocks(ctx.conversation_id).await
+    }
+
+    async fn cursor(&self, ctx: &AgencyCtx) -> Result<i64, StoreError> {
+        ctx.store.cursor(ctx.conversation_id).await
+    }
+
+    async fn persist_cursor(&self, ctx: &AgencyCtx, confirmed_id: i64) -> Result<(), StoreError> {
+        ctx.store.update_cursor(ctx.conversation_id, confirmed_id).await
+    }
+}
 
 /// The result of one drive over a conversation's ledger.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,7 +59,13 @@ pub struct Outcome {
     pub awaiting: Option<Awaiting>,
 }
 
-/// Drive the ledger forward, inclusively, from the persisted cursor.
+/// The conversation instantiation of [`drive_ledger`] — the turn
+/// scheduler's drive.
+pub async fn drive(ctx: &AgencyCtx) -> Result<Outcome, StoreError> {
+    drive_ledger(ctx, &ConversationLedger).await
+}
+
+/// Drive a ledger forward, inclusively, from its persisted cursor.
 ///
 /// Each block's `run()` does its own work and reports doneness; on done the
 /// cursor advances to that block id and persists, on not-done the drive
@@ -35,9 +73,12 @@ pub struct Outcome {
 /// so a crash between the two leaves the cursor BEHIND a persisted block and
 /// the inclusive re-drive re-runs an idempotent, now-done block (§3.1). The
 /// cursor only ever takes ids of blocks iterated from the ledger.
-pub async fn drive(ctx: &AgencyCtx) -> Result<Outcome, StoreError> {
-    let ledger = ctx.store.list_blocks(ctx.conversation_id).await?;
-    let mut cursor = ctx.store.cursor(ctx.conversation_id).await?;
+pub async fn drive_ledger(
+    ctx: &AgencyCtx,
+    source: &impl LedgerSource,
+) -> Result<Outcome, StoreError> {
+    let ledger = source.list(ctx).await?;
+    let mut cursor = source.cursor(ctx).await?;
 
     // Anchor the persisted cursor to a POSITION in the ledger order; an
     // unknown anchor (0, or a block since removed) re-derives from the
@@ -49,7 +90,7 @@ pub async fn drive(ctx: &AgencyCtx) -> Result<Outcome, StoreError> {
         match BlockKind::from_block(block).run(ctx).await {
             Ok(true) => {
                 if cursor != block.id {
-                    ctx.store.update_cursor(ctx.conversation_id, block.id).await?;
+                    source.persist_cursor(ctx, block.id).await?;
                     cursor = block.id;
                 }
             }
