@@ -211,18 +211,21 @@ frontier gate. They are orthogonal:
   unlatch command); **latch** — boot (the signal's initial value), the user's interrupt
   (their explicit stop), and an unrecoverable provider client error (a request WE built
   wrong fails identically on every retry; latch and surface it, never auto-retry).
-- **The latch gates ENGAGEMENT only** — initiating NEW work on the conversation's
-  behalf: firing a model turn (and any future settled-frontier observation). It does
-  NOT gate completing work the ledger already committed to: the cursor drive, the
-  redispatch walk, and the tool runner run latched or not — **a latched conversation
-  finishes what it owes; it never starts anything new.** A dangling tool call
-  therefore heals (executes, lands its result) even while latched; only the follow-up
-  turn waits for engagement. *Rejected alternative — resting the whole ratchet while
-  latched:* it leaves committed work dangling (an interrupted call stays unresolved
-  until the next unlatch, and a fork taken meanwhile inherits the dangle — the exact
-  precondition of the fork skip-ahead defect), and it conflates "may I act for the
-  user" with "may I finish what the ledger already records". This section originally
-  shipped with that rejected shape; the audit exposed it and it is corrected here.
+- **The latch gates EVERYTHING — a short-circuit into nothingness.** While latched,
+  the orchestrator does nothing at all: no cursor advance, no block `run()`, no
+  redispatch walk, no tool execution, no turn. This is the operator's ruling and the
+  point of the latch: on application launch every conversation is boot-latched, and
+  nothing — including stale committed work like an unresolved tool call from the
+  previous session — may run in a burst without explicit user intent. Consequences,
+  accepted and designed-for: an interrupted conversation's dangling call stays
+  dangling while latched and heals on the next unlatch (the ratchet parks on it,
+  re-emits, the runner executes — user intent is what resumes the world); a fork taken
+  meanwhile is protected by the §3.2 cursor cap, never by an assumption that the
+  dangle was settled. *Rejected alternative — "a latched conversation finishes what it
+  owes" (system work ungated, only turn-firing latched):* rejected because launch-time
+  bursts are exactly the hazard — boot-latched conversations executing side-effectful
+  tool bodies with zero user intent. Completion-of-committed-work is NOT exempt from
+  the latch here; it merely resumes first on unlatch.
 
 **Rejected alternative — latch as "turn finished" marker**: it made the latch a second,
 shadow copy of "work due", which the state broadcaster then had to reconcile. One axis
@@ -267,7 +270,10 @@ The tool-call block holds no registry and executes nothing. The pipeline inverts
   insert site: the ingestion path (all HTTP providers) and the actor's ToolCallReceived
   handling (subprocess providers) — the inserting site drives that block's `run()`
   once, immediately —
-  insert-first, then act. This is what keeps PARALLEL sibling calls parallel: each call
+  insert-first, then act. The drive is orchestration, so it honors the latch (§5): a
+  latched conversation (an interrupt racing a mid-stream insert) records the block and
+  drives nothing — the dangle heals on the next unlatch via the cursor. This is what
+  keeps PARALLEL sibling calls parallel: each call
   emits its wakeup at insert, so the runner executes all siblings concurrently. The
   cursor's re-drive is the recovery/retry path, not the primary trigger — on its own it
   would serialize siblings (it parks on the first unresolved call and never reaches the
