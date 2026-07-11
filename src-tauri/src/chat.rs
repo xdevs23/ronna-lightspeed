@@ -187,6 +187,14 @@ pub enum BusEvent {
         name: String,
         input: String,
     },
+    /// A tool call awaits execution. Carries IDs, never payloads-as-truth:
+    /// the consumer re-reads the ledger and acts iff no result exists yet.
+    /// Re-emitted on every re-drive of the unresolved call, so a dropped
+    /// event is harmless.
+    ToolCallReady {
+        conversation_id: i64,
+        tool_call_id: String,
+    },
     InterruptRequested {
         conversation_id: i64,
     },
@@ -252,6 +260,7 @@ impl BusEvent {
             | Self::DraftPromoted { conversation_id, .. }
             | Self::BlocksAppended { conversation_id, .. }
             | Self::ToolCallReceived { conversation_id, .. }
+            | Self::ToolCallReady { conversation_id, .. }
             | Self::InterruptRequested { conversation_id, .. }
             | Self::UnlatchRequested { conversation_id, .. }
             | Self::ConversationState { conversation_id, .. } => Some(*conversation_id),

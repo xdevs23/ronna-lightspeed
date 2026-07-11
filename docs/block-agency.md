@@ -91,6 +91,12 @@ telling you "you added a block kind and forgot its agency" is worth more than a
 registration idiom borrowed from a dynamic language. The closed enum IS the register:
 adding a kind = adding a variant + a module; the compiler enforces completeness.
 
+Trivially-inert kinds (no ask, no work — pure records) may share one module of unit
+types (`agency/records.rs`): each remains its own type with its own trait impl, so the
+compiler still forces a decision the moment one gains behavior — at which point it
+graduates to its own module. What is forbidden is sharing *behavior* across kinds or
+letting logic accrete at the dispatch site, not sharing a file between empty impls.
+
 ### 2.2 Per-block agency (initial assignments)
 
 | Block | awaiting() | run() |

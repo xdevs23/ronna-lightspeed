@@ -3,6 +3,7 @@
 // !! or functions here. New functionality belongs in a dedicated module.
 
 pub mod actions;
+pub mod agency;
 pub mod agent;
 pub mod chat;
 pub mod context;

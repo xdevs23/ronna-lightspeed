@@ -1,0 +1,70 @@
+use serde_json::Value;
+
+use crate::chat::{Block, BusEvent};
+use crate::store::StoreError;
+
+use super::{Agency, AgencyCtx, Awaiting};
+
+/// A model's request for tool work. A regular call owes the SYSTEM its
+/// execution: `run()` emits the `ToolCallReady` wakeup and stays not-done
+/// until a result or error with this `tool_call_id` follows in the ledger —
+/// parking the cursor here IS the "don't stream while calls dangle" guard.
+/// An interactive call owes the USER the reply; the system does nothing.
+#[derive(Debug, Clone)]
+pub struct ToolCall {
+    pub id: i64,
+    pub tool_call_id: String,
+    /// Stamped on the block at insert — a fact about the tool at execution
+    /// time. The column lands with the approval schema; absent means false.
+    pub interactive: bool,
+}
+
+impl ToolCall {
+    pub(super) fn parse(block: &Block) -> Self {
+        Self {
+            id: block.id,
+            tool_call_id: super::string_field(block, "tool_call_id"),
+            interactive: block
+                .fields
+                .get("interactive")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        }
+    }
+
+    /// Does a result or error for this call follow it in the ledger?
+    /// Keyed on the specific `tool_call_id`, never on kind alone — an
+    /// unrelated result landing later must never settle this call.
+    fn resolved_in(&self, ledger: &[Block]) -> bool {
+        ledger
+            .iter()
+            .skip_while(|b| b.id != self.id)
+            .skip(1)
+            .any(|b| {
+                matches!(b.block_type.as_str(), "tool_result" | "tool_error")
+                    && b.fields.get("tool_call_id").and_then(Value::as_str)
+                        == Some(self.tool_call_id.as_str())
+            })
+    }
+}
+
+impl Agency for ToolCall {
+    fn awaiting(&self) -> Option<Awaiting> {
+        Some(if self.interactive { Awaiting::User } else { Awaiting::System })
+    }
+
+    async fn run(&self, ctx: &AgencyCtx) -> Result<bool, StoreError> {
+        if self.interactive {
+            return Ok(true);
+        }
+        let ledger = ctx.store.list_blocks(ctx.conversation_id).await?;
+        if self.resolved_in(&ledger) {
+            return Ok(true);
+        }
+        ctx.bus.send(BusEvent::ToolCallReady {
+            conversation_id: ctx.conversation_id,
+            tool_call_id: self.tool_call_id.clone(),
+        });
+        Ok(false)
+    }
+}
