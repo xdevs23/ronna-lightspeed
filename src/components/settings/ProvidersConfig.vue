@@ -52,6 +52,7 @@ const PROVIDER_VENDORS: { id: ProviderType; label: string; description: string }
   { id: 'anthropic', label: 'Anthropic', description: 'Claude models via Messages API' },
   { id: 'openai', label: 'OpenAI', description: 'GPT, o-series, or any compatible API' },
   { id: 'openrouter', label: 'OpenRouter', description: 'Unified access to hundreds of models' },
+  { id: 'mistral', label: 'Mistral', description: 'Mistral models via La Plateforme' },
   { id: 'kimi-for-coding', label: 'Kimi for Coding', description: 'Kimi K2 models via OAuth device flow' },
   { id: 'claude_code', label: 'Claude Code', description: 'Claude CLI with tool use and agentic coding' },
 ]
@@ -322,7 +323,7 @@ async function removeProvider(id: string) {
             v-else-if="editing.type !== 'claude_code'"
             :model-value="(editing.config as HttpProviderConfig)"
             @update:model-value="editing.config = $event"
-            :vendor="(editing.type as 'anthropic' | 'openai' | 'openrouter')"
+            :vendor="(editing.type as 'anthropic' | 'openai' | 'openrouter' | 'mistral')"
           />
           <ClaudeCodeForm
             v-else

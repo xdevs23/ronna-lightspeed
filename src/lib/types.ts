@@ -75,7 +75,7 @@ export interface Usage {
 
 export type StopReason = 'end_turn' | 'tool_use' | 'max_tokens' | 'content_filter'
 
-export type ProviderType = 'anthropic' | 'openai' | 'openrouter' | 'kimi-for-coding' | 'claude_code'
+export type ProviderType = 'anthropic' | 'openai' | 'openrouter' | 'mistral' | 'kimi-for-coding' | 'claude_code'
 
 // Minimal shared registry row — just identity, no config
 export interface ProviderInstance {

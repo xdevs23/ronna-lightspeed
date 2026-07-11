@@ -26,11 +26,31 @@ use super::types::*;
 const OPENROUTER_BASE_URL: &str = "https://openrouter.ai/api/v1";
 const SSE_DONE: &str = "[DONE]";
 
+/// Vendor seam: translate a selected reasoning level into the wire
+/// `reasoning_effort` value. Each vendor module supplies its own exhaustive
+/// match (`DECISIONS.md` → "Reasoning Effort"); the chat base defaults to the
+/// portable OpenAI-compatible vocabulary.
+pub(super) type EffortTranslation = fn(ReasoningLevel) -> Option<String>;
+
+/// Vendor seam: decode one delta's `content` field into stream events. The
+/// default handles the OpenAI-compatible plain-string shape
+/// ([`decode_string_content`]); a vendor whose content is structured (e.g.
+/// typed chunk lists) plugs its own decoder in. Decoders own the
+/// reasoning→content boundary via [`SseState::close_reasoning`].
+pub(super) type ContentDecoder = fn(&Value, &mut SseState) -> Vec<StreamEvent>;
+
 pub struct OpenAiProvider {
     client: Client,
     api_key: String,
     base_url: String,
     extra_headers: HeaderMap,
+    /// Vendor seam: reasoning-level → wire `reasoning_effort` translation.
+    effort: EffortTranslation,
+    /// Vendor seam: `delta.content` decoder for the SSE parser.
+    decoder: ContentDecoder,
+    /// Vendor seam: fixed vendor name for listed models. `None` derives the
+    /// vendor from the model id (the OpenRouter `vendor/model` convention).
+    vendor: Option<&'static str>,
 }
 
 use crate::http::retry_after;
@@ -43,7 +63,10 @@ impl OpenAiProvider {
         Self::with_headers(api_key, base_url, OPENROUTER_BASE_URL, headers)
     }
 
-    fn with_headers(
+    /// The vendor-module extension seam: construct the chat base with a
+    /// vendor's default base URL and extra headers. Vendor modules layer
+    /// their remaining specifics through the builder seams below.
+    pub(super) fn with_headers(
         api_key: String,
         base_url: Option<String>,
         default_base: &str,
@@ -54,14 +77,36 @@ impl OpenAiProvider {
             api_key,
             base_url: base_url.unwrap_or_else(|| default_base.to_string()),
             extra_headers,
+            effort: chat_reasoning_effort,
+            decoder: decode_string_content,
+            vendor: None,
         }
+    }
+
+    /// Override the reasoning-level translation (e.g. Mistral's hard binary).
+    pub(super) fn effort_translation(mut self, translate: EffortTranslation) -> Self {
+        self.effort = translate;
+        self
+    }
+
+    /// Override the `delta.content` decoder (e.g. Mistral's typed chunks).
+    pub(super) fn content_decoder(mut self, decoder: ContentDecoder) -> Self {
+        self.decoder = decoder;
+        self
+    }
+
+    /// Fix the vendor name reported on listed models, for vendors whose model
+    /// ids carry no `vendor/` prefix.
+    pub(super) fn vendor_label(mut self, label: &'static str) -> Self {
+        self.vendor = Some(label);
+        self
     }
 
     fn endpoint(&self) -> String {
         format!("{}/chat/completions", self.base_url)
     }
 
-    fn build_request_body(&self, request: &CompletionRequest, stream: bool) -> WireRequest {
+    pub(super) fn build_request_body(&self, request: &CompletionRequest, stream: bool) -> WireRequest {
         let messages = self.convert_messages(&request.messages);
 
         let tools: Vec<WireTool> = request
@@ -84,7 +129,10 @@ impl OpenAiProvider {
             tools: if tools.is_empty() { None } else { Some(tools) },
             temperature: request.temperature,
             stream,
-            reasoning_effort: request.reasoning.and_then(chat_reasoning_effort),
+            // Streaming opts into the terminal usage chunk (§6.3) — without
+            // it OpenAI-compatible streams carry no usage at all.
+            stream_options: stream.then(|| WireStreamOptions { include_usage: true }),
+            reasoning_effort: request.reasoning.and_then(self.effort),
         }
     }
 
@@ -177,6 +225,9 @@ impl OpenAiProvider {
     }
 
     fn resolve_vendor(&self, model_id: &str) -> String {
+        if let Some(label) = self.vendor {
+            return label.to_string();
+        }
         if self.is_openrouter() {
             model_id
                 .split('/')
@@ -239,7 +290,7 @@ impl OpenAiProvider {
     /// capability extraction (OpenRouter's `reasoning` object, a future
     /// vendor's slug map) at the module boundary rather than flagging the
     /// shared provider.
-    async fn list_models_with(
+    pub(super) async fn list_models_with(
         &self,
         reasoning: impl Fn(&WireModel) -> ReasoningCapability,
     ) -> Result<Vec<ModelInfo>, LlmError> {
@@ -300,19 +351,23 @@ impl LlmProvider for OpenAiProvider {
         let api_key = self.api_key.clone();
         let endpoint = self.endpoint();
         let headers = self.extra_headers.clone();
+        // Cross-chunk SSE state: tool events buffered until MessageEnd, the
+        // reasoning→content boundary, the deferred MessageEnd, and the
+        // vendor's content decoder.
+        let state = SseState::with_decoder(self.decoder);
 
         type Inner = EventStream; // Pin<Box<dyn Stream<Item = Result<StreamEvent, LlmError>> + Send>>
 
         enum Phase {
-            Init(Client, String, String, HeaderMap, WireRequest),
+            Init(Client, String, String, HeaderMap, WireRequest, SseState),
             Streaming(Inner),
         }
 
         let lazy = stream::unfold(
-            Phase::Init(client, api_key, endpoint, headers, body),
+            Phase::Init(client, api_key, endpoint, headers, body, state),
             |phase| async move {
                 match phase {
-                    Phase::Init(client, api_key, endpoint, headers, body) => {
+                    Phase::Init(client, api_key, endpoint, headers, body, state) => {
                         let result = client
                             .post(&endpoint)
                             .bearer_auth(&api_key)
@@ -352,31 +407,40 @@ impl LlmProvider for OpenAiProvider {
 
                         info!("openai stream connected");
 
-                        // Cross-chunk SSE state: tool events buffered until
-                        // MessageEnd, and whether a streaming thinking block is
-                        // open so the reasoning→content boundary can finalize it.
-                        let state = SseState::default();
-
-                        let sse = response.bytes_stream().eventsource()
-                            .scan(state, |state, result| {
-                                let events: Vec<Result<StreamEvent, LlmError>> = match result {
-                                    Ok(event) if event.data == SSE_DONE => {
-                                        // Drain any remaining tool events at stream end
-                                        state.tool_buffer.drain(..).map(Ok).collect()
+                        let source = Box::pin(response.bytes_stream().eventsource());
+                        let sse = stream::unfold(
+                            (source, state, false),
+                            |(mut source, mut state, terminated)| async move {
+                                if terminated {
+                                    return None;
+                                }
+                                let events: Vec<Result<StreamEvent, LlmError>> = match source.next().await {
+                                    Some(Ok(event)) if event.data == SSE_DONE => {
+                                        finish_stream(&mut state)
                                     }
-                                    Ok(event) => {
-                                        parse_sse_chunk(&event.data, state)
+                                    Some(Ok(event)) => {
+                                        parse_sse_chunk(&event.data, &mut state)
                                     }
-                                    Err(e) => {
+                                    Some(Err(e)) => {
                                         warn!("SSE stream error: {e}");
                                         vec![Err(LlmError::Stream(e.to_string()))]
                                     }
+                                    // The transport ended without a `[DONE]` line
+                                    // (or usage chunk): release any deferred
+                                    // MessageEnd so a completed turn is committed,
+                                    // not stranded as an uncommitted streaming
+                                    // block. `finish_stream` is inert when `[DONE]`
+                                    // already released it — no double MessageEnd.
+                                    None => {
+                                        let drained = finish_stream(&mut state);
+                                        return (!drained.is_empty())
+                                            .then_some((drained, (source, state, true)));
+                                    }
                                 };
-                                futures::future::ready(Some(events))
-                            })
-                            .flat_map(|events| {
-                                stream::iter(events)
-                            });
+                                Some((events, (source, state, terminated)))
+                            },
+                        )
+                        .flat_map(stream::iter);
 
                         Some((Ok(StreamEvent::Connected), Phase::Streaming(Box::pin(sse))))
                     }
@@ -392,46 +456,146 @@ impl LlmProvider for OpenAiProvider {
 }
 
 /// Cross-chunk SSE decoding state threaded through the stream `scan`.
-#[derive(Default)]
-struct SseState {
-    /// Tool events are buffered until `finish_reason` so they emit after MessageEnd.
+pub(super) struct SseState {
+    /// Tool events are buffered until the deferred MessageEnd so they emit
+    /// after it.
     tool_buffer: Vec<StreamEvent>,
     /// A streaming thinking block is open and not yet finalized. Set when
     /// reasoning is streamed, cleared by the ThinkingEnd emitted at the
     /// reasoning→content boundary.
     reasoning_open: bool,
+    /// Stop reason captured at `finish_reason`, held until the terminal usage
+    /// chunk (or `[DONE]`) releases the MessageEnd. With
+    /// `stream_options.include_usage` the usage arrives one chunk AFTER
+    /// finish_reason, so MessageEnd must wait for it.
+    pending_stop: Option<StopReason>,
+    /// Vendor seam: how this stream's `delta.content` decodes into events.
+    decoder: ContentDecoder,
 }
 
-/// Pull reasoning text out of a delta. OpenRouter sends it two ways: the
-/// flattened `reasoning` string and the richer `reasoning_details` array of
-/// typed objects (each carrying `text` or `summary`). A chunk usually has one
-/// or the other; if both appear we take `reasoning_details` (the richer form)
-/// and ignore the flattened duplicate. A vendor on this chat base that sends
-/// neither (e.g. a non-reasoning OpenAI-compatible model) makes this inert.
+impl Default for SseState {
+    fn default() -> Self {
+        Self::with_decoder(decode_string_content)
+    }
+}
+
+impl SseState {
+    pub(super) fn with_decoder(decoder: ContentDecoder) -> Self {
+        Self {
+            tool_buffer: Vec::new(),
+            reasoning_open: false,
+            pending_stop: None,
+            decoder,
+        }
+    }
+
+    /// Mark a streaming thinking block open (reasoning content arrived).
+    pub(super) fn open_reasoning(&mut self) {
+        self.reasoning_open = true;
+    }
+
+    /// Close an open thinking block, yielding the boundary ThinkingEnd exactly
+    /// once. Inert when no thinking block is open.
+    pub(super) fn close_reasoning(&mut self) -> Option<StreamEvent> {
+        if !self.reasoning_open {
+            return None;
+        }
+        self.reasoning_open = false;
+        Some(StreamEvent::ThinkingEnd)
+    }
+}
+
+/// The reasoning ingest probe (§6.1): try `reasoning_details` (OpenRouter's
+/// typed array — entries carry `text` or `summary`, both optional: the first
+/// streaming chunk may be metadata-only) → `reasoning_content` (the
+/// DeepSeek/Fireworks/Kimi-style string) → `reasoning` (the Together/vLLM
+/// rename). When `reasoning_details` is present it wins outright — the flat
+/// `reasoning` string is a duplicate of it. A vendor that sends none of these
+/// (e.g. a non-reasoning OpenAI-compatible model) makes this inert.
 /// Returns the concatenated reasoning text, empty if none.
 fn reasoning_text(delta: &Value) -> String {
     if let Some(details) = delta["reasoning_details"].as_array() {
-        let mut text = String::new();
-        for detail in details {
-            let piece = detail["text"].as_str().or_else(|| detail["summary"].as_str());
-            if let Some(piece) = piece {
-                text.push_str(piece);
-            }
-        }
-        return text;
+        return details
+            .iter()
+            .filter_map(|d| d["text"].as_str().or_else(|| d["summary"].as_str()))
+            .collect();
+    }
+    if let Some(content) = delta["reasoning_content"].as_str() {
+        return content.to_string();
     }
     delta["reasoning"].as_str().unwrap_or_default().to_string()
 }
 
-fn parse_sse_chunk(data: &str, state: &mut SseState) -> Vec<Result<StreamEvent, LlmError>> {
+/// The default [`ContentDecoder`]: `delta.content` is a plain string. A
+/// reasoning→content boundary finalizes the open thinking block first.
+pub(super) fn decode_string_content(content: &Value, state: &mut SseState) -> Vec<StreamEvent> {
+    let Some(text) = content.as_str() else {
+        return vec![];
+    };
+    if text.is_empty() {
+        return vec![];
+    }
+    let mut events = vec![];
+    events.extend(state.close_reasoning());
+    events.push(StreamEvent::TextDelta { text: text.to_string() });
+    events
+}
+
+/// Read a terminal `usage` object defensively (§6.3): absent/null object ⇒
+/// `None`; absent fields ⇒ zero; `reasoning_tokens` stays `Option` — absent
+/// means `None`, never a fabricated zero.
+fn parse_usage(value: &Value) -> Option<Usage> {
+    let usage = value.as_object()?;
+    let count = |field: &str| usage.get(field).and_then(Value::as_u64).unwrap_or(0) as u32;
+    Some(Usage {
+        input_tokens: count("prompt_tokens"),
+        output_tokens: count("completion_tokens"),
+        reasoning_tokens: usage
+            .get("completion_tokens_details")
+            .and_then(|details| details["reasoning_tokens"].as_u64())
+            .map(|n| n as u32),
+    })
+}
+
+/// Release the deferred MessageEnd with the given usage, preserving the
+/// terminal order: MessageEnd → buffered tool events → ToolUseEnd (for a
+/// tool_calls stop). Inert while no finish_reason has been captured — a usage
+/// chunk cannot conjure a message end, and a double release is impossible.
+fn release_message_end(state: &mut SseState, usage: Usage) -> Vec<Result<StreamEvent, LlmError>> {
+    let Some(stop_reason) = state.pending_stop.take() else {
+        return vec![];
+    };
+    let mut events = vec![Ok(StreamEvent::MessageEnd { usage, stop_reason })];
+    events.extend(state.tool_buffer.drain(..).map(Ok));
+    if stop_reason == StopReason::ToolUse {
+        events.push(Ok(StreamEvent::ToolUseEnd));
+    }
+    events
+}
+
+/// Terminal drain at `[DONE]`. A vendor that never sent a usage chunk still
+/// gets its MessageEnd here (zeroed usage — the stream terminates, never
+/// hangs), followed by any tool events that never saw a finish_reason.
+pub(super) fn finish_stream(state: &mut SseState) -> Vec<Result<StreamEvent, LlmError>> {
+    let mut events = release_message_end(state, Usage::default());
+    events.extend(state.tool_buffer.drain(..).map(Ok));
+    events
+}
+
+pub(super) fn parse_sse_chunk(data: &str, state: &mut SseState) -> Vec<Result<StreamEvent, LlmError>> {
     let value: Value = match serde_json::from_str(data) {
         Ok(v) => v,
         Err(_) => return vec![],
     };
 
-    let choice = match value["choices"].get(0) {
-        Some(c) => c,
-        None => return vec![],
+    // With `stream_options.include_usage`, the terminal usage chunk arrives
+    // AFTER the finish_reason chunk, with a `usage` object and EMPTY `choices`
+    // — recognize it and release the deferred MessageEnd, don't drop it.
+    let Some(choice) = value["choices"].get(0) else {
+        return match parse_usage(&value["usage"]) {
+            Some(usage) => release_message_end(state, usage),
+            None => vec![],
+        };
     };
     let delta = &choice["delta"];
 
@@ -440,33 +604,19 @@ fn parse_sse_chunk(data: &str, state: &mut SseState) -> Vec<Result<StreamEvent, 
     // Reasoning precedes content. Emit it first and mark the thinking block open.
     let reasoning = reasoning_text(delta);
     if !reasoning.is_empty() {
-        state.reasoning_open = true;
+        state.open_reasoning();
         events.push(Ok(StreamEvent::ThinkingDelta { text: reasoning }));
     }
 
-    // Text content. A reasoning→content boundary finalizes the thinking block.
-    if let Some(content) = delta["content"].as_str()
-        && !content.is_empty()
-    {
-        if state.reasoning_open {
-            state.reasoning_open = false;
-            events.push(Ok(StreamEvent::ThinkingEnd));
-        }
-        events.push(Ok(StreamEvent::TextDelta {
-            text: content.to_string(),
-        }));
-    }
-
-    if !events.is_empty() {
-        return events;
-    }
+    // Content: the vendor decoder maps `delta.content` into text (and, for
+    // structured vendors, thinking) events, owning the reasoning→content
+    // boundary.
+    let decode = state.decoder;
+    events.extend(decode(&delta["content"], state).into_iter().map(Ok));
 
     // Tool calls are buffered until MessageEnd. Their arrival also ends reasoning.
     if let Some(tool_calls) = delta["tool_calls"].as_array() {
-        if state.reasoning_open {
-            state.reasoning_open = false;
-            events.push(Ok(StreamEvent::ThinkingEnd));
-        }
+        events.extend(state.close_reasoning().map(Ok));
         for tc in tool_calls {
             debug!(tool_call = ?tc, "openai tool_call chunk");
             if let Some(name) = tc["function"]["name"].as_str() {
@@ -484,10 +634,11 @@ fn parse_sse_chunk(data: &str, state: &mut SseState) -> Vec<Result<StreamEvent, 
                 });
             }
         }
-        return events;
     }
 
-    // Finish reason: close reasoning, then MessageEnd, then buffered tool events.
+    // Finish reason: close reasoning and capture the stop reason, but DEFER
+    // MessageEnd — the usage chunk (or `[DONE]`) releases it. A vendor that
+    // carries usage on the finish chunk itself releases immediately.
     if let Some(reason) = choice["finish_reason"].as_str() {
         let stop_reason = match reason {
             "tool_calls" => StopReason::ToolUse,
@@ -495,27 +646,12 @@ fn parse_sse_chunk(data: &str, state: &mut SseState) -> Vec<Result<StreamEvent, 
             _ => StopReason::EndTurn,
         };
 
-        if state.reasoning_open {
-            state.reasoning_open = false;
-            events.push(Ok(StreamEvent::ThinkingEnd));
+        events.extend(state.close_reasoning().map(Ok));
+        state.pending_stop = Some(stop_reason);
+
+        if let Some(usage) = parse_usage(&value["usage"]) {
+            events.extend(release_message_end(state, usage));
         }
-
-        events.push(Ok(StreamEvent::MessageEnd {
-            usage: Usage::default(),
-            stop_reason,
-        }));
-
-        // Emit buffered tool events after MessageEnd
-        for event in state.tool_buffer.drain(..) {
-            events.push(Ok(event));
-        }
-
-        // Emit ToolUseEnd if this was a tool_use stop
-        if reason == "tool_calls" {
-            events.push(Ok(StreamEvent::ToolUseEnd));
-        }
-
-        return events;
     }
 
     events
@@ -524,7 +660,7 @@ fn parse_sse_chunk(data: &str, state: &mut SseState) -> Vec<Result<StreamEvent, 
 // --- Wire types for OpenAI API serialization ---
 
 #[derive(Serialize)]
-struct WireRequest {
+pub(super) struct WireRequest {
     model: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     max_tokens: Option<u32>,
@@ -535,7 +671,18 @@ struct WireRequest {
     temperature: Option<f32>,
     stream: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    stream_options: Option<WireStreamOptions>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     reasoning_effort: Option<String>,
+}
+
+/// Chat-completions streaming opt-ins. `include_usage` requests the terminal
+/// usage chunk (§6.3) — sent on every streaming request; a vendor that
+/// ignores it simply never sends the chunk and `[DONE]` releases MessageEnd
+/// with zeroed usage instead.
+#[derive(Serialize)]
+struct WireStreamOptions {
+    include_usage: bool,
 }
 
 #[derive(Serialize)]
@@ -581,8 +728,8 @@ struct WireModelsResponse {
 }
 
 #[derive(Deserialize)]
-struct WireModel {
-    id: String,
+pub(super) struct WireModel {
+    pub(super) id: String,
     name: Option<String>,
     /// OpenRouter's per-model reasoning descriptor. Absent on chat bases whose
     /// `/models` endpoint carries no capability data (e.g. the OpenAI-branded
@@ -628,7 +775,7 @@ fn chat_reasoning_effort(level: ReasoningLevel) -> Option<String> {
 /// truth for reading `api_key`/`base_url` across the fallible operations of
 /// the modules on this base. `provider_type` names the provider in the
 /// missing-key error.
-fn provider_from_config(
+pub(super) fn provider_from_config(
     config: &Value,
     provider_type: &str,
     ctor: fn(String, Option<String>) -> OpenAiProvider,
@@ -859,9 +1006,9 @@ mod sse_reasoning_tests {
     }
 
     /// A finish_reason after streamed reasoning finalizes the thinking block
-    /// before MessageEnd.
+    /// immediately; MessageEnd is deferred to the usage chunk / `[DONE]`.
     #[test]
-    fn finish_after_reasoning_emits_thinking_end_then_message_end() {
+    fn finish_after_reasoning_emits_thinking_end_then_deferred_message_end() {
         let mut state = SseState::default();
         parse(
             json!({ "choices": [{ "delta": { "reasoning": "thinking" } }] }),
@@ -871,10 +1018,252 @@ mod sse_reasoning_tests {
             json!({ "choices": [{ "delta": {}, "finish_reason": "stop" }] }),
             &mut state,
         );
+        assert!(matches!(events.as_slice(), [StreamEvent::ThinkingEnd]));
+
+        let done: Vec<StreamEvent> = finish_stream(&mut state)
+            .into_iter()
+            .map(|r| r.expect("terminal drain is clean"))
+            .collect();
+        assert!(matches!(done.as_slice(), [StreamEvent::MessageEnd { .. }]));
+    }
+
+    /// Probe leg 2 (§6.1): the `reasoning_content` string (DeepSeek/Fireworks
+    /// vocabulary) becomes a ThinkingDelta.
+    #[test]
+    fn reasoning_content_string_becomes_thinking_delta() {
+        let mut state = SseState::default();
+        let events = parse(
+            json!({ "choices": [{ "delta": { "reasoning_content": "mulling" } }] }),
+            &mut state,
+        );
+        assert!(matches!(events.as_slice(), [StreamEvent::ThinkingDelta { text }] if text == "mulling"));
+    }
+
+    /// The first OpenRouter `reasoning_details` chunk may be metadata-only —
+    /// content fields are optional. No thinking event, no open block.
+    #[test]
+    fn metadata_only_reasoning_details_chunk_is_inert() {
+        let mut state = SseState::default();
+        let events = parse(
+            json!({ "choices": [{ "delta": { "reasoning_details": [
+                { "type": "reasoning.encrypted", "id": "rd_1", "format": "google-gemini-v1" }
+            ] } }] }),
+            &mut state,
+        );
+        assert!(events.is_empty());
+
+        // The next content chunk must not emit a spurious ThinkingEnd.
+        let next = parse(
+            json!({ "choices": [{ "delta": { "content": "answer" } }] }),
+            &mut state,
+        );
+        assert!(matches!(next.as_slice(), [StreamEvent::TextDelta { text }] if text == "answer"));
+    }
+
+    /// A delta with none of the probe fields is inert — vendors without
+    /// reasoning never trip the probe.
+    #[test]
+    fn delta_without_reasoning_fields_is_inert() {
+        let mut state = SseState::default();
+        let events = parse(
+            json!({ "choices": [{ "delta": { "role": "assistant" } }] }),
+            &mut state,
+        );
+        assert!(events.is_empty());
+    }
+}
+
+/// The chat-base usage support (§6.3): `stream_options.include_usage` on every
+/// streaming request, and the deferred MessageEnd released by the terminal
+/// usage chunk (empty `choices`) or `[DONE]`.
+#[cfg(test)]
+mod usage_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn parse(chunk: Value, state: &mut SseState) -> Vec<StreamEvent> {
+        parse_sse_chunk(&chunk.to_string(), state)
+            .into_iter()
+            .map(|r| r.expect("chunk parses cleanly"))
+            .collect()
+    }
+
+    fn drain(state: &mut SseState) -> Vec<StreamEvent> {
+        finish_stream(state)
+            .into_iter()
+            .map(|r| r.expect("terminal drain is clean"))
+            .collect()
+    }
+
+    fn request(reasoning: Option<ReasoningLevel>) -> CompletionRequest {
+        CompletionRequest {
+            model: "test-model".into(),
+            messages: vec![],
+            tools: vec![],
+            max_tokens: None,
+            temperature: None,
+            stream: true,
+            reasoning,
+        }
+    }
+
+    /// Request golden: every streaming request opts into the terminal usage
+    /// chunk; a non-streaming body carries no `stream_options` at all.
+    #[test]
+    fn streaming_request_sends_include_usage() {
+        let provider = OpenAiProvider::openrouter("test-key".into(), None);
+        let streaming = serde_json::to_value(provider.build_request_body(&request(None), true))
+            .expect("request serializes");
+        assert_eq!(streaming["stream_options"], json!({ "include_usage": true }));
+
+        let blocking = serde_json::to_value(provider.build_request_body(&request(None), false))
+            .expect("request serializes");
+        assert!(blocking.get("stream_options").is_none());
+    }
+
+    /// finish_reason defers MessageEnd; the empty-choices usage chunk releases
+    /// it carrying real token counts including reasoning_tokens. `[DONE]`
+    /// afterwards releases nothing twice.
+    #[test]
+    fn usage_chunk_releases_deferred_message_end() {
+        let mut state = SseState::default();
+        parse(json!({ "choices": [{ "delta": { "content": "hi" } }] }), &mut state);
+
+        let finish = parse(
+            json!({ "choices": [{ "delta": {}, "finish_reason": "stop" }], "usage": null }),
+            &mut state,
+        );
+        assert!(finish.is_empty(), "MessageEnd is deferred past finish_reason");
+
+        let events = parse(
+            json!({ "choices": [], "usage": {
+                "prompt_tokens": 12,
+                "completion_tokens": 34,
+                "completion_tokens_details": { "reasoning_tokens": 7 }
+            } }),
+            &mut state,
+        );
         assert!(matches!(
             events.as_slice(),
-            [StreamEvent::ThinkingEnd, StreamEvent::MessageEnd { .. }]
+            [StreamEvent::MessageEnd { usage, stop_reason: StopReason::EndTurn }]
+                if usage.input_tokens == 12
+                    && usage.output_tokens == 34
+                    && usage.reasoning_tokens == Some(7)
         ));
+
+        assert!(drain(&mut state).is_empty(), "no second MessageEnd at [DONE]");
+    }
+
+    /// The terminal event order is pinned across the deferral: MessageEnd →
+    /// buffered tool events → ToolUseEnd, with the usage chunk supplying the
+    /// counts. An absent `completion_tokens_details` yields None, never zero.
+    #[test]
+    fn tool_event_order_preserved_across_deferral() {
+        let mut state = SseState::default();
+        parse(
+            json!({ "choices": [{ "delta": { "tool_calls": [
+                { "id": "call_1", "function": { "name": "search", "arguments": "" } }
+            ] } }] }),
+            &mut state,
+        );
+        parse(
+            json!({ "choices": [{ "delta": { "tool_calls": [
+                { "function": { "arguments": "{\"q\":1}" } }
+            ] } }] }),
+            &mut state,
+        );
+
+        let finish = parse(
+            json!({ "choices": [{ "delta": {}, "finish_reason": "tool_calls" }] }),
+            &mut state,
+        );
+        assert!(finish.is_empty(), "tool events stay buffered until MessageEnd releases");
+
+        let events = parse(
+            json!({ "choices": [], "usage": { "prompt_tokens": 1, "completion_tokens": 2 } }),
+            &mut state,
+        );
+        assert!(matches!(
+            events.as_slice(),
+            [
+                StreamEvent::MessageEnd { usage, stop_reason: StopReason::ToolUse },
+                StreamEvent::ToolUseStart { id, name },
+                StreamEvent::ToolUseInputDelta { json },
+                StreamEvent::ToolUseEnd,
+            ] if usage.input_tokens == 1
+                && usage.reasoning_tokens.is_none()
+                && id == "call_1"
+                && name == "search"
+                && json == "{\"q\":1}"
+        ));
+    }
+
+    /// A vendor that never sends the usage chunk (include_usage unsupported):
+    /// `[DONE]` still releases MessageEnd with zeroed usage — never a hang.
+    #[test]
+    fn done_without_usage_chunk_still_terminates() {
+        let mut state = SseState::default();
+        parse(json!({ "choices": [{ "delta": { "content": "hi" } }] }), &mut state);
+        let finish = parse(
+            json!({ "choices": [{ "delta": {}, "finish_reason": "stop" }] }),
+            &mut state,
+        );
+        assert!(finish.is_empty());
+
+        let done = drain(&mut state);
+        assert!(matches!(
+            done.as_slice(),
+            [StreamEvent::MessageEnd { usage, stop_reason: StopReason::EndTurn }]
+                if usage.input_tokens == 0
+                    && usage.output_tokens == 0
+                    && usage.reasoning_tokens.is_none()
+        ));
+    }
+
+    /// Transport drop after a deferred finish_reason: the natural end of the
+    /// event stream (`source` → `None`) invokes the same terminal drain as
+    /// `[DONE]`, so a completed turn's MessageEnd is released and its content is
+    /// committed rather than stranded as an uncommitted streaming block. This
+    /// pins the exact fallback the stream wiring's `None` arm calls.
+    #[test]
+    fn transport_end_without_done_releases_deferred_message_end() {
+        let mut state = SseState::default();
+        parse(json!({ "choices": [{ "delta": { "content": "hi" } }] }), &mut state);
+        let finish = parse(
+            json!({ "choices": [{ "delta": {}, "finish_reason": "stop" }] }),
+            &mut state,
+        );
+        assert!(finish.is_empty(), "MessageEnd deferred past finish_reason");
+
+        // The transport ends without `[DONE]`; the wiring drains here.
+        let drained = drain(&mut state);
+        assert!(matches!(
+            drained.as_slice(),
+            [StreamEvent::MessageEnd { stop_reason: StopReason::EndTurn, .. }]
+        ));
+
+        // A stream that already released (via `[DONE]`) drains to nothing — the
+        // `None` arm's second call cannot double-emit.
+        assert!(drain(&mut state).is_empty(), "no double MessageEnd on transport end");
+    }
+
+    /// A vendor that carries usage on the finish_reason chunk itself releases
+    /// MessageEnd immediately — no wait for a chunk that will never come.
+    #[test]
+    fn usage_on_finish_chunk_releases_immediately() {
+        let mut state = SseState::default();
+        let events = parse(
+            json!({ "choices": [{ "delta": {}, "finish_reason": "stop" }], "usage": {
+                "prompt_tokens": 5, "completion_tokens": 9
+            } }),
+            &mut state,
+        );
+        assert!(matches!(
+            events.as_slice(),
+            [StreamEvent::MessageEnd { usage, stop_reason: StopReason::EndTurn }]
+                if usage.input_tokens == 5 && usage.output_tokens == 9
+        ));
+        assert!(drain(&mut state).is_empty(), "no second MessageEnd at [DONE]");
     }
 }
 
