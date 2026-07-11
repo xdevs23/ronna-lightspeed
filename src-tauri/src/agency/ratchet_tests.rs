@@ -234,11 +234,37 @@ async fn user_message_after_a_status_cap_fires_again() {
     assert_eq!(outcome.cursor, user);
 }
 
+/// F (§12): an approval-request tail rests — awaiting the `None` variant
+/// parks the turn axis without parking the cursor. (The covered call here
+/// is already resolved so only the tail's own ask is in play.)
+#[tokio::test]
+async fn approval_request_tail_rests() {
+    let mut o = Oracle::new().await;
+    o.user_text("go").await;
+    let call = o.call("c1").await;
+    o.result("c1").await;
+    let request = o
+        .ctx
+        .store
+        .insert_approval_request_block(o.ctx.conversation_id, call)
+        .await
+        .unwrap();
+
+    let outcome = o.drive().await;
+    assert!(!outcome.owes_turn, "a tail awaiting a human's UI action never fires a turn");
+    assert!(!outcome.parked, "the request is cursor-inert");
+    assert_eq!(outcome.cursor, request);
+    o.expect_silence();
+}
+
 #[tokio::test]
 async fn empty_ledger_rests() {
     let o = Oracle::new().await;
     let outcome = o.drive().await;
-    assert_eq!(outcome, super::ratchet::Outcome { cursor: 0, owes_turn: false, parked: false });
+    assert_eq!(
+        outcome,
+        super::ratchet::Outcome { cursor: 0, owes_turn: false, parked: false, awaiting: None }
+    );
 }
 
 /// The gate reads the tail ONLY once the cursor drains: a model-owed tail
@@ -362,7 +388,7 @@ async fn edit_fork_confirms_inherited_history_and_drives_only_the_edit() {
 }
 
 #[tokio::test]
-async fn new_thread_fork_confirms_the_pre_group_tail_and_drives_the_copy() {
+async fn new_thread_fork_confirms_nothing_and_derives_its_own_ledger() {
     let (source, anchor) = driven_source().await;
     let source_ledger = source.ledger_ids().await;
 
@@ -374,10 +400,11 @@ async fn new_thread_fork_confirms_the_pre_group_tail_and_drives_the_copy() {
         .unwrap();
     let mut fork = source.scoped_to(fork_id);
 
-    // The transaction junctions the system prompt before the deep-copied
-    // group — that IS the inherited tail the cursor confirms.
+    // Nothing is junction-inherited from the source — the prompt and the
+    // deep-copied group are fork-authored and never driven by anyone, so
+    // under §3.2 nothing is confirmed: the cursor starts at 0.
     let fork_ledger = fork.ledger_ids().await;
-    assert_eq!(fork.cursor().await, fork_ledger[0], "cursor == the block placed before the new group");
+    assert_eq!(fork.cursor().await, 0, "no inherited history — nothing confirmed");
 
     let outcome = fork.drive().await;
     assert!(outcome.owes_turn);
@@ -385,6 +412,68 @@ async fn new_thread_fork_confirms_the_pre_group_tail_and_drives_the_copy() {
     fork.expect_silence();
 
     assert_eq!(source.ledger_ids().await, source_ledger, "source blocks undisturbed by the deep copy");
+}
+
+/// §3.2 as corrected — the fork cursor CAP, on an interrupt-shaped source:
+/// a dangling unresolved call, the interrupt's status cap, then a later user
+/// group. The source confirmed only up to the block BEFORE the dangle, so
+/// the fork's cursor must sit there too — never at the inherited tail, which
+/// would declare the dangling call confirmed (the forbidden skip-ahead: an
+/// unpaired tool use on the wire forever). The fork's first drive re-drives
+/// the dangle (the heal path) and, once a result lands, proceeds — while the
+/// source stays undisturbed.
+#[tokio::test]
+async fn fork_cursor_never_passes_what_the_source_confirmed() {
+    let mut o = Oracle::new().await;
+    let user = o.user_text("run it").await;
+    o.call("h-dangle").await;
+    let outcome = o.drive().await;
+    assert!(outcome.parked, "the source parks on the dangling call");
+    assert_eq!(outcome.cursor, user);
+    o.expect_wakeup("h-dangle");
+
+    // The interrupt caps the frontier; the user appends and forks — the
+    // source (latched in real life) is never driven again.
+    o.status("interrupted").await;
+    let anchor = o
+        .ctx
+        .store
+        .insert_user_blocks(o.ctx.conversation_id, vec![InputBlock::Text { content: "continue".into() }])
+        .await
+        .unwrap()[0];
+    let source_ledger = o.ledger_ids().await;
+
+    let fork_id = o
+        .ctx
+        .store
+        .fork_continuation(o.ctx.conversation_id, anchor, Continuation::Rerun, ModelOverride::default())
+        .await
+        .unwrap();
+    let mut fork = o.scoped_to(fork_id);
+
+    assert_eq!(
+        fork.cursor().await,
+        user,
+        "capped at the source's confirmed cursor — at/before the dangling call, never the inherited tail"
+    );
+
+    // The heal path: the fork's first drive re-drives the dangle and re-emits.
+    let outcome = fork.drive().await;
+    assert!(outcome.parked);
+    assert!(!outcome.owes_turn, "no turn while the inherited call dangles");
+    fork.expect_wakeup("h-dangle");
+
+    // A result lands in the fork — it proceeds to the settled tail.
+    let healed = fork.result("h-dangle").await;
+    let outcome = fork.drive().await;
+    assert!(outcome.owes_turn, "exactly one turn against the settled ledger");
+    assert!(!outcome.parked);
+    assert_eq!(outcome.cursor, healed);
+    fork.expect_silence();
+
+    // The source is undisturbed: same ledger, same cursor, still dangling.
+    assert_eq!(o.ledger_ids().await, source_ledger);
+    assert_eq!(o.cursor().await, user);
 }
 
 /// Editing the very first group inherits nothing — the cursor stays 0 and

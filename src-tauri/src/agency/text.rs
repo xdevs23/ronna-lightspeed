@@ -6,13 +6,12 @@ use super::{Agency, Awaiting};
 /// or system's text is a finished utterance that awaits nothing.
 #[derive(Debug, Clone)]
 pub struct Text {
-    pub id: i64,
     pub role: Option<Role>,
 }
 
 impl Text {
     pub(super) fn parse(block: &Block) -> Self {
-        Self { id: block.id, role: block.role }
+        Self { role: block.role }
     }
 }
 

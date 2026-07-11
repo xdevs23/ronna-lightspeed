@@ -34,8 +34,10 @@ impl ToolCall {
 
     /// Does a result or error for this call follow it in the ledger?
     /// Keyed on the specific `tool_call_id`, never on kind alone — an
-    /// unrelated result landing later must never settle this call.
-    fn resolved_in(&self, ledger: &[Block]) -> bool {
+    /// unrelated result landing later must never settle this call. THE
+    /// resolution discipline: the approval kinds' routing and the runner's
+    /// ledger idempotency all answer through this one predicate.
+    pub fn resolved_in(&self, ledger: &[Block]) -> bool {
         ledger
             .iter()
             .skip_while(|b| b.id != self.id)
@@ -66,5 +68,13 @@ impl Agency for ToolCall {
             tool_call_id: self.tool_call_id.clone(),
         });
         Ok(false)
+    }
+
+    /// The deferred body IS the block's own `run()` — the ONE execution
+    /// path (§7 step 2): the walk's unwind re-emits the same wakeup the
+    /// cursor emits, and the runner chokepoint stays the only place a tool
+    /// body executes.
+    async fn run_post_gate(&self, ctx: &AgencyCtx) -> Result<(), StoreError> {
+        self.run(ctx).await.map(|_| ())
     }
 }

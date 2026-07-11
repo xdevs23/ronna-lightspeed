@@ -3,13 +3,13 @@ use std::sync::Mutex;
 
 use tauri::Manager;
 
-use crate::agency::{ratchet, AgencyCtx};
-use crate::chat::{BusEvent, InputBlock, Role};
+use crate::agency::{ratchet, redispatch, Agency, AgencyCtx, BlockKind};
+use crate::chat::{ApprovalChoice, BusEvent, InputBlock, Role};
 use crate::llm::{ProviderRegistry, ProviderRequest, ProviderTx};
 use crate::llm::types::StopReason;
 use crate::reactive;
 use crate::reactivity::{create_signal, ReadSignal, WriteSignal};
-use crate::store::Store;
+use crate::store::{Store, StoreError};
 use crate::tools;
 
 /// Global event bus — dual-fan-out to frontend (IPC) and backend (broadcast).
@@ -41,6 +41,13 @@ impl EventBus {
     /// Backend subscription — returns a receiver for the Lattice reactor.
     pub(crate) fn subscribe_internal(&self) -> tokio::sync::broadcast::Receiver<BusEvent> {
         self.broadcast.subscribe()
+    }
+
+    /// How many backend receivers are live — lets tests await a spawned
+    /// subscriber loop deterministically instead of sleeping.
+    #[cfg(test)]
+    pub(crate) fn receiver_count(&self) -> usize {
+        self.broadcast.receiver_count()
     }
 
     /// Assign a monotonic sequence number and send the event.
@@ -179,6 +186,9 @@ impl ConversationActor {
             BusEvent::ToolCallReceived { tool_call_id, name, input, .. } => {
                 self.handle_tool_call_received(&tool_call_id, &name, &input).await;
             }
+            BusEvent::ApprovalSubmitted { request_block_id, decision, system_reason, user_reason, .. } => {
+                self.handle_approval_submitted(request_block_id, decision, system_reason, user_reason).await;
+            }
             BusEvent::InterruptRequested { .. } => self.handle_interrupt().await,
             BusEvent::UnlatchRequested { .. } | BusEvent::UnlatchAll { .. } => {
                 self.handle_unlatch();
@@ -248,15 +258,53 @@ impl ConversationActor {
     }
 
     async fn handle_tool_call_received(&self, tool_call_id: &str, name: &str, input: &str) {
+        let ctx = self.agency_ctx();
+        let registry = self.app.state::<tools::ToolRegistry>();
+        match insert_streamed_tool_call(
+            &ctx,
+            &registry,
+            self.read_latched.get(),
+            tool_call_id.to_string(),
+            name.to_owned(),
+            input.to_owned(),
+        )
+        .await
+        {
+            Ok(block_id) => {
+                tracing::info!(conversation_id = self.id, tool_call_id, name, block_id, "tool call block inserted");
+            }
+            Err(e) => {
+                tracing::error!(conversation_id = self.id, tool_call_id, error = %e, "tool call insert failed");
+            }
+        }
+    }
+
+    async fn handle_approval_submitted(
+        &self,
+        request_block_id: i64,
+        decision: ApprovalChoice,
+        system_reason: Option<String>,
+        user_reason: Option<String>,
+    ) {
         let store = self.app.state::<Store>();
-        let tool_call_id = tool_call_id.to_string();
+        match submit_approval(&store, self.id, request_block_id, decision, system_reason, user_reason).await {
+            Ok(block_id) => {
+                tracing::info!(conversation_id = self.id, request_block_id, block_id, ?decision, "approval decision recorded");
+            }
+            Err(e) => {
+                tracing::warn!(conversation_id = self.id, request_block_id, error = %e, "approval decision rejected");
+            }
+        }
+    }
 
-        let _ = store.insert_tool_call_block(
-            self.id, Role::Assistant,
-            tool_call_id.clone(), name.to_owned(), input.to_owned(),
-        ).await;
-
-        tracing::info!(conversation_id = self.id, tool_call_id = %tool_call_id, name, "tool call block inserted");
+    fn agency_ctx(&self) -> AgencyCtx {
+        let store = self.app.state::<Store>();
+        let bus = self.app.state::<std::sync::Arc<EventBus>>();
+        AgencyCtx {
+            conversation_id: self.id,
+            store: store.inner().clone(),
+            bus: bus.inner().clone(),
+        }
     }
 
     async fn handle_interrupt(&mut self) {
@@ -461,11 +509,13 @@ fn settle_stream_end(streaming: &mut bool, latch: &WriteSignal<bool>, errored: b
     }
 }
 
-/// One scheduler tick: rest while latched (the whole ratchet runs only
-/// unlatched — §5), otherwise drive the ratchet and signal the actor when
-/// the frontier gate owes a turn. Returns the drive's Outcome for the
+/// One scheduler tick: rest while latched (the whole ratchet family runs
+/// only unlatched — §5), otherwise drive the cursor, signal the actor when
+/// the frontier gate owes a turn, and run the redispatch walk — which rides
+/// the same tick but is ungated by the model-turn axis, so deferred work
+/// resumes even when no turn is owed. Returns the drive's Outcome for the
 /// state broadcaster to consume; None when nothing was driven.
-async fn scheduler_tick(
+pub(crate) async fn scheduler_tick(
     ctx: &AgencyCtx,
     latched: bool,
     blocks_ready: &tokio::sync::mpsc::UnboundedSender<()>,
@@ -473,7 +523,7 @@ async fn scheduler_tick(
     if latched {
         return None;
     }
-    match ratchet::drive(ctx).await {
+    let outcome = match ratchet::drive(ctx).await {
         Ok(outcome) => {
             tracing::debug!(conversation_id = ctx.conversation_id, ?outcome, "scheduler tick");
             if outcome.owes_turn {
@@ -485,7 +535,72 @@ async fn scheduler_tick(
             tracing::error!(conversation_id = ctx.conversation_id, error = %e, "scheduler: ratchet drive failed");
             None
         }
+    };
+    if let Err(e) = redispatch::walk(ctx).await {
+        tracing::error!(conversation_id = ctx.conversation_id, error = %e, "scheduler: redispatch walk failed");
     }
+    outcome
+}
+
+/// Insert a streamed tool-call block, then drive its `run()` once — the
+/// live-tail drive (docs/block-agency.md §6.1) shared by BOTH insert sites
+/// (ingestion for HTTP providers, the actor's ToolCallReceived for
+/// subprocess providers): insert-first, then act. Each sibling call emits
+/// its wakeup AT INSERT, which is what keeps parallel calls parallel — the
+/// cursor's re-drive alone would serialize them behind the first unresolved
+/// call. The runner's ledger idempotency collapses the two triggers into
+/// one execution. The `interactive` stamp (§2.2) is read off the tool
+/// definition here, the one seam with registry access. The drive honors the
+/// latch (§5 — a full short-circuit): latched, the block is RECORDED and
+/// nothing acts — recording data is not orchestration — and the dangle
+/// heals on the next unlatch via the cursor.
+pub(crate) async fn insert_streamed_tool_call<R: tauri::Runtime>(
+    ctx: &AgencyCtx,
+    registry: &tools::ToolRegistry<R>,
+    latched: bool,
+    tool_call_id: String,
+    name: String,
+    input: String,
+) -> Result<i64, StoreError> {
+    let interactive = registry.get(&name).is_some_and(|handler| handler.interactive());
+    let block_id = ctx
+        .store
+        .insert_tool_call_block(ctx.conversation_id, Role::Assistant, tool_call_id, name, input, interactive)
+        .await?;
+    if latched {
+        return Ok(block_id);
+    }
+    if let Some(block) = ctx.store.find_block(block_id).await? {
+        let _ = BlockKind::from_block(&block).run(ctx).await?;
+    }
+    Ok(block_id)
+}
+
+/// The approval submit step (docs/block-agency.md §7 step 2):
+/// conditional-append the decision — append-if-undecided, the loser of a
+/// race gets a clean error — and, on denied, resolve the originating call
+/// with its tool error in the SAME atomic step, so the walk never runs a
+/// denied body and the model reads who denied and why.
+pub(crate) async fn submit_approval(
+    store: &Store,
+    conversation_id: i64,
+    request_block_id: i64,
+    decision: ApprovalChoice,
+    system_reason: Option<String>,
+    user_reason: Option<String>,
+) -> Result<i64, StoreError> {
+    let denial_error = matches!(decision, ApprovalChoice::Denied)
+        .then(|| crate::agency::denial_error_text(system_reason.as_deref(), user_reason.as_deref()));
+    store
+        .insert_approval_decision_block(
+            conversation_id,
+            request_block_id,
+            decision,
+            system_reason,
+            user_reason,
+            denial_error,
+        )
+        .await
 }
 
 /// Turn scheduler — the SINGLE ratchet driver for its conversation. Two
@@ -535,12 +650,15 @@ async fn run_state_broadcaster(
 
     reactive! {
         let latched = read_latched.get();
-        let work_due = read_outcome.get().is_some_and(|o| o.owes_turn || o.parked);
+        let outcome = read_outcome.get();
+        let work_due = outcome.is_some_and(|o| o.owes_turn || o.parked);
+        let awaiting = outcome.and_then(|o| o.awaiting);
 
         bus.send(BusEvent::ConversationState {
             conversation_id: conv_id,
             latched,
             work_due,
+            awaiting,
         });
     }
 }
@@ -600,7 +718,7 @@ impl PerConversationActor for ConversationActor {
     }
 
     handles![
-        DraftPromoted, BlocksAppended, ToolCallReceived,
+        DraftPromoted, BlocksAppended, ToolCallReceived, ApprovalSubmitted,
         InterruptRequested, UnlatchRequested, UnlatchAll,
         StreamDone, StreamError, StreamClosed,
     ];
@@ -873,6 +991,31 @@ pub(crate) fn unlatch_all(
     Ok(())
 }
 
+/// IPC: submit the human's decision on an approval request.
+///
+/// Pure intent — emits `ApprovalSubmitted` on the bus. The conversation
+/// actor validates the request and appends the decision (and, on denied,
+/// the originating call's tool error); the redispatch walk picks up an
+/// approved route on the next tick.
+#[tauri::command]
+pub(crate) fn submit_approval_decision(
+    conversation_id: i64,
+    request_block_id: i64,
+    decision: ApprovalChoice,
+    system_reason: Option<String>,
+    user_reason: Option<String>,
+    bus: tauri::State<'_, std::sync::Arc<EventBus>>,
+) -> Result<(), String> {
+    bus.send(BusEvent::ApprovalSubmitted {
+        conversation_id,
+        request_block_id,
+        decision,
+        system_reason,
+        user_reason,
+    });
+    Ok(())
+}
+
 /// IPC: promote a saved draft and start the turn loop.
 ///
 /// Pure intent — emits `DraftPromoted` on the bus. The conversation actor
@@ -1002,6 +1145,31 @@ mod tests {
         assert!(!outcome.owes_turn);
         assert!(rx.try_recv().is_err(), "a parked drive never signals a turn");
         o.expect_wakeup("c1");
+    }
+
+    /// §5/§6.1: the live-tail drive honors the latch — latched, the streamed
+    /// call block is RECORDED (data, not orchestration) but nothing acts: no
+    /// wakeup, no cursor movement. The dangle heals on the next unlatch.
+    #[tokio::test]
+    async fn latched_live_tail_records_the_block_and_drives_nothing() {
+        let mut o = Oracle::new().await;
+        o.user_text("go").await;
+
+        let registry = tools::ToolRegistry::<tauri::Wry>::new();
+        let block_id = insert_streamed_tool_call(
+            &o.ctx,
+            &registry,
+            true,
+            "raced".into(),
+            "read_file".into(),
+            "{}".into(),
+        )
+        .await
+        .unwrap();
+
+        assert!(o.ledger_ids().await.contains(&block_id), "the block IS recorded");
+        o.expect_silence();
+        assert_eq!(o.cursor().await, 0, "the cursor never moves while latched");
     }
 
     /// §5: a normal stream end (done or closed) never re-latches. The

@@ -959,6 +959,7 @@ pub fn run() {
             unlink_conversation,
             list_branch_points,
             turns::interrupt_conversation,
+            turns::submit_approval_decision,
             turns::unlatch_conversation,
             turns::unlatch_all,
             turns::subscribe_event_bus,

@@ -20,6 +20,11 @@ pub struct Outcome {
     /// The drive stopped before confirming the tail — a block reported
     /// not-done (or its run() failed); a fresh tick re-drives it.
     pub parked: bool,
+    /// The tail block's own ask, straight off `awaiting()` — published on
+    /// `ConversationState` so the frontend can tell an out-of-band ask
+    /// (chat box disabled) from a human chat reply. Orthogonal to
+    /// `owes_turn`, which additionally requires the drained cursor.
+    pub awaiting: Option<Awaiting>,
 }
 
 /// Drive the ledger forward, inclusively, from the persisted cursor.
@@ -66,12 +71,12 @@ pub async fn drive(ctx: &AgencyCtx) -> Result<Outcome, StoreError> {
         }
     }
 
-    let owes_turn = !parked
-        && ledger
-            .last()
-            .is_some_and(|tail| BlockKind::from_block(tail).awaiting() == Some(Awaiting::Model));
+    let awaiting = ledger
+        .last()
+        .and_then(|tail| BlockKind::from_block(tail).awaiting());
+    let owes_turn = !parked && awaiting == Some(Awaiting::Model);
 
-    Ok(Outcome { cursor, owes_turn, parked })
+    Ok(Outcome { cursor, owes_turn, parked, awaiting })
 }
 
 /// The frontier oracle (§12): drive a bare in-memory ledger through the
@@ -168,6 +173,7 @@ pub(crate) mod oracle {
                     tool_call_id.into(),
                     "read_file".into(),
                     "{}".into(),
+                    false,
                 )
                 .await
                 .unwrap()

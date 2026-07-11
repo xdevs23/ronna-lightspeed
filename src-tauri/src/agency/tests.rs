@@ -66,6 +66,7 @@ async fn insert_call(rig: &Rig, tool_call_id: &str) -> i64 {
             tool_call_id.into(),
             "read_file".into(),
             "{}".into(),
+            false,
         )
         .await
         .unwrap()
@@ -110,6 +111,8 @@ fn every_stored_type_parses_to_its_variant() {
     assert!(matches!(kind("tool_activity", None), BlockKind::ToolActivity(_)));
     assert!(matches!(kind("search_result", None), BlockKind::SearchResult(_)));
     assert!(matches!(kind("search_complete", None), BlockKind::SearchComplete(_)));
+    assert!(matches!(kind("approval_request", None), BlockKind::ApprovalRequest(_)));
+    assert!(matches!(kind("approval_decision", None), BlockKind::ApprovalDecision(_)));
     assert!(matches!(kind("holographic_block", None), BlockKind::Unknown(_)));
 }
 
@@ -290,29 +293,179 @@ async fn interactive_call_runs_done_and_stays_silent() {
     assert_silent(&mut rig.rx);
 }
 
-/// The interactive stamp survives the store round-trip (§2.2): the block
-/// loader surfaces `block_tool_call.interactive`, so a call flagged in the DB
-/// answers Awaiting::User and does no system work — a bare hand-set block
-/// (above) can't catch a loader that silently drops the column.
+/// The interactive stamp survives the store round-trip (§2.2) through the
+/// REAL write path — `insert_tool_call_block(.., interactive)` — and the
+/// block loader surfaces `block_tool_call.interactive`, so a call stamped at
+/// insert answers Awaiting::User and does no system work on replay. A bare
+/// hand-set block (above) can't catch a loader that silently drops the
+/// column, nor a write path that never sets it.
 #[tokio::test]
 async fn interactive_stamp_round_trips_through_the_store() {
     let mut rig = rig().await;
-    let block_id = insert_call(&rig, "call_1").await;
-    rig.ctx
+    let block_id = rig
+        .ctx
         .store
-        .run(move |conn| {
-            conn.execute(
-                "UPDATE block_tool_call SET interactive = 1 WHERE block_id = ?1",
-                [block_id],
-            )?;
-            Ok(())
-        })
+        .insert_tool_call_block(
+            rig.ctx.conversation_id,
+            Role::Assistant,
+            "call_1".into(),
+            "ask_human".into(),
+            "{}".into(),
+            true,
+        )
         .await
         .unwrap();
 
     let call = stored_kind(&rig, block_id).await;
     assert_eq!(call.awaiting(), Some(Awaiting::User));
     assert!(call.run(&rig.ctx).await.unwrap(), "an interactive call is inert-true");
+    assert_silent(&mut rig.rx);
+}
+
+// ─── Approval kinds: the §2.2 rows and the id-keyed routing traps ────────
+
+/// §2.2: both approval kinds await OutOfBand — a human owes an out-of-band
+/// UI action — and run trivially done, in silence.
+#[tokio::test]
+async fn approval_blocks_await_a_human_ui_action_and_run_inert() {
+    let mut rig = rig().await;
+    for block_type in ["approval_request", "approval_decision"] {
+        let k = kind(block_type, Some(Role::User));
+        assert_eq!(k.awaiting(), Some(Awaiting::OutOfBand));
+        assert!(k.run(&rig.ctx).await.unwrap(), "{block_type} runs inert-true");
+    }
+    assert_silent(&mut rig.rx);
+}
+
+/// All four authorship shapes of the denial text, asserted THROUGH the
+/// function — who denied is structural (`system_reason` vs `user_reason`),
+/// and every consumer builds the error via this one seam.
+#[test]
+fn denial_error_text_covers_all_four_authorship_shapes() {
+    assert_eq!(denial_error_text(None, None), "The user denied this action.");
+    assert_eq!(
+        denial_error_text(None, Some("too risky")),
+        "The user denied this action. Reason: too risky"
+    );
+    assert_eq!(
+        denial_error_text(Some("policy"), None),
+        "The system denied this action automatically: policy"
+    );
+    assert_eq!(
+        denial_error_text(Some("policy"), Some("agreed")),
+        "The system denied this action automatically: policy The user added: agreed"
+    );
+}
+
+/// A call, its approval request, and (optionally) a decision — all read
+/// back through the store so the routing answers from stored fields.
+async fn approval_chain(rig: &Rig, decision: Option<crate::chat::ApprovalChoice>) -> (i64, i64, Option<i64>) {
+    let call = insert_call(rig, "call_1").await;
+    let request = rig
+        .ctx
+        .store
+        .insert_approval_request_block(rig.ctx.conversation_id, call)
+        .await
+        .unwrap();
+    let mut decision_id = None;
+    if let Some(choice) = decision {
+        decision_id = Some(
+            rig.ctx
+                .store
+                .insert_approval_decision_block(rig.ctx.conversation_id, request, choice, None, None, None)
+                .await
+                .unwrap(),
+        );
+    }
+    (call, request, decision_id)
+}
+
+async fn post_gate_of(rig: &Rig, block_id: i64) -> Option<i64> {
+    let ledger = rig.ctx.store.list_blocks(rig.ctx.conversation_id).await.unwrap();
+    let block = ledger.iter().find(|b| b.id == block_id).unwrap();
+    BlockKind::from_block(block).post_gate_id(&ledger)
+}
+
+/// An undecided request routes nowhere — the walk owes nothing until the
+/// human speaks.
+#[tokio::test]
+async fn undecided_request_routes_nowhere() {
+    let rig = rig().await;
+    let (_call, request, _) = approval_chain(&rig, None).await;
+    assert_eq!(post_gate_of(&rig, request).await, None);
+}
+
+/// Approved: the decision routes to its request, the request routes to the
+/// call — while the call still owes its body.
+#[tokio::test]
+async fn approved_chain_routes_decision_to_request_to_call() {
+    let rig = rig().await;
+    let (call, request, decision) =
+        approval_chain(&rig, Some(crate::chat::ApprovalChoice::Approved)).await;
+    assert_eq!(post_gate_of(&rig, decision.unwrap()).await, Some(request));
+    assert_eq!(post_gate_of(&rig, request).await, Some(call));
+}
+
+/// Denied routes nowhere from either block.
+#[tokio::test]
+async fn denied_chain_routes_nowhere() {
+    let rig = rig().await;
+    let (_call, request, decision) =
+        approval_chain(&rig, Some(crate::chat::ApprovalChoice::Denied)).await;
+    assert_eq!(post_gate_of(&rig, decision.unwrap()).await, None);
+    assert_eq!(post_gate_of(&rig, request).await, None);
+}
+
+/// The call's OWN result closes the approved route — that IS the walk's
+/// idempotency guard.
+#[tokio::test]
+async fn resolved_call_closes_the_approved_route() {
+    let rig = rig().await;
+    let (_call, request, decision) =
+        approval_chain(&rig, Some(crate::chat::ApprovalChoice::Approved)).await;
+    rig.ctx
+        .store
+        .insert_tool_result_block(rig.ctx.conversation_id, "call_1".into(), "ok".into())
+        .await
+        .unwrap();
+    assert_eq!(post_gate_of(&rig, decision.unwrap()).await, None);
+    assert_eq!(post_gate_of(&rig, request).await, None);
+}
+
+/// The by-kind regression trap: an UNRELATED result must not close the
+/// approval route — routing is keyed on the specific originating call.
+#[tokio::test]
+async fn unrelated_result_does_not_close_the_approval_route() {
+    let rig = rig().await;
+    let (call, request, decision) =
+        approval_chain(&rig, Some(crate::chat::ApprovalChoice::Approved)).await;
+    rig.ctx
+        .store
+        .insert_tool_result_block(rig.ctx.conversation_id, "call_2".into(), "ok".into())
+        .await
+        .unwrap();
+    assert_eq!(post_gate_of(&rig, decision.unwrap()).await, Some(request));
+    assert_eq!(post_gate_of(&rig, request).await, Some(call));
+}
+
+/// §7 step 2: the call's deferred body IS its own `run()` — `run_post_gate`
+/// emits the same wakeup while unresolved and settles silently once the
+/// result lands.
+#[tokio::test]
+async fn tool_call_run_post_gate_is_its_own_run() {
+    let mut rig = rig().await;
+    let block_id = insert_call(&rig, "call_1").await;
+    let call = stored_kind(&rig, block_id).await;
+
+    call.run_post_gate(&rig.ctx).await.unwrap();
+    assert_wakeup(&mut rig.rx, rig.ctx.conversation_id, "call_1");
+
+    rig.ctx
+        .store
+        .insert_tool_result_block(rig.ctx.conversation_id, "call_1".into(), "ok".into())
+        .await
+        .unwrap();
+    call.run_post_gate(&rig.ctx).await.unwrap();
     assert_silent(&mut rig.rx);
 }
 

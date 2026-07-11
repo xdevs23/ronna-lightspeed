@@ -74,6 +74,9 @@ fn render_block(block: &Block) -> Option<String> {
         // Transient UI blocks - not sent to LLM
         "streaming" | "streaming_tool_call" | "streaming_thinking" | "thinking"
             | "status" | "tool_activity" | "search_result" | "search_complete" => None,
+        // System-only permission blocks — the model must never learn
+        // permission was asked or decided.
+        "approval_request" | "approval_decision" => None,
         // Unknown block type - log warning and exclude
         unknown => {
             tracing::warn!(
@@ -95,6 +98,10 @@ fn render_block(block: &Block) -> Option<String> {
 fn effective_role(block: &Block) -> Option<ChatRole> {
     match block.block_type.as_str() {
         "streaming" | "streaming_tool_call" | "streaming_thinking" => None,
+        // The approval blocks carry role user but are system-only: they must
+        // not even contribute a message boundary, or an empty user message
+        // would leak that permission was asked.
+        "approval_request" | "approval_decision" => None,
         "tool_result" | "tool_error" => Some(ChatRole::Tool),
         _ => block.role,
     }
@@ -183,9 +190,11 @@ fn render_group(blocks: &[Block]) -> MessageContent {
                 text: str_field(block, "content").to_string(),
                 opaque: block_opaque_payload(block),
             }),
-            // Skip streaming and internal blocks
+            // Skip streaming and internal blocks; the approval blocks are
+            // system-only — invisible to the model.
             "streaming" | "streaming_tool_call" | "status" | "tool_activity"
-                | "search_result" | "search_complete" => {
+                | "search_result" | "search_complete"
+                | "approval_request" | "approval_decision" => {
                 None
             }
             unknown => {

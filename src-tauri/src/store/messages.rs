@@ -187,6 +187,10 @@ impl Store {
         }).await
     }
 
+    /// `interactive` is the §2.2 stamp — a fact about the tool at execution
+    /// time, resolved from the tool definition by the inserting site and
+    /// recorded on the block so it answers who owes its move from its own
+    /// data on replay, never a tool-name match.
     pub async fn insert_tool_call_block(
         &self,
         conversation_id: i64,
@@ -194,12 +198,14 @@ impl Store {
         tool_call_id: String,
         name: String,
         input: String,
+        interactive: bool,
     ) -> Result<i64, StoreError> {
         self.run(move |conn| {
             let block_id = insert_block(conn, conversation_id, "tool_call")?;
             conn.execute(
-                "INSERT INTO block_tool_call (block_id, role, tool_call_id, name, input) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![block_id, role.as_str(), tool_call_id, name, input],
+                "INSERT INTO block_tool_call (block_id, role, tool_call_id, name, input, interactive)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![block_id, role.as_str(), tool_call_id, name, input, interactive],
             )?;
             Ok(block_id)
         }).await

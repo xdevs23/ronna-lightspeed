@@ -321,13 +321,13 @@ Conversation state is **derived from block data**, not persisted as a column. Th
 - An `interrupted` status block → interrupted (the interrupt handler inserts this block to counteract the implicit "active" from orphaned tool calls)
 - No unanswered blocks → idle
 
-The frontend receives `ConversationState { latched, work_due }` events from the state broadcaster and derives UI state from those flags.
+The frontend receives `ConversationState { latched, work_due, awaiting }` events from the state broadcaster and derives UI state from those flags — `awaiting` is the frontier block's own ask (`docs/block-agency.md` §2), so an `out_of_band` ask (an approval) is distinguishable from a `user` ask (an interactive call): the former additionally disables the chat box.
 
 #### Latching Is Session-Scoped
 
 Latching is an **in-memory, session-only** construct — a `Signal<bool>` owned by the `ConversationActor`. It is not persisted to DB. When the app restarts, all conversations start latched (the signal's initial value is `true`). The user releases the latch via `UnlatchRequested` or `UnlatchAll`.
 
-This is intentional: latching prevents the scheduler from firing, and on a fresh app start nothing should auto-resume without explicit user action. Since latching is per-process, a restart naturally resets all conversations to the latched state without needing a DB write on shutdown or a startup scan.
+This is intentional: **the latch is a full short-circuit into nothingness** (`docs/block-agency.md` §5). While latched, the orchestrator does nothing at all — no cursor advance, no block `run()`, no redispatch walk, no tool execution, no turn; the tool-call insert paths still RECORD a streamed block (recording data is not orchestration) but drive nothing, and the runner drops wakeups delivered while latched. The point is boot-burst prevention: on a fresh app start every conversation is boot-latched precisely so that nothing — including stale committed work such as an unresolved tool call from the previous session — can execute side-effectful bodies without explicit user intent. Completion-of-committed-work is not exempt; a dangling call stays dangling while latched and heals on the next unlatch (the ratchet parks on it, re-emits, the runner executes). Since latching is per-process, a restart naturally resets all conversations to the latched state without needing a DB write on shutdown or a startup scan.
 
 The latch movers are enumerated and exclusive (see `docs/block-agency.md` §5 — latch ⊥ ledger). **Latch**: boot (the signal's initial value), the user's interrupt, and an unrecoverable provider client error (a request we built wrong fails identically on every retry — latch and surface it, never auto-retry). **Unlatch**: explicit user intent only (promote, append, fork, unlatch command). **A normal stream end never re-latches** — the resting state of a finished conversation is unlatched + ledger owes nothing; whether more work is due is the ledger's question, never the latch's.
 
@@ -551,6 +551,10 @@ The hook filters by table name — only `blocks`, `conversation_blocks`, and `co
 - **The provider actor is idempotent.** `BlocksReady` while already streaming is silently ignored — no duplicate turns.
 - **The model-turn decision is a forward frontier read.** A backward latest-ask scan (any "latest unanswered block" heuristic) is a known bug class: with parallel tool calls resolving staggered, it green-lights a turn off a later sibling's result while an earlier call still dangles (`docs/block-agency.md` §4).
 
+### Block Agency
+
+`docs/block-agency.md` is the governing document for the block-agency layer: the `Agency` trait (every block kind answers *who owes my next move? do my own work; am I done?* from its own module — the machinery never branches on a block type), the processed cursor and frontier gate (§3–§4), the redispatch walk (§7 step 3, riding each unlatched tick ungated by the model-turn axis), and permission gating (§7: approval request/decision blocks, the runner chokepoint, denial resolving the call with a tool error). Read it before touching orchestration, tool driving, or block→neutral rendering.
+
 ### Code Execution Runtime
 
 Deno-based code execution is **pure compute** — the Deno process has no direct filesystem access. All host interaction (fs, shell, store, http) goes through the SDK proxy, which routes back to Rust. Ronna mediates all access.
@@ -566,9 +570,11 @@ Tool calls are tracked entirely via blocks:
 - `tool_result` block exists (same tool_call_id) → success
 - `tool_error` block exists (same tool_call_id) → failure
 
+The pickup decision lives ON the block (`docs/block-agency.md` §6.1): an unresolved call's `run()` emits a `ToolCallReady` wakeup — once at insert (the live-tail drive at EVERY insert site — the ingestion path for HTTP providers, the actor's ToolCallReceived handling for subprocess providers — which is what keeps parallel sibling calls parallel; the drive honors the latch: latched, the block is recorded and nothing acts) and again on every cursor re-drive (the recovery/retry path). The **tool runner** subscribes and re-derives from the ledger: events carry IDs, never payloads-as-truth, and a call whose result/error already follows it is a no-op (**ledger-keyed idempotency** — the property that collapses live-tail, cursor re-drives, and walk unwinds into exactly one execution). The runner is the single place a tool body executes, and therefore the single §7 enforcement chokepoint: a gated tool's body runs only when an approval request exists for the call AND an approved decision covers it, so no emitter path — stale wakeup, re-drive, redispatch — can route around the permission check.
+
 #### In-Flight Tracking
 
-A global `IN_FLIGHT` static tracks tool calls being executed per conversation (`HashMap<i64, HashSet<String>>`). This prevents race conditions where the same tool call is executed multiple times — the reactive loop fires before the result block is inserted, causing duplicate pickups.
+A global `IN_FLIGHT` static tracks tool calls being executed per conversation (`HashMap<i64, HashSet<String>>`) — the runner's **in-process concurrency guard**: a wakeup can re-arrive before the result row commits (async handlers stay marked until their backing system writes the result). It is an optimization guard; the ledger check above is the correctness guard.
 
 - `try_mark_in_flight(conv_id, tool_call_id)` — atomically check-and-mark, returns false if already in-flight
 - `clear_in_flight(conv_id, tool_call_id)` — clear status after completion

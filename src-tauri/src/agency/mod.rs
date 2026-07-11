@@ -12,15 +12,20 @@ use crate::chat::Block;
 use crate::store::{Store, StoreError};
 use crate::turns::EventBus;
 
+mod approval_decision;
+mod approval_request;
 mod code;
 mod quote;
 pub mod ratchet;
 mod records;
+pub mod redispatch;
 mod text;
 mod tool_call;
 mod tool_error;
 mod tool_result;
 
+pub use approval_decision::{ApprovalDecision, denial_error_text};
+pub use approval_request::ApprovalRequest;
 pub use code::Code;
 pub use quote::Quote;
 pub use records::{
@@ -34,7 +39,8 @@ pub use tool_result::ToolResult;
 
 /// Who owes a block's next move. "No ask at all" is `Option::None` from
 /// [`Agency::awaiting`] — that makes the block invisible to every gate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Awaiting {
     /// A model turn is warranted (user text, tool results, harness messages).
     Model,
@@ -42,9 +48,10 @@ pub enum Awaiting {
     System,
     /// A human owes a chat reply (an interactive call).
     User,
-    /// A human owes an out-of-band UI action; parks exactly like `User`,
-    /// the frontend additionally disables the chat box.
-    None,
+    /// A human owes an out-of-band UI action (an approval); parks exactly
+    /// like `User`, the frontend additionally disables the chat box. (Named
+    /// OutOfBand, not None: `Some(Awaiting::None)` reads as `Some(None)`.)
+    OutOfBand,
 }
 
 /// The outcome of vetting a block before [`Agency::run`].
@@ -79,6 +86,11 @@ pub trait Agency {
     /// `run()` is skipped, the model re-plans. Defer → the gate has already
     /// parked out-of-band clearance and `run()` is skipped; the deferred body
     /// resumes via the redispatch walk.
+    ///
+    /// Not currently invoked by the ratchet: the active gating seam is the
+    /// TOOL-DEFINITION gate at the runner chokepoint (docs/block-agency.md
+    /// §7), which owns the tool registry. This hook exists for blocks whose
+    /// vetting is answerable from `(store, bus)` alone.
     async fn gate(&self, _ctx: &AgencyCtx) -> GateDecision {
         GateDecision::Proceed
     }
@@ -125,6 +137,8 @@ pub enum BlockKind {
     ToolActivity(ToolActivity),
     SearchResult(SearchResult),
     SearchComplete(SearchComplete),
+    ApprovalRequest(ApprovalRequest),
+    ApprovalDecision(ApprovalDecision),
     /// A block type this build does not know — fully inert, so an old build
     /// reading a newer ledger fails safe instead of misinterpreting.
     Unknown(Unknown),
@@ -138,8 +152,8 @@ impl BlockKind {
             "code" => Self::Code(Code::parse(block)),
             "thinking" => Self::Thinking(Thinking),
             "tool_call" => Self::ToolCall(ToolCall::parse(block)),
-            "tool_result" => Self::ToolResult(ToolResult::parse(block)),
-            "tool_error" => Self::ToolError(ToolError::parse(block)),
+            "tool_result" => Self::ToolResult(ToolResult),
+            "tool_error" => Self::ToolError(ToolError),
             "status" => Self::Status(Status),
             "system_prompt" => Self::SystemPrompt(SystemPrompt),
             "streaming" => Self::Streaming(Streaming),
@@ -148,6 +162,8 @@ impl BlockKind {
             "tool_activity" => Self::ToolActivity(ToolActivity),
             "search_result" => Self::SearchResult(SearchResult),
             "search_complete" => Self::SearchComplete(SearchComplete),
+            "approval_request" => Self::ApprovalRequest(ApprovalRequest::parse(block)),
+            "approval_decision" => Self::ApprovalDecision(ApprovalDecision::parse(block)),
             other => {
                 tracing::warn!(block_id = block.id, block_type = other, "unknown block_type — inert agency");
                 Self::Unknown(Unknown)
@@ -175,6 +191,8 @@ macro_rules! dispatch {
             BlockKind::ToolActivity($kind) => $call,
             BlockKind::SearchResult($kind) => $call,
             BlockKind::SearchComplete($kind) => $call,
+            BlockKind::ApprovalRequest($kind) => $call,
+            BlockKind::ApprovalDecision($kind) => $call,
             BlockKind::Unknown($kind) => $call,
         }
     };
@@ -209,6 +227,10 @@ fn string_field(block: &Block, key: &str) -> String {
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string()
+}
+
+fn i64_field(block: &Block, key: &str) -> i64 {
+    block.fields.get(key).and_then(Value::as_i64).unwrap_or_default()
 }
 
 #[cfg(test)]

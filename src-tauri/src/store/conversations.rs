@@ -186,7 +186,7 @@ impl Store {
             let tx = conn.transaction()?;
             let fork_id = insert_conversation(&tx, Some(source_id), model_id, search_key, reasoning)?;
             copy_junction_up_to(&tx, source_id, fork_id, up_to_block_id)?;
-            confirm_inherited_history(&tx, fork_id)?;
+            confirm_inherited_history(&tx, source_id, fork_id)?;
             tx.commit()?;
             Ok(fork_id)
         }).await
@@ -218,22 +218,26 @@ impl Store {
                 Continuation::Rerun => {
                     let new_id = insert_conversation(&tx, Some(source_id), model_id, search_key, reasoning)?;
                     copy_junction_up_to(&tx, source_id, new_id, group.last_block_id)?;
-                    confirm_inherited_history(&tx, new_id)?;
+                    confirm_inherited_history(&tx, source_id, new_id)?;
                     new_id
                 }
                 Continuation::Edit(blocks) => {
                     let new_id = insert_conversation(&tx, Some(source_id), model_id, search_key, reasoning)?;
                     copy_junction_before(&tx, source_id, new_id, group.first_block_id)?;
-                    confirm_inherited_history(&tx, new_id)?;
+                    confirm_inherited_history(&tx, source_id, new_id)?;
                     for block in blocks {
                         insert_input_block(&tx, new_id, block)?;
                     }
                     new_id
                 }
                 Continuation::NewThread => {
+                    // Nothing is junction-inherited from the source — the
+                    // prompt and the deep-copied group are fork-authored and
+                    // never driven by anyone, so under §3.2 nothing is
+                    // confirmed: the cursor stays 0 and the first drive
+                    // derives the whole (tiny) ledger.
                     let new_id = insert_conversation(&tx, None, model_id, search_key, reasoning)?;
                     insert_system_prompt_block(&tx, new_id)?;
-                    confirm_inherited_history(&tx, new_id)?;
                     deep_copy_group_into(&tx, new_id, &group)?;
                     new_id
                 }
@@ -390,18 +394,26 @@ fn insert_conversation(
     Ok(conn.last_insert_rowid())
 }
 
-/// Initialize a fork's processed cursor to the last inherited ledger
-/// position (docs/block-agency.md §3.2): inherited history is confirmed by
-/// definition — the source already drove it — so the first tick drives only
-/// what lands beyond. Called at the point in the fork transaction where the
-/// inherited junction rows end and the fork's own blocks begin; derived from
-/// what the transaction actually junctioned, never assumed. No junction rows
-/// yet leaves the default 0 (re-derive from the start).
+/// Initialize a fork's processed cursor to
+/// **min(the source's confirmed cursor, the last inherited ledger position)**
+/// (docs/block-agency.md §3.2): inherited history is confirmed only insofar
+/// as the SOURCE confirmed it. Stamping past a block the source never drove
+/// to done is a skip-ahead — a dangling call would be declared confirmed and
+/// render as an unpaired tool use on the wire forever. Capped, the fork's
+/// first drive re-drives from the source's frontier and heals anything the
+/// source had not settled, exactly as the source itself would. Called at the
+/// point in the fork transaction where the inherited junction rows end;
+/// derived from what the transaction actually junctioned, never assumed. No
+/// junction rows (or a never-driven source) leaves the default 0 — re-derive
+/// from the start. Comparing raw block ids is sound because every junction
+/// append points at a just-created block (and copies preserve order), so ids
+/// ascend along junction order in every conversation.
 fn confirm_inherited_history(
     conn: &rusqlite::Connection,
+    source_id: i64,
     conversation_id: i64,
 ) -> Result<(), StoreError> {
-    let tail: Option<i64> = conn
+    let inherited_tail: Option<i64> = conn
         .query_row(
             "SELECT block_id FROM conversation_blocks
              WHERE conversation_id = ?1 ORDER BY id DESC LIMIT 1",
@@ -409,10 +421,19 @@ fn confirm_inherited_history(
             |row| row.get(0),
         )
         .optional()?;
-    if let Some(block_id) = tail {
+    let Some(inherited_tail) = inherited_tail else {
+        return Ok(());
+    };
+    let source_cursor: i64 = conn.query_row(
+        "SELECT last_processed_block_id FROM conversations WHERE id = ?1",
+        [source_id],
+        |row| row.get(0),
+    )?;
+    let confirmed = inherited_tail.min(source_cursor);
+    if confirmed > 0 {
         conn.execute(
             "UPDATE conversations SET last_processed_block_id = ?1 WHERE id = ?2",
-            params![block_id, conversation_id],
+            params![confirmed, conversation_id],
         )?;
     }
     Ok(())

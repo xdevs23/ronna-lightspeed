@@ -1,9 +1,11 @@
 use tauri::Manager;
 
+use crate::agency::AgencyCtx;
 use crate::chat::{BusEvent, Role, StreamUsage};
 use crate::llm::types::{ProviderResponse, StreamEvent};
 use crate::reactivity::ReadSignal;
 use crate::store::Store;
+use crate::tools::ToolRegistry;
 use crate::turns::EventBus;
 
 /// Per-conversation ingestion reader on a bound provider channel.
@@ -28,6 +30,12 @@ async fn run_channel(
 ) {
     let store = app.state::<Store>();
     let bus = app.state::<std::sync::Arc<EventBus>>();
+    let registry = app.state::<ToolRegistry>();
+    let ctx = AgencyCtx {
+        conversation_id: conv_id,
+        store: store.inner().clone(),
+        bus: bus.inner().clone(),
+    };
 
     let mut current_streaming_block: Option<i64> = None;
     let mut current_thinking_block: Option<i64> = None;
@@ -45,11 +53,11 @@ async fn run_channel(
             ProviderResponse::Event(stream_event) => {
                 let now = crate::store::now_iso8601();
                 handle_stream_event(
-                    conv_id,
                     stream_event,
                     now,
-                    &store,
-                    &bus,
+                    &ctx,
+                    &latched,
+                    &registry,
                     &mut current_streaming_block,
                     &mut current_thinking_block,
                     &mut content_final_received,
@@ -127,17 +135,21 @@ async fn run_channel(
 }
 
 async fn handle_stream_event(
-    conv_id: i64,
     event: StreamEvent,
     now: String,
-    store: &Store,
-    bus: &EventBus,
+    ctx: &AgencyCtx,
+    latched: &ReadSignal<bool>,
+    registry: &ToolRegistry,
     current_streaming_block: &mut Option<i64>,
     current_thinking_block: &mut Option<i64>,
     content_final_received: &mut bool,
     thinking_finalized: &mut bool,
     current_streaming_tool_call: &mut Option<(i64, String, String)>,
 ) {
+    let conv_id = ctx.conversation_id;
+    let store = &ctx.store;
+    let bus = &ctx.bus;
+
     match event {
         StreamEvent::ProviderStatus { label } => {
             bus.send(BusEvent::StreamStatus {
@@ -425,16 +437,35 @@ async fn handle_stream_event(
                     return;
                 }
 
-                let _ = store
-                    .insert_tool_call_block(
-                        conv_id,
-                        Role::Assistant,
-                        tool_call_id.clone(),
-                        name,
-                        input,
-                    )
-                    .await;
-                tracing::info!(conversation_id = conv_id, tool_call_id = %tool_call_id, "tool call block inserted");
+                // The live-tail drive at the ingestion insert site
+                // (docs/block-agency.md §6.1) — EVERY insert site drives, so
+                // parallel siblings each emit their wakeup AT INSERT for the
+                // HTTP providers too. The latch is re-read here, not taken
+                // from the loop's entry check: an interrupt racing this
+                // mid-stream insert records the block and drives nothing.
+                match crate::turns::insert_streamed_tool_call(
+                    ctx,
+                    registry,
+                    latched.get(),
+                    tool_call_id.clone(),
+                    name,
+                    input,
+                )
+                .await
+                {
+                    Ok(block_id) => tracing::info!(
+                        conversation_id = conv_id,
+                        tool_call_id = %tool_call_id,
+                        block_id,
+                        "tool call block inserted"
+                    ),
+                    Err(e) => tracing::error!(
+                        conversation_id = conv_id,
+                        tool_call_id = %tool_call_id,
+                        error = %e,
+                        "tool call insert failed"
+                    ),
+                }
             }
         }
     }
@@ -442,12 +473,17 @@ async fn handle_stream_event(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
     use crate::llm::types::{FinalContentBlock, StopReason, Usage};
+    use crate::reactivity::create_signal;
 
     /// Drive a sequence of stream events through a single turn's ingestion,
     /// threading the per-turn mutable state exactly as `run_channel` does.
-    async fn drive(store: &Store, bus: &EventBus, conv_id: i64, events: Vec<StreamEvent>) {
+    async fn drive(ctx: &AgencyCtx, latched: bool, events: Vec<StreamEvent>) {
+        let (latched, _write_latched) = create_signal(latched);
+        let registry = ToolRegistry::new();
         let mut streaming_block = None;
         let mut thinking_block = None;
         let mut content_final_received = false;
@@ -455,11 +491,11 @@ mod tests {
         let mut streaming_tool_call = None;
         for event in events {
             handle_stream_event(
-                conv_id,
                 event,
                 crate::store::now_iso8601(),
-                store,
-                bus,
+                ctx,
+                &latched,
+                &registry,
                 &mut streaming_block,
                 &mut thinking_block,
                 &mut content_final_received,
@@ -470,9 +506,9 @@ mod tests {
         }
     }
 
-    async fn count_type(store: &Store, conv_id: i64, ty: &str) -> usize {
-        store
-            .list_blocks(conv_id)
+    async fn count_type(ctx: &AgencyCtx, ty: &str) -> usize {
+        ctx.store
+            .list_blocks(ctx.conversation_id)
             .await
             .unwrap()
             .iter()
@@ -480,14 +516,62 @@ mod tests {
             .count()
     }
 
-    async fn fixture() -> (Store, EventBus, i64) {
+    async fn fixture() -> (AgencyCtx, tokio::sync::broadcast::Receiver<BusEvent>) {
         let store = Store::in_memory().unwrap();
-        let bus = EventBus::new();
+        let bus = Arc::new(EventBus::new());
+        let rx = bus.subscribe_internal();
         let conv = store
             .create_conversation("p".into(), "m".into(), "m".into(), "".into())
             .await
             .unwrap();
-        (store, bus, conv)
+        (AgencyCtx { conversation_id: conv, store, bus }, rx)
+    }
+
+    fn wakeups(rx: &mut tokio::sync::broadcast::Receiver<BusEvent>) -> Vec<String> {
+        let mut ids = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            if let BusEvent::ToolCallReady { tool_call_id, .. } = event {
+                ids.push(tool_call_id);
+            }
+        }
+        ids
+    }
+
+    fn tool_use(id: &str) -> [StreamEvent; 3] {
+        [
+            StreamEvent::ToolUseStart { id: id.into(), name: "read_file".into() },
+            StreamEvent::ToolUseInputDelta { json: "{}".into() },
+            StreamEvent::ToolUseEnd,
+        ]
+    }
+
+    /// F1 regression, ON THE REAL PATH: two sibling `ToolUseEnd`s through
+    /// ingestion's stream-event handling emit BOTH wakeups before either
+    /// result lands — the live-tail drive at the ingestion insert site
+    /// (§6.1), which is what keeps parallel calls parallel for every HTTP
+    /// provider. Without it the cursor alone parks on the first sibling and
+    /// the second's wakeup never fires until the first resolves.
+    #[tokio::test]
+    async fn tool_use_end_drives_the_live_tail_for_parallel_siblings() {
+        let (ctx, mut rx) = fixture().await;
+        let events = tool_use("sib-1").into_iter().chain(tool_use("sib-2")).collect();
+        drive(&ctx, false, events).await;
+
+        assert_eq!(wakeups(&mut rx), vec!["sib-1", "sib-2"], "both siblings woke at insert");
+        assert_eq!(count_type(&ctx, "tool_call").await, 2);
+    }
+
+    /// §5/§6.1: the live-tail drive honors the latch — an interrupt racing a
+    /// mid-stream insert RECORDS the tool-call block (data, not
+    /// orchestration) and drives nothing; the dangle heals on the next
+    /// unlatch via the cursor.
+    #[tokio::test]
+    async fn latched_tool_use_end_records_the_block_and_drives_nothing() {
+        let (ctx, mut rx) = fixture().await;
+        drive(&ctx, true, tool_use("raced").into()).await;
+
+        assert_eq!(count_type(&ctx, "tool_call").await, 1, "the block IS recorded");
+        assert_eq!(wakeups(&mut rx), Vec::<String>::new(), "nothing acts while latched");
     }
 
     /// Claude Code thinking turn: the live `ThinkingEnd` finalizes the thinking
@@ -498,11 +582,10 @@ mod tests {
     /// text guard already relies on.
     #[tokio::test]
     async fn content_final_does_not_duplicate_finalized_thinking() {
-        let (store, bus, conv) = fixture().await;
+        let (ctx, _rx) = fixture().await;
         drive(
-            &store,
-            &bus,
-            conv,
+            &ctx,
+            false,
             vec![
                 StreamEvent::ThinkingStart,
                 StreamEvent::ThinkingDelta { text: "reasoning ".into() },
@@ -524,8 +607,8 @@ mod tests {
         )
         .await;
 
-        assert_eq!(count_type(&store, conv, "thinking").await, 1, "thinking finalized exactly once");
-        assert_eq!(count_type(&store, conv, "text").await, 1, "text finalized exactly once");
+        assert_eq!(count_type(&ctx, "thinking").await, 1, "thinking finalized exactly once");
+        assert_eq!(count_type(&ctx, "text").await, 1, "text finalized exactly once");
     }
 
     /// A provider that emits `ThinkingEnd` but NO `ContentFinal` (OpenAI/Anthropic
@@ -533,11 +616,10 @@ mod tests {
     /// suppress the only finalization path.
     #[tokio::test]
     async fn thinking_end_without_content_final_persists() {
-        let (store, bus, conv) = fixture().await;
+        let (ctx, _rx) = fixture().await;
         drive(
-            &store,
-            &bus,
-            conv,
+            &ctx,
+            false,
             vec![
                 StreamEvent::ThinkingStart,
                 StreamEvent::ThinkingDelta { text: "hmm".into() },
@@ -552,7 +634,7 @@ mod tests {
         )
         .await;
 
-        assert_eq!(count_type(&store, conv, "thinking").await, 1);
+        assert_eq!(count_type(&ctx, "thinking").await, 1);
     }
 
     /// `ContentFinal` carrying thinking with NO prior `ThinkingEnd` (the streaming
@@ -560,11 +642,10 @@ mod tests {
     /// thinking block — the guard only trips when `ThinkingEnd` actually wrote one.
     #[tokio::test]
     async fn content_final_thinking_without_streaming_persists() {
-        let (store, bus, conv) = fixture().await;
+        let (ctx, _rx) = fixture().await;
         drive(
-            &store,
-            &bus,
-            conv,
+            &ctx,
+            false,
             vec![
                 StreamEvent::ContentFinal {
                     blocks: vec![
@@ -580,7 +661,7 @@ mod tests {
         )
         .await;
 
-        assert_eq!(count_type(&store, conv, "thinking").await, 1);
+        assert_eq!(count_type(&ctx, "thinking").await, 1);
     }
 
     /// `ThinkingEnd { opaque }` threads the captured continuity payload into
@@ -589,11 +670,10 @@ mod tests {
     #[tokio::test]
     async fn thinking_end_payload_is_persisted_with_the_block() {
         use crate::llm::types::OpaquePayload;
-        let (store, bus, conv) = fixture().await;
+        let (ctx, _rx) = fixture().await;
         drive(
-            &store,
-            &bus,
-            conv,
+            &ctx,
+            false,
             vec![
                 StreamEvent::ThinkingDelta { text: "signed thought".into() },
                 StreamEvent::ThinkingEnd {
@@ -607,7 +687,7 @@ mod tests {
         )
         .await;
 
-        let blocks = store.list_blocks(conv).await.unwrap();
+        let blocks = ctx.store.list_blocks(ctx.conversation_id).await.unwrap();
         let thinking = blocks
             .iter()
             .find(|b| b.block_type == "thinking")
@@ -623,11 +703,10 @@ mod tests {
     /// `ThinkingEnd` (§8.4 item 4).
     #[tokio::test]
     async fn content_final_reasoning_persists_like_thinking_with_guard() {
-        let (store, bus, conv) = fixture().await;
+        let (ctx, _rx) = fixture().await;
         drive(
-            &store,
-            &bus,
-            conv,
+            &ctx,
+            false,
             vec![
                 StreamEvent::ContentFinal {
                     blocks: vec![FinalContentBlock::Reasoning {
@@ -642,14 +721,13 @@ mod tests {
             ],
         )
         .await;
-        assert_eq!(count_type(&store, conv, "thinking").await, 1);
+        assert_eq!(count_type(&ctx, "thinking").await, 1);
 
         // Second turn: a live ThinkingEnd finalizes first — the guard must
         // suppress the ContentFinal Reasoning re-insert.
         drive(
-            &store,
-            &bus,
-            conv,
+            &ctx,
+            false,
             vec![
                 StreamEvent::ThinkingDelta { text: "live".into() },
                 StreamEvent::ThinkingEnd { opaque: None },
@@ -663,18 +741,17 @@ mod tests {
             ],
         )
         .await;
-        assert_eq!(count_type(&store, conv, "thinking").await, 2, "no duplicate from ContentFinal");
+        assert_eq!(count_type(&ctx, "thinking").await, 2, "no duplicate from ContentFinal");
     }
 
     /// A `content_filter` stop inserts an error status block, mirroring the
     /// `max_tokens` arm — the turn ends with a visible explanation, not silence.
     #[tokio::test]
     async fn content_filter_stop_inserts_error_status_block() {
-        let (store, bus, conv) = fixture().await;
+        let (ctx, _rx) = fixture().await;
         drive(
-            &store,
-            &bus,
-            conv,
+            &ctx,
+            false,
             vec![
                 StreamEvent::TextDelta { text: "partial".into() },
                 StreamEvent::MessageEnd {
@@ -685,6 +762,6 @@ mod tests {
         )
         .await;
 
-        assert_eq!(count_type(&store, conv, "status").await, 1, "one error status block");
+        assert_eq!(count_type(&ctx, "status").await, 1, "one error status block");
     }
 }

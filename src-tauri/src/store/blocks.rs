@@ -20,7 +20,9 @@ const BLOCKS_QUERY: &str = "SELECT
             bs.status AS bs_status, bs.subtitle AS bs_subtitle,
             bta.tool_call_block_id, bta.activity_type, bta.query AS bta_query,
             bsr.activity_block_id AS bsr_activity, bsr.title AS bsr_title, bsr.url AS bsr_url, bsr.snippet AS bsr_snippet,
-            bsc.activity_block_id AS bsc_activity
+            bsc.activity_block_id AS bsc_activity,
+            bar.for_block_id AS bar_for_block_id,
+            bad.for_block_id AS bad_for_block_id, bad.decision AS bad_decision, bad.system_reason AS bad_system_reason, bad.user_reason AS bad_user_reason
      FROM blocks b
      LEFT JOIN block_text bt ON bt.block_id = b.id AND b.block_type IN ('text', 'streaming', 'system_prompt')
      LEFT JOIN block_quote bq ON bq.block_id = b.id AND b.block_type = 'quote'
@@ -33,7 +35,9 @@ const BLOCKS_QUERY: &str = "SELECT
      LEFT JOIN block_status bs ON bs.block_id = b.id AND b.block_type = 'status'
      LEFT JOIN block_tool_activity bta ON bta.block_id = b.id AND b.block_type = 'tool_activity'
      LEFT JOIN block_search_result bsr ON bsr.block_id = b.id AND b.block_type = 'search_result'
-     LEFT JOIN block_search_complete bsc ON bsc.block_id = b.id AND b.block_type = 'search_complete'";
+     LEFT JOIN block_search_complete bsc ON bsc.block_id = b.id AND b.block_type = 'search_complete'
+     LEFT JOIN block_approval_request bar ON bar.block_id = b.id AND b.block_type = 'approval_request'
+     LEFT JOIN block_approval_decision bad ON bad.block_id = b.id AND b.block_type = 'approval_decision'";
 
 pub(super) fn load_blocks_for_conversation(
     conn: &Connection,
@@ -186,6 +190,24 @@ fn row_to_block(row: &rusqlite::Row<'_>) -> rusqlite::Result<Block> {
         }
         "search_complete" => {
             fields.insert("activity_block_id".into(), Value::Number(col::<i64>(row, "bsc_activity")?.into()));
+        }
+        // The approval blocks are the human's (§7) — role user by nature,
+        // not by column. Mechanically load-bearing: `find_group_bounds`
+        // walks this RAW role (not the renderer's null-ing effective role),
+        // so role User is what keeps approval blocks inside the surrounding
+        // user-turn's fork/edit group boundary.
+        "approval_request" => {
+            role = Some(Role::User);
+            fields.insert("for_block_id".into(), Value::Number(col::<i64>(row, "bar_for_block_id")?.into()));
+        }
+        "approval_decision" => {
+            role = Some(Role::User);
+            fields.insert("for_block_id".into(), Value::Number(col::<i64>(row, "bad_for_block_id")?.into()));
+            fields.insert("decision".into(), Value::String(col_str(row, "bad_decision")?));
+            let system_reason: Option<String> = col_opt(row, "bad_system_reason")?;
+            fields.insert("system_reason".into(), system_reason.map_or(Value::Null, Value::String));
+            let user_reason: Option<String> = col_opt(row, "bad_user_reason")?;
+            fields.insert("user_reason".into(), user_reason.map_or(Value::Null, Value::String));
         }
         _ => {
             fields.insert("content".into(), Value::String(String::new()));

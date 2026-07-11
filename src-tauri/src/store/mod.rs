@@ -1,6 +1,7 @@
 pub mod attachments;
 mod activities;
 mod agent_kv;
+mod approvals;
 mod block_cloner;
 mod block_content;
 mod blocks;
@@ -22,14 +23,6 @@ use rusqlite::Connection;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::reactivity::ChangeLog;
-
-#[derive(Debug, Clone)]
-pub struct PendingToolCall {
-    pub block_id: i64,
-    pub tool_call_id: String,
-    pub name: String,
-    pub input: String,
-}
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct CodeExecution {
@@ -440,7 +433,7 @@ mod tests {
             .await
             .unwrap();
         let committed_tool_call = s
-            .insert_tool_call_block(c1, Role::Assistant, "call_1".into(), "search".into(), "{}".into())
+            .insert_tool_call_block(c1, Role::Assistant, "call_1".into(), "search".into(), "{}".into(), false)
             .await
             .unwrap();
         let tool_result = s

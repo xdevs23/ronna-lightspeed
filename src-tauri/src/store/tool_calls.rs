@@ -5,47 +5,7 @@ use crate::chat::ToolCallResult;
 use super::messages::insert_block;
 use super::{Store, StoreError};
 
-/// A pending tool call derived from block queries.
-#[derive(Debug, Clone)]
-pub struct PendingToolCall {
-    pub block_id: i64,
-    pub conversation_id: i64,
-    pub tool_call_id: String,
-    pub name: String,
-    pub input: String,
-}
-
 impl Store {
-    /// Find tool_call blocks without matching tool_result or tool_error blocks.
-    pub async fn find_pending_tool_calls(&self, conversation_id: i64) -> Result<Vec<PendingToolCall>, StoreError> {
-        self.run(move |conn| {
-            let mut stmt = conn.prepare(
-                "SELECT btc.block_id, cb.conversation_id, btc.tool_call_id, btc.name, btc.input
-                 FROM block_tool_call btc
-                 JOIN conversation_blocks cb ON cb.block_id = btc.block_id
-                 WHERE cb.conversation_id = ?1
-                   AND NOT EXISTS (
-                       SELECT 1 FROM block_tool_result btr
-                       WHERE btr.source_block_id = btc.block_id
-                   )
-                   AND NOT EXISTS (
-                       SELECT 1 FROM block_tool_error bte
-                       WHERE bte.source_block_id = btc.block_id
-                   )"
-            )?;
-            let rows = stmt.query_map(params![conversation_id], |row| {
-                Ok(PendingToolCall {
-                    block_id: row.get(0)?,
-                    conversation_id: row.get(1)?,
-                    tool_call_id: row.get(2)?,
-                    name: row.get(3)?,
-                    input: row.get(4)?,
-                })
-            })?;
-            rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
-        }).await
-    }
-
     /// Insert a tool_result block for a completed tool call.
     /// `source_block_id` is the block_id of the tool_call block this answers.
     pub async fn complete_tool_call_block(

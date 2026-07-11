@@ -6,13 +6,12 @@ use super::{Agency, Awaiting};
 /// user's ask and warrant a model turn, like text.
 #[derive(Debug, Clone)]
 pub struct Quote {
-    pub id: i64,
     pub role: Option<Role>,
 }
 
 impl Quote {
     pub(super) fn parse(block: &Block) -> Self {
-        Self { id: block.id, role: block.role }
+        Self { role: block.role }
     }
 }
 

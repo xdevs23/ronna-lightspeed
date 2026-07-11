@@ -187,6 +187,16 @@ pub enum BusEvent {
         name: String,
         input: String,
     },
+    /// The human's verdict on an approval request block. The conversation
+    /// actor validates the request and appends the decision block; the
+    /// redispatch walk picks up an approved route on the next tick.
+    ApprovalSubmitted {
+        conversation_id: i64,
+        request_block_id: i64,
+        decision: ApprovalChoice,
+        system_reason: Option<String>,
+        user_reason: Option<String>,
+    },
     /// A tool call awaits execution. Carries IDs, never payloads-as-truth:
     /// the consumer re-reads the ledger and acts iff no result exists yet.
     /// Re-emitted on every re-drive of the unresolved call, so a dropped
@@ -206,11 +216,14 @@ pub enum BusEvent {
     // ─── State plane (backend state → frontend) ─────────────────────
 
     /// Conversation state changed. Frontend derives stop-button visibility
-    /// and other UI state from these flags.
+    /// and other UI state from these flags. `awaiting` is the frontier
+    /// block's own ask (docs/block-agency.md §2) — `out_of_band` is the
+    /// signal to disable the chat box, distinct from `user`.
     ConversationState {
         conversation_id: i64,
         latched: bool,
         work_due: bool,
+        awaiting: Option<crate::agency::Awaiting>,
     },
 
     // ─── Settings plane (global notifications) ───────────────────
@@ -246,6 +259,25 @@ pub enum ToolCallResult {
     Error { error: String },
 }
 
+/// The two verdicts an approval request can receive. Who denied is
+/// structural — `system_reason` vs `user_reason` on the decision block —
+/// never encoded in the verdict itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalChoice {
+    Approved,
+    Denied,
+}
+
+impl ApprovalChoice {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Approved => "approved",
+            Self::Denied => "denied",
+        }
+    }
+}
+
 impl BusEvent {
     /// Extract the conversation_id for routing. Returns `None` for global events.
     pub fn conversation_id(&self) -> Option<i64> {
@@ -260,6 +292,7 @@ impl BusEvent {
             | Self::DraftPromoted { conversation_id, .. }
             | Self::BlocksAppended { conversation_id, .. }
             | Self::ToolCallReceived { conversation_id, .. }
+            | Self::ApprovalSubmitted { conversation_id, .. }
             | Self::ToolCallReady { conversation_id, .. }
             | Self::InterruptRequested { conversation_id, .. }
             | Self::UnlatchRequested { conversation_id, .. }
