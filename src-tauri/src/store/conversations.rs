@@ -128,6 +128,35 @@ impl Store {
         }).await
     }
 
+    // ─── The processed cursor ───────────────────────────────────────────
+
+    /// How far the ratchet has CONFIRMED driving this conversation's ledger
+    /// (docs/block-agency.md §3). 0 = nothing confirmed — the drive
+    /// re-derives from the start.
+    pub async fn cursor(&self, conversation_id: i64) -> Result<i64, StoreError> {
+        self.run(move |conn| {
+            conn.query_row(
+                "SELECT last_processed_block_id FROM conversations WHERE id = ?1",
+                [conversation_id],
+                |row| row.get(0),
+            )
+            .map_err(Into::into)
+        }).await
+    }
+
+    /// Advance the processed cursor — the ONE mutable single-field write on
+    /// a conversation's orchestration state (§3.1); block storage stays
+    /// append-only and immutable.
+    pub async fn update_cursor(&self, conversation_id: i64, block_id: i64) -> Result<(), StoreError> {
+        self.run(move |conn| {
+            conn.execute(
+                "UPDATE conversations SET last_processed_block_id = ?1 WHERE id = ?2",
+                params![block_id, conversation_id],
+            )?;
+            Ok(())
+        }).await
+    }
+
     // ─── Forking ────────────────────────────────────────────────────────
 
     pub async fn fork_conversation(
@@ -157,6 +186,7 @@ impl Store {
             let tx = conn.transaction()?;
             let fork_id = insert_conversation(&tx, Some(source_id), model_id, search_key, reasoning)?;
             copy_junction_up_to(&tx, source_id, fork_id, up_to_block_id)?;
+            confirm_inherited_history(&tx, fork_id)?;
             tx.commit()?;
             Ok(fork_id)
         }).await
@@ -188,11 +218,13 @@ impl Store {
                 Continuation::Rerun => {
                     let new_id = insert_conversation(&tx, Some(source_id), model_id, search_key, reasoning)?;
                     copy_junction_up_to(&tx, source_id, new_id, group.last_block_id)?;
+                    confirm_inherited_history(&tx, new_id)?;
                     new_id
                 }
                 Continuation::Edit(blocks) => {
                     let new_id = insert_conversation(&tx, Some(source_id), model_id, search_key, reasoning)?;
                     copy_junction_before(&tx, source_id, new_id, group.first_block_id)?;
+                    confirm_inherited_history(&tx, new_id)?;
                     for block in blocks {
                         insert_input_block(&tx, new_id, block)?;
                     }
@@ -201,6 +233,7 @@ impl Store {
                 Continuation::NewThread => {
                     let new_id = insert_conversation(&tx, None, model_id, search_key, reasoning)?;
                     insert_system_prompt_block(&tx, new_id)?;
+                    confirm_inherited_history(&tx, new_id)?;
                     deep_copy_group_into(&tx, new_id, &group)?;
                     new_id
                 }
@@ -355,6 +388,34 @@ fn insert_conversation(
         params![parent_id, model_id, search_key, reasoning],
     )?;
     Ok(conn.last_insert_rowid())
+}
+
+/// Initialize a fork's processed cursor to the last inherited ledger
+/// position (docs/block-agency.md §3.2): inherited history is confirmed by
+/// definition — the source already drove it — so the first tick drives only
+/// what lands beyond. Called at the point in the fork transaction where the
+/// inherited junction rows end and the fork's own blocks begin; derived from
+/// what the transaction actually junctioned, never assumed. No junction rows
+/// yet leaves the default 0 (re-derive from the start).
+fn confirm_inherited_history(
+    conn: &rusqlite::Connection,
+    conversation_id: i64,
+) -> Result<(), StoreError> {
+    let tail: Option<i64> = conn
+        .query_row(
+            "SELECT block_id FROM conversation_blocks
+             WHERE conversation_id = ?1 ORDER BY id DESC LIMIT 1",
+            [conversation_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(block_id) = tail {
+        conn.execute(
+            "UPDATE conversations SET last_processed_block_id = ?1 WHERE id = ?2",
+            params![block_id, conversation_id],
+        )?;
+    }
+    Ok(())
 }
 
 /// Copy source junction rows up to and including `last_block_id`.

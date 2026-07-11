@@ -11,7 +11,7 @@ const BLOCKS_QUERY: &str = "SELECT
             bt.role AS bt_role, bt.content AS bt_content,
             bq.role AS bq_role, bq.start_block_id, bq.start_pos, bq.end_block_id, bq.end_pos,
             bc.role AS bc_role, bc.language AS bc_language, bc.content AS bc_content,
-            btc.role AS btc_role, btc.tool_call_id AS btc_tool_call_id, btc.name AS btc_name, btc.input AS btc_input,
+            btc.role AS btc_role, btc.tool_call_id AS btc_tool_call_id, btc.name AS btc_name, btc.input AS btc_input, btc.interactive AS btc_interactive,
             bstc.role AS bstc_role, bstc.tool_call_id AS bstc_tool_call_id, bstc.name AS bstc_name, bstc.input AS bstc_input,
             btr.tool_call_id AS btr_tool_call_id, btr.content AS btr_content,
             bte.tool_call_id AS bte_tool_call_id, bte.error AS bte_error,
@@ -39,11 +39,15 @@ pub(super) fn load_blocks_for_conversation(
     conn: &Connection,
     conversation_id: i64,
 ) -> Result<Vec<Block>, StoreError> {
+    // Ledger position IS the junction order (docs/block-agency.md §3.1):
+    // strictly monotonic within a conversation regardless of how forks share
+    // block rows. Deep-copied blocks keep their source created_at, so a
+    // timestamp sort would misplace them relative to fork-inserted rows.
     let mut stmt = conn.prepare(&format!(
         "{BLOCKS_QUERY}
          JOIN conversation_blocks cb ON cb.block_id = b.id
          WHERE cb.conversation_id = ?1
-         ORDER BY b.created_at, b.id"
+         ORDER BY cb.id"
     ))?;
     let rows: Vec<rusqlite::Result<Block>> = stmt
         .query_map([conversation_id], row_to_block)?
@@ -126,6 +130,9 @@ fn row_to_block(row: &rusqlite::Row<'_>) -> rusqlite::Result<Block> {
             fields.insert("tool_call_id".into(), Value::String(col_str(row, "btc_tool_call_id")?));
             fields.insert("name".into(), Value::String(col_str(row, "btc_name")?));
             fields.insert("input".into(), Value::String(col_str(row, "btc_input")?));
+            // The interactive stamp (§2.2) so the block answers who owes its
+            // move from its own data on replay — never a tool-name match.
+            fields.insert("interactive".into(), Value::Bool(col_opt::<i64>(row, "btc_interactive")?.unwrap_or(0) != 0));
         }
         "streaming_tool_call" => {
             role = parse_role(col_opt(row, "bstc_role")?);

@@ -15,7 +15,7 @@ pub struct ToolCall {
     pub id: i64,
     pub tool_call_id: String,
     /// Stamped on the block at insert — a fact about the tool at execution
-    /// time. The column lands with the approval schema; absent means false.
+    /// time, surfaced by the block loader; absent (bare block) means false.
     pub interactive: bool,
 }
 

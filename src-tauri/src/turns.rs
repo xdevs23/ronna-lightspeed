@@ -3,6 +3,7 @@ use std::sync::Mutex;
 
 use tauri::Manager;
 
+use crate::agency::{ratchet, AgencyCtx};
 use crate::chat::{BusEvent, InputBlock, Role};
 use crate::llm::{ProviderRegistry, ProviderRequest, ProviderTx};
 use crate::llm::types::StopReason;
@@ -132,8 +133,9 @@ macro_rules! register_actors {
 /// and drives turns automatically.
 ///
 /// Owns the provider channel (via lazy `bind()`). The scheduler signals
-/// `blocks_ready` when unanswered blocks exist; the actor reads DB, sends
-/// `ProviderRequest::Stream`, and the ingestion reader handles responses.
+/// `blocks_ready` when the frontier gate owes a model turn; the actor reads
+/// DB, sends `ProviderRequest::Stream`, and the ingestion reader handles
+/// responses.
 struct ConversationActor {
     id: i64,
     app: tauri::AppHandle,
@@ -274,30 +276,19 @@ impl ConversationActor {
     }
 
     fn handle_stream_done(&mut self, stop_reason: Option<StopReason>) {
-        match stop_reason {
-            Some(StopReason::ToolUse) => {
-                // Stream ends but conversation isn't over — tools need to execute.
-                // Release the streaming lock so the next BlocksReady (after
-                // tool_result is inserted) can start a new stream.
-                self.streaming = false;
-                tracing::info!(conversation_id = self.id, "stream done (tool_use), awaiting tool results");
-            }
-            _ => {
-                self.streaming = false;
-                self.write_latched.set(true);
-                tracing::info!(conversation_id = self.id, ?stop_reason, "stream done, latched");
-            }
-        }
+        // Stop reason is recorded and surfaced data — it drives no
+        // continuation; that derives from the ledger via the frontier gate.
+        settle_stream_end(&mut self.streaming, &self.write_latched, false);
+        tracing::info!(conversation_id = self.id, ?stop_reason, "stream done");
     }
 
     fn handle_stream_error(&mut self) {
-        self.streaming = false;
-        self.write_latched.set(true);
+        settle_stream_end(&mut self.streaming, &self.write_latched, true);
         tracing::info!(conversation_id = self.id, "stream error, latched");
     }
 
     fn handle_stream_closed(&mut self) {
-        self.streaming = false;
+        settle_stream_end(&mut self.streaming, &self.write_latched, false);
         tracing::info!(conversation_id = self.id, "stream closed");
     }
 
@@ -308,8 +299,9 @@ impl ConversationActor {
 
     // ── Provider binding + stream dispatch ──────────────────────────────
 
-    /// Scheduler signaled that unanswered blocks exist.
-    /// Lazy-bind the provider if needed, then send the stream request.
+    /// The scheduler's frontier gate fired — the cursor drained to a
+    /// model-owed tail. Lazy-bind the provider if needed, then send the
+    /// stream request.
     async fn handle_blocks_ready(&mut self) {
         if self.streaming {
             tracing::debug!(conversation_id = self.id, "handle_blocks_ready: already streaming");
@@ -324,25 +316,10 @@ impl ConversationActor {
             }
         };
 
+        // No pending-call guard here: a dangling call parks the cursor and
+        // the frontier gate never fires (docs/block-agency.md §4) — this
+        // signal only arrives against a complete ledger.
         let store = self.app.state::<Store>();
-
-        // Don't start a stream while tool calls are still pending — Anthropic
-        // rejects requests where a tool_use has no matching tool_result.
-        match store.find_pending_tool_calls(self.id).await {
-            Ok(pending) if !pending.is_empty() => {
-                tracing::debug!(
-                    conversation_id = self.id,
-                    count = pending.len(),
-                    "handle_blocks_ready: pending tool calls, deferring stream"
-                );
-                return;
-            }
-            Ok(_) => {}
-            Err(e) => {
-                tracing::error!(conversation_id = self.id, error = %e, "handle_blocks_ready: find_pending_tool_calls failed");
-                return;
-            }
-        }
 
         let blocks = match store.list_blocks(self.id).await {
             Ok(b) => b,
@@ -469,60 +446,96 @@ impl ConversationActor {
 
 // ─── Reactive scheduler ─────────────────────────────────────────────────────
 
-/// Turn scheduler — watches for unanswered blocks and signals the actor.
-/// Only fires when the conversation is not latched. The actor checks its
-/// own `streaming` flag to prevent duplicate requests.
+/// The stream-ending state changes shared by the done/error/closed
+/// handlers — the single latch-policy point for stream endings.
+/// §5 of docs/block-agency.md (latch ⊥ ledger): a normal stream end
+/// releases the streaming flag and NOTHING else — the resting state of a
+/// finished conversation is unlatched + ledger owes nothing; continuation
+/// is the frontier gate's read, never a re-latch. Only a stream error
+/// latches: a request we built wrong fails identically on every retry, so
+/// it latches and surfaces instead of auto-retrying.
+fn settle_stream_end(streaming: &mut bool, latch: &WriteSignal<bool>, errored: bool) {
+    *streaming = false;
+    if errored {
+        latch.set(true);
+    }
+}
+
+/// One scheduler tick: rest while latched (the whole ratchet runs only
+/// unlatched — §5), otherwise drive the ratchet and signal the actor when
+/// the frontier gate owes a turn. Returns the drive's Outcome for the
+/// state broadcaster to consume; None when nothing was driven.
+async fn scheduler_tick(
+    ctx: &AgencyCtx,
+    latched: bool,
+    blocks_ready: &tokio::sync::mpsc::UnboundedSender<()>,
+) -> Option<ratchet::Outcome> {
+    if latched {
+        return None;
+    }
+    match ratchet::drive(ctx).await {
+        Ok(outcome) => {
+            tracing::debug!(conversation_id = ctx.conversation_id, ?outcome, "scheduler tick");
+            if outcome.owes_turn {
+                let _ = blocks_ready.send(());
+            }
+            Some(outcome)
+        }
+        Err(e) => {
+            tracing::error!(conversation_id = ctx.conversation_id, error = %e, "scheduler: ratchet drive failed");
+            None
+        }
+    }
+}
+
+/// Turn scheduler — the SINGLE ratchet driver for its conversation. Two
+/// concurrent drivers would double-run `run()` side effects, so the state
+/// broadcaster never drives: it consumes the Outcome this loop publishes
+/// through `write_outcome`. The actor checks its own `streaming` flag to
+/// prevent duplicate requests.
 async fn run_scheduler(
     conv_id: i64,
     app: tauri::AppHandle,
     read_latched: ReadSignal<bool>,
     blocks_ready: tokio::sync::mpsc::UnboundedSender<()>,
+    write_outcome: WriteSignal<Option<ratchet::Outcome>>,
 ) {
     let store = app.state::<Store>();
+    let bus = app.state::<std::sync::Arc<EventBus>>();
+    let ctx = AgencyCtx {
+        conversation_id: conv_id,
+        store: store.inner().clone(),
+        bus: bus.inner().clone(),
+    };
     let db_changes = store.changes.watcher();
 
     reactive! {
         let latched = read_latched.get();
         db_changes.react();
 
-        tracing::debug!(conversation_id = conv_id, latched, "scheduler tick");
-
-        if !latched {
-            let unanswered = store
-                .get_unanswered_blocks(conv_id)
-                .await
-                .unwrap_or_default();
-
-            if !unanswered.is_empty() {
-                tracing::info!(conversation_id = conv_id, count = unanswered.len(), block_ids = ?unanswered, "scheduler: blocks ready");
-                let _ = blocks_ready.send(());
-            }
+        if let Some(outcome) = scheduler_tick(&ctx, latched, &blocks_ready).await {
+            write_outcome.set_if_changed(Some(outcome));
         }
     }
 }
 
-/// State broadcaster — emits `ConversationState` to the frontend whenever
-/// the conversation's latched/streaming state or block inventory changes.
-/// Purely reactive: reads the same signals as the scheduler, derives state,
-/// pushes it out. No imperative send() calls anywhere else.
+/// State broadcaster — emits `ConversationState` whenever the latch or the
+/// scheduler's published drive Outcome changes. Read-only by design: it
+/// never drives the ratchet (the scheduler is the single driver). work_due
+/// = the frontier owes a turn or the cursor is parked (§10); a latched
+/// conversation is not driven, so work_due holds the last unlatched
+/// derivation — false until the first drive.
 async fn run_state_broadcaster(
     conv_id: i64,
     app: tauri::AppHandle,
     read_latched: ReadSignal<bool>,
+    read_outcome: ReadSignal<Option<ratchet::Outcome>>,
 ) {
-    let store = app.state::<Store>();
     let bus = app.state::<std::sync::Arc<EventBus>>();
-    let db_changes = store.changes.watcher();
 
     reactive! {
         let latched = read_latched.get();
-        db_changes.react();
-
-        let work_due = !store
-            .get_unanswered_blocks(conv_id)
-            .await
-            .unwrap_or_default()
-            .is_empty();
+        let work_due = read_outcome.get().is_some_and(|o| o.owes_turn || o.parked);
 
         bus.send(BusEvent::ConversationState {
             conversation_id: conv_id,
@@ -538,18 +551,21 @@ impl PerConversationActor for ConversationActor {
         let (read_latched, write_latched) = create_signal(true);
 
         let (blocks_ready_tx, blocks_ready_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (read_outcome, write_outcome) = create_signal(None::<ratchet::Outcome>);
 
         let scheduler = tokio::spawn(run_scheduler(
             id,
             app.clone(),
             read_latched.clone(),
             blocks_ready_tx,
+            write_outcome,
         ));
         let tool_handles = tools::spawn_pipeline(id, app.clone(), read_latched.clone());
         let state_broadcaster = tokio::spawn(run_state_broadcaster(
             id,
             app.clone(),
             read_latched.clone(),
+            read_outcome,
         ));
         let policy_watcher = tokio::spawn(crate::metadata::run_policy_watcher(
             id,
@@ -933,9 +949,81 @@ pub(crate) async fn fork_and_send(
 
     bus.send(BusEvent::ConversationCreated { conversation_id: fork_id });
     // Forks are born with blocks already in the DB; the actor needs to be
-    // unlatched so the scheduler can detect unanswered blocks and start
-    // streaming. (Normal empty conversations rely on DraftPromoted/BlocksAppended
-    // to unlatch; forks skip that step.)
+    // unlatched so the scheduler's ratchet can drive the fork's tail and
+    // start streaming. (Normal empty conversations rely on
+    // DraftPromoted/BlocksAppended to unlatch; forks skip that step.)
     bus.send(BusEvent::UnlatchRequested { conversation_id: fork_id });
     Ok(())
+}
+
+/// Test group G (docs/block-agency.md §12): latch orthogonality — a latched
+/// conversation is never driven, and a normal stream end never re-latches.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agency::ratchet::oracle::Oracle;
+
+    #[tokio::test]
+    async fn latched_conversation_is_never_driven() {
+        let mut o = Oracle::new().await;
+        o.user_text("hi").await;
+        o.call("c1").await;
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        assert_eq!(scheduler_tick(&o.ctx, true, &tx).await, None);
+
+        assert!(rx.try_recv().is_err(), "no blocks_ready while latched");
+        o.expect_silence(); // ratchet not invoked — no wakeup emitted
+        assert_eq!(o.cursor().await, 0, "nothing persisted while latched");
+    }
+
+    #[tokio::test]
+    async fn unlatched_tick_drives_and_signals_the_owed_turn() {
+        let mut o = Oracle::new().await;
+        let user = o.user_text("hi").await;
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let outcome = scheduler_tick(&o.ctx, false, &tx).await.unwrap();
+        assert!(outcome.owes_turn);
+        assert_eq!(outcome.cursor, user);
+        assert!(rx.try_recv().is_ok(), "the gate firing signals the actor");
+        o.expect_silence();
+    }
+
+    #[tokio::test]
+    async fn unlatched_tick_parks_without_signalling() {
+        let mut o = Oracle::new().await;
+        o.user_text("hi").await;
+        o.call("c1").await;
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let outcome = scheduler_tick(&o.ctx, false, &tx).await.unwrap();
+        assert!(outcome.parked);
+        assert!(!outcome.owes_turn);
+        assert!(rx.try_recv().is_err(), "a parked drive never signals a turn");
+        o.expect_wakeup("c1");
+    }
+
+    /// §5: a normal stream end (done or closed) never re-latches. The
+    /// done/closed handlers delegate here with errored = false, so after
+    /// handle_stream_done(end_turn) the latch signal is unchanged.
+    #[test]
+    fn stream_done_never_relatches() {
+        let (latched, write_latched) = create_signal(false);
+        let mut streaming = true;
+        settle_stream_end(&mut streaming, &write_latched, false);
+        assert!(!streaming, "the streaming flag is released");
+        assert!(!latched.get(), "the latch is untouched — no unlatch-dance needed");
+    }
+
+    /// §5: a stream error IS a latch mover — a request we built wrong fails
+    /// identically on every retry, so it latches and surfaces.
+    #[test]
+    fn stream_error_latches() {
+        let (latched, write_latched) = create_signal(false);
+        let mut streaming = true;
+        settle_stream_end(&mut streaming, &write_latched, true);
+        assert!(!streaming);
+        assert!(latched.get());
+    }
 }

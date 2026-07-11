@@ -329,6 +329,8 @@ Latching is an **in-memory, session-only** construct — a `Signal<bool>` owned 
 
 This is intentional: latching prevents the scheduler from firing, and on a fresh app start nothing should auto-resume without explicit user action. Since latching is per-process, a restart naturally resets all conversations to the latched state without needing a DB write on shutdown or a startup scan.
 
+The latch movers are enumerated and exclusive (see `docs/block-agency.md` §5 — latch ⊥ ledger). **Latch**: boot (the signal's initial value), the user's interrupt, and an unrecoverable provider client error (a request we built wrong fails identically on every retry — latch and surface it, never auto-retry). **Unlatch**: explicit user intent only (promote, append, fork, unlatch command). **A normal stream end never re-latches** — the resting state of a finished conversation is unlatched + ledger owes nothing; whether more work is due is the ledger's question, never the latch's.
+
 The frontend has **no write operations** on active conversations. The backend handles everything. Once work is in progress, the frontend has absolutely no business in write operations.
 
 ### Two Representation Layers Per Block
@@ -399,16 +401,9 @@ Titles are populated from the metadata table via a LEFT JOIN in the conversation
 
 ### Stop Reason and Turn Continuation
 
-When the provider finishes a response, it reports a `StopReason`:
+When the provider finishes a response, it reports a `StopReason` (`end_turn`, `tool_use`, `max_tokens`, `content_filter`). The provider normalizes its wire format into this enum — nothing downstream inspects provider-specific wire data.
 
-| StopReason | Meaning | Turn loop action |
-|---|---|---|
-| `end_turn` | Model finished, awaits user input | Conversation → `inactive(stop)` |
-| `tool_use` | Model wants to execute tool calls | Execute tools → create tool result block → continue loop |
-| `max_tokens` | Context limit reached | Conversation → `inactive(error)` with context limit detail |
-| `content_filter` | Provider content filter halted the response | Conversation → `inactive(error)` with content-filter detail |
-
-The provider normalizes its wire format into this enum. The turn loop acts on the normalized `StopReason` — it never inspects provider-specific wire data.
+Stop reason is **recorded and surfaced data only** — it drives no continuation. Continuation derives from blocks via the frontier gate (`docs/block-agency.md` §4): a model turn is owed iff the processed cursor drained to the ledger's last block and that block awaits the model. This resolves the earlier tension with "Turns Don't Exist" in that section's favor — a stop-reason action table was a turn lifecycle in disguise. Dangling tool calls park the cursor (no `tool_use` special case), and a finished turn simply leaves a ledger that owes nothing (no `end_turn` re-latch).
 
 ### Streaming Persistence
 
@@ -512,7 +507,7 @@ The turn system is **always running**. There is no imperative `start_turn()` —
 
 #### The reactive approach
 
-Inspired by Solid.js fine-grained reactivity. The scheduler is a `reactive!` loop that tracks dependencies and re-runs when any dependency changes:
+Inspired by Solid.js fine-grained reactivity. The scheduler is a `reactive!` loop that tracks dependencies and re-runs when any dependency changes. Each unlatched tick drives the block-agency ratchet (`docs/block-agency.md` §3–§4): the processed cursor walks the ledger forward calling every block's `run()`, and the frontier gate fires iff the cursor drains to a model-owed tail:
 
 ```rust
 reactive! {
@@ -520,9 +515,9 @@ reactive! {
     db_changes.react();                     // DeferSignal — explicit dependency
 
     if !latched {
-        let unanswered = store.get_unanswered_blocks(conv_id).await;
-        if !unanswered.is_empty() {
-            provider_bus.send(ProviderEvent::BlocksReady { conversation_id: conv_id });
+        let outcome = ratchet::drive(&ctx).await?;   // cursor drive, §3
+        if outcome.owes_turn {                       // frontier gate, §4
+            blocks_ready.send(());
         }
     }
 }
@@ -532,7 +527,7 @@ Two data sources, unconditionally tracked every iteration:
 1. **`latched: Signal<bool>`** — when true, the scheduler short-circuits (yields). Set to false by the unlatch handler.
 2. **`db_changes: DeferSignal`** — fires when SQLite's `update_hook` detects writes to `blocks`, `conversation_blocks`, or `code_executions` tables.
 
-The scheduler doesn't care WHO wrote the data or WHY. It detects unanswered blocks and signals the provider bus. The provider actor is idempotent — it ignores `BlocksReady` if already streaming. Adding a new trigger is free — any code path that writes to the blocks table automatically wakes the scheduler.
+The scheduler doesn't care WHO wrote the data or WHY. It drives the ratchet and signals the actor when the frontier owes a turn. The provider actor is idempotent — it ignores `BlocksReady` if already streaming. Adding a new trigger is free — any code path that writes to the blocks table automatically wakes the scheduler. The scheduler is the **single ratchet driver** per conversation; the state broadcaster consumes its published `Outcome` (`work_due = owes_turn || parked`) instead of deriving state itself.
 
 #### Reactivity primitives
 
@@ -554,6 +549,7 @@ The hook filters by table name — only `blocks`, `conversation_blocks`, and `co
 - **No imperative `start_turn()`.** If you find yourself writing one, the data model is wrong.
 - **Both deps are tracked unconditionally** — even when short-circuiting on latched. This ensures the scheduler wakes on ANY relevant change.
 - **The provider actor is idempotent.** `BlocksReady` while already streaming is silently ignored — no duplicate turns.
+- **The model-turn decision is a forward frontier read.** A backward latest-ask scan (any "latest unanswered block" heuristic) is a known bug class: with parallel tool calls resolving staggered, it green-lights a turn off a later sibling's result while an earlier call still dangles (`docs/block-agency.md` §4).
 
 ### Code Execution Runtime
 

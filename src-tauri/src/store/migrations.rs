@@ -347,6 +347,30 @@ const MIGRATIONS: &[&str] = &[
          signature       TEXT,
          PRIMARY KEY (block_id, position)
      );",
+    // v12: block-agency orchestration schema (docs/block-agency.md §3.1, §7).
+    //      last_processed_block_id is the processed cursor — the ONE mutable
+    //      single-field write on a conversation's orchestration state; blocks
+    //      stay append-only. 0 = nothing confirmed: old conversations re-derive
+    //      from the start (every run() is idempotent). block_tool_call.interactive
+    //      is stamped at insert so the block answers from its own data on replay.
+    //      The approval content tables land now, wired in stage 3: for_block_id
+    //      points at the covered block; who denied is structural — system_reason
+    //      vs user_reason, two fields, not a string + flag.
+    "ALTER TABLE conversations ADD COLUMN last_processed_block_id INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE block_tool_call ADD COLUMN interactive INTEGER NOT NULL DEFAULT 0;
+
+     CREATE TABLE IF NOT EXISTS block_approval_request (
+         block_id     INTEGER PRIMARY KEY REFERENCES blocks(id) ON DELETE CASCADE,
+         for_block_id INTEGER NOT NULL REFERENCES blocks(id)
+     );
+
+     CREATE TABLE IF NOT EXISTS block_approval_decision (
+         block_id      INTEGER PRIMARY KEY REFERENCES blocks(id) ON DELETE CASCADE,
+         for_block_id  INTEGER NOT NULL REFERENCES blocks(id),
+         decision      TEXT NOT NULL,
+         system_reason TEXT,
+         user_reason   TEXT
+     );",
 ];
 
 pub fn run(conn: &Connection) -> rusqlite::Result<()> {
@@ -476,5 +500,64 @@ mod tests {
             .unwrap();
         assert_eq!(content, "old row");
         assert_eq!(kind, None, "pre-v11 rows read back with no payload");
+    }
+
+    /// v12 (block-agency §3.1, §7): the processed cursor on conversations,
+    /// the interactive stamp on tool calls, and the approval content tables.
+    #[test]
+    fn v12_adds_cursor_interactive_and_approval_tables() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        run(&conn).unwrap();
+
+        assert!(table_columns(&conn, "conversations").contains(&"last_processed_block_id".to_string()));
+        assert!(table_columns(&conn, "block_tool_call").contains(&"interactive".to_string()));
+        assert_eq!(
+            table_columns(&conn, "block_approval_request"),
+            vec!["block_id", "for_block_id"]
+        );
+        assert_eq!(
+            table_columns(&conn, "block_approval_decision"),
+            vec!["block_id", "for_block_id", "decision", "system_reason", "user_reason"]
+        );
+    }
+
+    /// A v11-shaped database upgrades in place: existing conversations read
+    /// back with cursor 0 (nothing confirmed — re-derive from the start) and
+    /// existing tool calls read back non-interactive.
+    #[test]
+    fn v11_database_upgrades_to_v12() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+
+        for (i, sql) in MIGRATIONS[..11].iter().enumerate() {
+            conn.execute_batch(sql).unwrap();
+            conn.pragma_update(None, "user_version", (i + 1) as u32).unwrap();
+        }
+        conn.execute_batch(
+            "INSERT INTO models (external_id, display_name, provider_id) VALUES ('m', 'M', 'p');
+             INSERT INTO conversations (model_id) VALUES (1);
+             INSERT INTO blocks (block_type) VALUES ('tool_call');
+             INSERT INTO block_tool_call (block_id, role, tool_call_id, name, input)
+                 VALUES (1, 'assistant', 'call_1', 'read_file', '{}');",
+        )
+        .unwrap();
+
+        run(&conn).unwrap();
+
+        let version: u32 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, MIGRATIONS.len() as u32);
+
+        let cursor: i64 = conn
+            .query_row("SELECT last_processed_block_id FROM conversations WHERE id = 1", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(cursor, 0, "pre-v12 conversations start with nothing confirmed");
+
+        let interactive: i64 = conn
+            .query_row("SELECT interactive FROM block_tool_call WHERE block_id = 1", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(interactive, 0, "pre-v12 tool calls read back non-interactive");
     }
 }

@@ -290,6 +290,32 @@ async fn interactive_call_runs_done_and_stays_silent() {
     assert_silent(&mut rig.rx);
 }
 
+/// The interactive stamp survives the store round-trip (§2.2): the block
+/// loader surfaces `block_tool_call.interactive`, so a call flagged in the DB
+/// answers Awaiting::User and does no system work — a bare hand-set block
+/// (above) can't catch a loader that silently drops the column.
+#[tokio::test]
+async fn interactive_stamp_round_trips_through_the_store() {
+    let mut rig = rig().await;
+    let block_id = insert_call(&rig, "call_1").await;
+    rig.ctx
+        .store
+        .run(move |conn| {
+            conn.execute(
+                "UPDATE block_tool_call SET interactive = 1 WHERE block_id = ?1",
+                [block_id],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let call = stored_kind(&rig, block_id).await;
+    assert_eq!(call.awaiting(), Some(Awaiting::User));
+    assert!(call.run(&rig.ctx).await.unwrap(), "an interactive call is inert-true");
+    assert_silent(&mut rig.rx);
+}
+
 #[tokio::test]
 async fn re_driving_an_unresolved_call_re_emits_until_the_result_lands() {
     let mut rig = rig().await;

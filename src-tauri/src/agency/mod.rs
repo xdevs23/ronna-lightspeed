@@ -14,6 +14,7 @@ use crate::turns::EventBus;
 
 mod code;
 mod quote;
+pub mod ratchet;
 mod records;
 mod text;
 mod tool_call;
@@ -210,5 +211,7 @@ fn string_field(block: &Block, key: &str) -> String {
         .to_string()
 }
 
+#[cfg(test)]
+mod ratchet_tests;
 #[cfg(test)]
 mod tests;

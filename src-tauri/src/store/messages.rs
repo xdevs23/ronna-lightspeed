@@ -578,39 +578,6 @@ impl Store {
             Ok(deleted as u64)
         }).await
     }
-
-    pub async fn get_unanswered_blocks(
-        &self,
-        conversation_id: i64,
-    ) -> Result<Vec<i64>, StoreError> {
-        self.run(move |conn| {
-            let mut stmt = conn.prepare(
-                "SELECT b.id FROM blocks b
-                 JOIN conversation_blocks cb ON cb.block_id = b.id
-                 WHERE cb.conversation_id = ?1
-                   AND (
-                       EXISTS (SELECT 1 FROM block_text bt WHERE bt.block_id = b.id AND bt.role = 'user')
-                       OR EXISTS (SELECT 1 FROM block_quote bq WHERE bq.block_id = b.id AND bq.role = 'user')
-                       OR b.block_type IN ('tool_result', 'tool_error')
-                   )
-                   AND NOT EXISTS (
-                       SELECT 1 FROM blocks b2
-                       JOIN conversation_blocks cb2 ON cb2.block_id = b2.id
-                       WHERE cb2.conversation_id = ?1
-                         AND b2.id > b.id
-                         AND (
-                             EXISTS (SELECT 1 FROM block_text bt WHERE bt.block_id = b2.id AND bt.role = 'assistant')
-                             OR EXISTS (SELECT 1 FROM block_thinking bth WHERE bth.block_id = b2.id AND bth.role = 'assistant')
-                         )
-                   )
-                 ORDER BY b.id ASC"
-            )?;
-            let rows: Result<Vec<i64>, _> = stmt
-                .query_map([conversation_id], |row| row.get(0))?
-                .collect();
-            Ok(rows?)
-        }).await
-    }
 }
 
 /// Round-trip of the opaque reasoning payloads (§8.4 items 1–2 + 6): the
