@@ -250,6 +250,14 @@ The tool-call block holds no registry and executes nothing. The pipeline inverts
 - The in-process `IN_FLIGHT` set stays, as the runner's same-process concurrency guard
   (the reactive loop can re-fire before the result row commits). It is an optimization
   guard; the ledger check is the correctness guard.
+- **The live-tail drive.** When a streamed tool-call block is inserted (the actor's
+  ToolCallReceived handling), the actor drives that block's `run()` once, immediately —
+  insert-first, then act. This is what keeps PARALLEL sibling calls parallel: each call
+  emits its wakeup at insert, so the runner executes all siblings concurrently. The
+  cursor's re-drive is the recovery/retry path, not the primary trigger — on its own it
+  would serialize siblings (it parks on the first unresolved call and never reaches the
+  second until the first resolves; correct for turn-gating, wrong as the sole execution
+  trigger). Two triggers, one chokepoint: the runner's ledger idempotency collapses them.
 
 ## 7. Gating and approval — falls out, no new lifecycle
 
@@ -259,9 +267,20 @@ is the natural one) is a block registration, not a machinery change.
 
 1. A gated tool's call block is inserted (**insert-first — a block is ALWAYS in the
    ledger before any hook runs on it**; that is what lets the gate reference the call's
-   REAL id, never a predicted one). Its `gate()` appends an **approval request block**
-   (`for_block_id` → the call) and returns `Defer`; `run()` is skipped; the request
-   awaits `None` → the turn parks, chat box disabled.
+   REAL id, never a predicted one). **Gate resolution runs at the runner chokepoint**,
+   transported by the ordinary `ToolCallReady` wakeup: the runner owns the tool
+   registry, so it consults the tool's gate before the body. A deferring gate appends
+   the **approval request block** (`for_block_id` → the call, reading its real id off
+   the ledger) and does not execute; the request awaits `None` → the turn parks, chat
+   box disabled. Idempotent per tick: an open (undecided) request already present means
+   the gate already spoke — re-received wakeups append nothing and execute nothing.
+   *Rejected alternative — the block's own `gate()` emitting a future-carrying bus
+   event the runner resolves:* our bus deviation (§6) explicitly forbids events whose
+   effect is awaited — a dropped gate event would hang the turn, which is the exact
+   hang-bug the re-emit property exists to make impossible. Routing the gate through
+   the same wakeup + ledger-idempotency machinery keeps every bus event fire-and-forget.
+   The Agency `gate()` hook remains on the trait for blocks whose vetting is answerable
+   from `(store, bus)` alone; the *tool-definition* gate is the runner's.
 2. A human decision lands as an **approval decision block**. Approved → its
    `post_gate_id` routes the walk to the request, the request routes to the call, the
    walk unwinds calling `run_post_gate` — which is just the call's own `run()` (the
