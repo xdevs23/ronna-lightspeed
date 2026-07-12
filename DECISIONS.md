@@ -904,3 +904,23 @@ The orchestrator (`deep_copy_group_into`) reads like an outline — a handful of
 ### ConversationsChanged Watcher
 
 Any insert/update/delete on the `conversations` table triggers a `ConversationsChanged` bus event via `spawn_conversations_watcher`. The frontend refetches its list reactively — no imperative list mutations, no race between mutation and bus delivery. Combined with `watch(activeConversationId)` that lazy-loads blocks and branch points on switch, the frontend holds no orchestration state for conversation selection.
+## Client-Server Architecture
+
+**Accepted 2026-07-12 — governed in full by `docs/client-server.md`.**
+
+Ronna moves from a Tauri monolith to client-server: a headless `ronna` server
+(axum) owns everything — block ledger, agency ratchet, providers, worktrees,
+sandbox, SQLite — serving the Vue SPA over HTTP and a typed WebSocket (RPC +
+one ordered push bus) to N attached clients. Clients attach by snapshot +
+subscribe-from-cursor, the same replay model the ledger already guarantees.
+The desktop app becomes a thin Electron shell (tray, global summon shortcut,
+auto-update, sidecar lifecycle via stdin bootstrap) with zero application
+logic; the browser is a first-class client from the transport swap onward.
+Localhost lockfile+token auth first; LAN/bearer rides a per-connection auth
+policy seam later. Remoteness is a client-side connection concern — the
+server is never split. Tauri is retired after the shell lands; cef-rs/Servo
+are the watch-list for an eventual all-Rust shell swap, made cheap by the
+no-logic-in-shell rule.
+
+This supersedes the Tauri-era "one binary" identity: the `ronna` server/CLI
+binary is the one canonical binary; the Electron app is packaging around it.

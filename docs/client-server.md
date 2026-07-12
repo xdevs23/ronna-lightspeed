@@ -1,0 +1,220 @@
+# Client-Server Architecture
+
+**Status: accepted 2026-07-12. This document governs the client-server restructure.**
+
+Ronna Lightspeed moves from a Tauri monolith to a client-server architecture:
+a headless Rust server that owns everything, and thin clients — a browser, a
+desktop shell, later a TUI or remote machines — that attach to it. The desktop
+app becomes optional. This document records the decision, the topology, the
+wire protocol, and the alternatives that were rejected and why.
+
+## 1. Decision
+
+One `ronna` binary whose core mode is a headless server (axum) owning all
+state and behavior: the block ledger, the agency ratchet, providers, worktrees,
+the sandbox, SQLite. It serves the Vue SPA over HTTP and speaks a typed
+WebSocket protocol for RPC and push. The desktop app is a thin Electron shell
+that spawns that same binary as a sidecar and points its window at localhost —
+a pure shell (window, tray, shortcut, updates, server lifecycle) with zero
+application logic.
+
+Goals, in priority order:
+
+1. **UI becomes a dumb client.** Every client — browser tab, Electron window,
+   future TUI — attaches over the same protocol and sees the same ordered
+   event stream. The desktop app is never special.
+2. **Escape webkit2gtk.** The renderer becomes real Chromium (Electron) or the
+   user's own browser. Note honestly: the split *alone* does not fix
+   rendering — the shell choice does. Both are part of this decision.
+3. **Remote-ready boundary.** The server is the execution boundary. Remoteness
+   is a client-side connection concern; the server is never split
+   (§6, "no local control plane").
+
+### Why this is low-regret
+
+The expensive part of a client-server system — a deterministic, event-sourced,
+single-owner core — already exists and was built to this shape on purpose:
+
+| Today (Tauri)                          | Becomes                              |
+| -------------------------------------- | ------------------------------------ |
+| `#[tauri::command]` functions          | RPC methods (bodies unchanged)       |
+| `tauri::ipc::Channel<T>` streaming     | Ordered push bus → WS broadcast      |
+| Block ledger + processed cursor        | The attach model: snapshot + subscribe-from-cursor |
+| The latch (boot-burst prevention)      | Server readiness gate + probe        |
+| Worktrees, bubblewrap, provider modules | Server-side, untouched              |
+
+The blocks → provider → events → blocks cycle (DECISIONS.md, Provider Bus) and
+the "deterministic, reloadable state" rule were the load-bearing preparation.
+
+## 2. Topology
+
+```
+Browser tab            Electron shell           (later: TUI, remote client)
+     │                       │
+     │   HTTP: SPA, probe, attachments
+     │   WS:   RPC + ordered push
+     └──────────┬────────────┘
+                ▼
+        ronna server (axum)
+        ├─ agency ratchet + block ledger (SQLite)   [unchanged]
+        ├─ provider modules                          [unchanged]
+        ├─ worktrees + bubblewrap sandbox            [unchanged]
+        ├─ push bus: single ordered fan-out to all clients
+        ├─ readiness gate (the latch) + /.well-known/ronna/environment
+        └─ static SPA serving
+```
+
+Artifacts: **two, by decision** (settled question 1). The `ronna` server/CLI
+binary is canonical and fully usable standalone (`ronna serve`); the Electron
+app bundles it as a sidecar and is purely a launcher-plus-window around it.
+The Tauri-era "one binary" identity is superseded: the *server* binary is the
+one binary; the shell is packaging.
+
+## 3. Crate and package layout
+
+- `ronna-server` — everything that is `src-tauri/src` today minus Tauri glue,
+  plus the axum HTTP/WS layer. The agency, store, llm, tools, and ingestion
+  code moves; it does not change.
+- `ronna-contracts` — the single wire boundary: serde request/response/push
+  types. TypeScript types are generated from this crate (ts-rs or equivalent)
+  so client and server cannot drift. This is the existing "no inline JSON on
+  the event bus" rule promoted to a crate boundary.
+- `src/` (Vue SPA) — unchanged above the data layer. A connection module
+  (WS client, reconnect with backoff, snapshot-then-subscribe) replaces the
+  `invoke()`/Channel layer.
+- `apps/desktop` (Electron) — the shell. No domain logic, ever. The provider
+  module isolation rule has a sibling here: **shell code must never contain
+  application behavior** — if a feature needs server state, it belongs in the
+  server and the shell calls it like any client.
+
+## 4. Wire protocol
+
+One WebSocket per client, two logical channels on it (the Jupyter
+shell/IOPub lesson — separate "answer my request" from "tell everyone what
+happened"):
+
+- **RPC**: tagged request/response with correlation IDs. These are today's
+  Tauri commands, renamed nothing.
+- **Push**: the ordered broadcast stream. Every ledger insert, streaming
+  delta, and conversation-state change flows through a single ordered push
+  bus fanned out to all subscribed clients. There is no per-client bespoke
+  emission — the live-tail generalized to N sockets.
+
+Attach semantics: **snapshot + subscribe-from-cursor.** A client attaching to
+a conversation reads the block snapshot (BLOCKS_QUERY) and subscribes to
+pushes from that position. This is the same replay model the ledger already
+guarantees for process restart, now applied to clients. Ordering is the push
+bus's job; clients never reorder.
+
+Plain HTTP carries what doesn't want a socket: the readiness probe
+(`/.well-known/ronna/environment`), SPA static files, attachment upload and
+download.
+
+## 5. Auth and discovery
+
+Escalating by locality (the pattern every surveyed system converged on):
+
+- **Localhost (v1)**: lockfile at `~/.ronna/server/<port>.lock`, mode 0600 in
+  a 0700 dir, containing port + a per-run random token. Browser and CLI
+  clients discover and authenticate through it. Filesystem permissions are
+  the auth.
+- **Desktop shell**: no lockfile round-trip — the shell mints the token and
+  delivers a bootstrap envelope (mode, port, host, token) to the spawned
+  server **over stdin**. Never argv (visible in /proc), never a file.
+- **LAN / remote (prepared, not built)**: bearer-token auth on the same
+  protocol, binding beyond loopback made explicit opt-in. The seam is: auth
+  is a policy object resolved per-connection at the WS upgrade, so adding
+  bearer later touches the policy, not the protocol (settled question 4).
+
+## 6. Desktop shell
+
+Electron, thin. Responsibilities and nothing else:
+
+- Spawn the bundled `ronna` sidecar, stdin bootstrap, poll the readiness
+  probe, restart with capped backoff on crash.
+- Window management (multi-window is just multiple windows on the same
+  localhost server — settled question 3; the architecture makes it free).
+- **Tray and global summon shortcut** — both required (settled question 2):
+  the desktop app exists so the user launches *it*, not a browser.
+- Auto-update (electron-builder / electron-updater; differential AppImage on
+  Linux; the Rust sidecar rides `extraResources`).
+
+Renderer posture: `contextIsolation: true`, `sandbox: true`,
+`nodeIntegration: false`. The renderer loads the same SPA a browser loads and
+talks WS like any other client. It gets no privileged bridge beyond what the
+shell's few affordances (e.g. "open path in file manager") explicitly expose.
+
+## 7. Lifecycle
+
+- **Desktop**: starting the app starts the server (attach-if-running is the
+  refinement once single-instance detection exists; spawn is the baseline).
+  Closing the last window keeps the server running while agents are working —
+  exact shutdown policy is a product decision to settle during implementation.
+- **Headless**: `ronna serve` in the foreground. Supervision via a systemd
+  user unit is the intended story — **recorded as TODO by decision (settled
+  question 5); do not build unit files or socket activation yet.**
+
+## 8. Migration stages
+
+1. **Server extraction.** `ronna-server` + `ronna-contracts`; axum + WS; push
+   bus replaces IPC Channels; commands become RPC; lockfile + token; SPA
+   serving. The suite moves with the code.
+2. **Frontend transport swap.** The connection module replaces
+   `invoke()`/Channel. From this commit the app runs in a plain browser — the
+   webkit2gtk escape is usable daily from here, and the Tauri shell still
+   works during the transition.
+3. **Electron shell.** Spawn/bootstrap/readiness/restart, tray, shortcut,
+   updates. Retire the Tauri shell and the `src-tauri` Tauri glue.
+4. **Later, on product pressure:** LAN/bearer, remote environments (known
+   environments with multiple access endpoints, client-side), mobile/TUI
+   clients, systemd unit. None of these move the server boundary.
+
+Stages 1–2 are the bulk and are shell-agnostic; they would survive even a
+different shell decision.
+
+## 9. Rejected alternatives
+
+- **Tauri thin client as the destination.** The split fixes the architecture
+  but leaves rendering on webkit2gtk — the stated reason for leaving. The
+  renderer pain (viewport bugs, silent event breakage, CSS lag) is a
+  webview-engine property, unaffected by where the Rust runs. Tauri remains
+  only as the interim shell during stages 1–2.
+- **Qt WebEngine (cxx-qt).** The only other production-grade Chromium
+  embedding; rejected because it imports an entire second UI toolkit plus
+  LGPLv3 compliance work to reach the point where Electron already stands.
+- **CEF via cef-rs.** The eventual all-Rust Chromium answer — it is literally
+  Tauri's own webkit2gtk escape plan — but the bindings are pre-production
+  ("nowhere near finished", no ETA). Watch-list: revisit in 12–18 months.
+  The thin-shell rule (§6) is what makes that swap cheap later.
+- **Servo / Verso.** Architecturally the dream (pure Rust engine, no GTK);
+  `servo` 0.1.0 shipped April 2026 with an explicitly unstable API, Verso is
+  experimental. Wrong timing, same watch-list.
+- **Native Rust UI (GPUI, Slint, egui, Iced, Dioxus-native).** Every one is a
+  full frontend rewrite — the Vue composer, block rendering, thinking display,
+  and theming are discarded for zero product-visible gain. GPUI's maintainers
+  have deprioritized external use; Dioxus-native is alpha.
+- **HTTP + SSE instead of WebSocket.** Fine for one-way push (opencode's
+  choice), but approvals, composer interactions, and terminal-like futures
+  want full duplex on one connection. JSON-RPC-shaped WS is what Codex's
+  app-server, ACP, and the Claude Code IDE bridge all converged on.
+- **gRPC.** No surveyed desktop-agent system chose it; codegen and tooling
+  weight without benefit for a human-facing local daemon.
+- **Splitting the server for remote ("local control plane").** Rejected on
+  principle: remoteness is an access-endpoint concern of the client. The
+  server is always whole — one running server is one environment.
+- **PWA/browser as the only desktop story.** Loses tray and global shortcut,
+  which are required (§6). The browser client exists and is first-class, but
+  it is not the desktop story.
+
+## 10. Settled questions (2026-07-12)
+
+1. Two artifacts accepted: Electron shell app + standalone `ronna` binary
+   bundled within it. The server binary is canonical.
+2. Desktop shell is a v1 deliverable with **both** tray and global summon
+   shortcut — the app is launched directly, not through a browser.
+3. Multi-window is multiple clients on one server; no special machinery.
+4. Localhost-only auth first (lockfile + token); the per-connection auth
+   policy seam is built so LAN/bearer is an addition, not a rework.
+5. The desktop app starting the server is the launch story. Headless
+   supervision via systemd is recorded as a TODO — intentionally not built
+   yet.
