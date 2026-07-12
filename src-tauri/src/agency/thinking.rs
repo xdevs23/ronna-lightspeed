@@ -10,6 +10,13 @@ use super::{Agency, Projection};
 /// deserialize degrades to None, never panics). It contributes NO
 /// text-mode string: text-only groups drop reasoning — the pinned
 /// pre-stage-5 asymmetry (O-2 is deferred by design).
+///
+/// The block's display-only `summary` field (the lossy reasoning-summary
+/// channel) is deliberately NOT parsed here: summaries never enter
+/// projection. Consequence for summary-only providers (OpenAI Responses):
+/// the Reasoning part's `text` is empty and replay rides the opaque
+/// payload — which it already did for OpenAI (docs/reasoning-subsystem.md
+/// §8.3: the encrypted item is the continuity carrier, never summary text).
 #[derive(Debug, Clone)]
 pub struct Thinking {
     pub role: Option<Role>,

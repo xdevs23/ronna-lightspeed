@@ -432,7 +432,7 @@ mod tests {
         // Committed blocks that MUST survive a restart-clean.
         let committed_text = s.insert_text_block(c1, Role::Assistant, "committed".into()).await.unwrap();
         let committed_thinking = s
-            .insert_thinking_block_with_content(c1, Role::Assistant, "reasoned".into(), None, None)
+            .insert_thinking_block_with_content(c1, Role::Assistant, "reasoned".into(), None, None, None)
             .await
             .unwrap();
         let committed_tool_call = s

@@ -160,6 +160,12 @@ pub enum StreamEvent {
     /// A new thinking content block has started.
     ThinkingStart,
     ThinkingDelta { text: String },
+    /// Display-only reasoning summary text — the lossy summary channel some
+    /// providers stream INSTEAD of verbatim reasoning (OpenAI Responses
+    /// `reasoning_summary_text`). Accumulates on the same streaming thinking
+    /// block as ThinkingDelta, in its own `summary` field; it never enters
+    /// projection — replay rides the opaque continuity payload exclusively.
+    ThinkingSummaryDelta { text: String },
     /// The thinking block finalized. `opaque` carries the provider-native
     /// continuity payload captured from the stream (§8.4 item 3) — persisted
     /// in the same finalization insert as the block, replayed verbatim on the

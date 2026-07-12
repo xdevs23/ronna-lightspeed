@@ -138,6 +138,29 @@ async fn run_channel(
     tracing::info!(conversation_id = conv_id, "ingestion stopped");
 }
 
+/// The single-slot streaming thinking block, lazy-created on the first delta
+/// of EITHER reasoning channel (verbatim or summary) — both accumulate on the
+/// same block. `None` only when the lazy insert itself failed.
+async fn ensure_streaming_thinking_block(
+    store: &Store,
+    conv_id: i64,
+    current_thinking_block: &mut Option<i64>,
+) -> Option<i64> {
+    if let Some(id) = *current_thinking_block {
+        return Some(id);
+    }
+    match store.insert_streaming_thinking_block(conv_id, Role::Assistant).await {
+        Ok(id) => {
+            *current_thinking_block = Some(id);
+            Some(id)
+        }
+        Err(e) => {
+            tracing::error!(conversation_id = conv_id, error = %e, "lazy insert thinking block failed");
+            None
+        }
+    }
+}
+
 async fn handle_stream_event(
     event: StreamEvent,
     now: String,
@@ -232,32 +255,39 @@ async fn handle_stream_event(
         }
 
         StreamEvent::ThinkingDelta { text } => {
-            let block_id = match *current_thinking_block {
-                Some(id) => id,
-                None => match store
-                    .insert_streaming_thinking_block(conv_id, Role::Assistant)
-                    .await
-                {
-                    Ok(id) => {
-                        *current_thinking_block = Some(id);
-                        id
-                    }
-                    Err(e) => {
-                        tracing::error!(conversation_id = conv_id, error = %e, "lazy insert thinking block failed");
-                        return;
-                    }
-                },
+            let Some(block_id) =
+                ensure_streaming_thinking_block(store, conv_id, current_thinking_block).await
+            else {
+                return;
             };
             let _ = store
                 .append_to_block_by_id(block_id, "block_thinking", text, now)
                 .await;
         }
 
+        StreamEvent::ThinkingSummaryDelta { text } => {
+            // The display-only summary channel accumulates on the SAME
+            // streaming thinking block as the verbatim channel — a summary-
+            // only provider's first delta lazy-creates the block exactly like
+            // a verbatim first delta would.
+            let Some(block_id) =
+                ensure_streaming_thinking_block(store, conv_id, current_thinking_block).await
+            else {
+                return;
+            };
+            let _ = store.append_to_thinking_summary(block_id, text, now).await;
+        }
+
         StreamEvent::ThinkingEnd { opaque } => {
             if let Some(block_id) = current_thinking_block.take() {
-                match store.get_thinking_block_content(block_id).await {
-                    Ok(Some(content)) if !content.is_empty() => {
-                        // The captured continuity payload rides the same
+                match store.get_thinking_block_channels(block_id).await {
+                    Ok(Some((content, summary)))
+                        if !content.is_empty()
+                            || summary.as_deref().is_some_and(|s| !s.is_empty()) =>
+                    {
+                        // EITHER channel finalizes the block: a summary-only
+                        // provider streams no verbatim content at all. The
+                        // captured continuity payload rides the same
                         // finalization INSERT as the block — immutability
                         // (§8.4 item 2): no UPDATE to a committed block. The
                         // streaming tail is deleted in the SAME transaction:
@@ -267,6 +297,7 @@ async fn handle_stream_event(
                                 conv_id,
                                 Role::Assistant,
                                 content,
+                                summary.filter(|s| !s.is_empty()),
                                 opaque,
                                 Some(block_id),
                             )
@@ -314,6 +345,7 @@ async fn handle_stream_event(
                                     Role::Assistant,
                                     text.clone(),
                                     None,
+                                    None,
                                     current_thinking_block.take(),
                                 )
                                 .await;
@@ -323,12 +355,15 @@ async fn handle_stream_event(
                         // Persisted exactly like Thinking, plus the payload —
                         // same `thinking_finalized` guard (§8.4 item 4; in
                         // practice `opaque` is always None on this path).
+                        // ContentFinal is Claude Code's integrity event, and
+                        // Claude Code carries verbatim thinking — no summary.
                         if !*thinking_finalized {
                             let _ = store
                                 .insert_thinking_block_with_content(
                                     conv_id,
                                     Role::Assistant,
                                     text.clone(),
+                                    None,
                                     opaque.clone(),
                                     current_thinking_block.take(),
                                 )
@@ -794,6 +829,183 @@ mod tests {
         )
         .await;
         assert_eq!(count_type(&ctx, "thinking").await, 2, "no duplicate from ContentFinal");
+    }
+
+    /// A summary-only turn (OpenAI Responses o-series/gpt-5): only
+    /// `ThinkingSummaryDelta`s stream — no verbatim content at all. The first
+    /// summary delta lazy-creates the streaming block, and `ThinkingEnd`
+    /// finalizes on the summary channel alone: empty content, accumulated
+    /// summary, payload threaded through, streaming tail replaced.
+    #[tokio::test]
+    async fn summary_only_turn_finalizes_on_the_summary_channel() {
+        use crate::llm::types::OpaquePayload;
+        let (ctx, _rx) = fixture().await;
+        drive(
+            &ctx,
+            false,
+            vec![
+                StreamEvent::ThinkingSummaryDelta { text: "**Weighing options**\n\n".into() },
+                StreamEvent::ThinkingSummaryDelta { text: "Comparing the two.".into() },
+                StreamEvent::ThinkingEnd {
+                    opaque: Some(OpaquePayload::OpenAiResponses {
+                        item_id: "rs_1".into(),
+                        encrypted_content: "blob".into(),
+                    }),
+                },
+                StreamEvent::MessageEnd {
+                    usage: Usage::default(),
+                    stop_reason: StopReason::EndTurn,
+                },
+            ],
+        )
+        .await;
+
+        assert_eq!(streaming_count(&ctx).await, 0, "the tail is replaced");
+        let blocks = ctx.store.list_blocks(ctx.conversation_id).await.unwrap();
+        let thinking = blocks.iter().find(|b| b.block_type == "thinking").expect("finalized");
+        assert_eq!(thinking.fields["content"], serde_json::json!(""), "no verbatim content");
+        assert_eq!(
+            thinking.fields["summary"],
+            serde_json::json!("**Weighing options**\n\nComparing the two."),
+            "the summary channel accumulated and persisted"
+        );
+        let opaque: OpaquePayload =
+            serde_json::from_value(thinking.fields["opaque"].clone()).unwrap();
+        assert!(matches!(opaque, OpaquePayload::OpenAiResponses { .. }));
+    }
+
+    /// The OpenRouter chat-base summary case, through real ingestion: an
+    /// OpenAI-model turn via OpenRouter streams only `ThinkingSummaryDelta`s
+    /// (the parser routes `reasoning.summary` details to that channel) and
+    /// closes with the OpenRouter opaque payload. The block finalizes on the
+    /// summary channel alone — empty content, accumulated summary — and the
+    /// OpenRouter payload (every captured entry, encrypted included) reads back
+    /// IDENTICALLY for verbatim replay.
+    #[tokio::test]
+    async fn openrouter_summary_turn_persists_summary_only_with_payload() {
+        use crate::llm::types::{OpaquePayload, ReasoningDetailEntry};
+        let (ctx, _rx) = fixture().await;
+        let entries = vec![
+            ReasoningDetailEntry {
+                position: 0,
+                entry_type: "reasoning.summary".into(),
+                entry_id: None,
+                upstream_format: "azure-openai-responses-v1".into(),
+                index: Some(0),
+                content: "**Weighing options**\n\nI compare.".into(),
+                signature: None,
+            },
+            ReasoningDetailEntry {
+                position: 1,
+                entry_type: "reasoning.encrypted".into(),
+                entry_id: Some("rs_1".into()),
+                upstream_format: "azure-openai-responses-v1".into(),
+                index: Some(0),
+                content: "BLOB".into(),
+                signature: None,
+            },
+        ];
+        drive(
+            &ctx,
+            false,
+            vec![
+                StreamEvent::ThinkingSummaryDelta { text: "**Weighing options**\n\n".into() },
+                StreamEvent::ThinkingSummaryDelta { text: "I compare.".into() },
+                StreamEvent::ThinkingEnd {
+                    opaque: Some(OpaquePayload::OpenRouter { entries: entries.clone() }),
+                },
+                StreamEvent::MessageEnd {
+                    usage: Usage::default(),
+                    stop_reason: StopReason::EndTurn,
+                },
+            ],
+        )
+        .await;
+
+        assert_eq!(streaming_count(&ctx).await, 0, "the tail is replaced");
+        let blocks = ctx.store.list_blocks(ctx.conversation_id).await.unwrap();
+        let thinking = blocks.iter().find(|b| b.block_type == "thinking").expect("finalized");
+        assert_eq!(thinking.fields["content"], serde_json::json!(""), "no verbatim content");
+        assert_eq!(
+            thinking.fields["summary"],
+            serde_json::json!("**Weighing options**\n\nI compare."),
+            "the summary channel accumulated and persisted"
+        );
+        let opaque: OpaquePayload =
+            serde_json::from_value(thinking.fields["opaque"].clone()).unwrap();
+        assert_eq!(
+            opaque,
+            OpaquePayload::OpenRouter { entries },
+            "the OpenRouter payload round-trips identically for verbatim replay"
+        );
+    }
+
+    /// Both channels accumulate on the SAME streaming block and both persist
+    /// through finalization — content and summary are separate columns, never
+    /// merged.
+    #[tokio::test]
+    async fn both_reasoning_channels_accumulate_on_one_block() {
+        let (ctx, _rx) = fixture().await;
+        drive(
+            &ctx,
+            false,
+            vec![
+                StreamEvent::ThinkingDelta { text: "verbatim ".into() },
+                StreamEvent::ThinkingSummaryDelta { text: "summary ".into() },
+                StreamEvent::ThinkingDelta { text: "chain".into() },
+                StreamEvent::ThinkingSummaryDelta { text: "line".into() },
+                StreamEvent::ThinkingEnd { opaque: None },
+                StreamEvent::MessageEnd {
+                    usage: Usage::default(),
+                    stop_reason: StopReason::EndTurn,
+                },
+            ],
+        )
+        .await;
+
+        assert_eq!(count_type(&ctx, "thinking").await, 1, "one block for both channels");
+        let blocks = ctx.store.list_blocks(ctx.conversation_id).await.unwrap();
+        let thinking = blocks.iter().find(|b| b.block_type == "thinking").unwrap();
+        assert_eq!(thinking.fields["content"], serde_json::json!("verbatim chain"));
+        assert_eq!(thinking.fields["summary"], serde_json::json!("summary line"));
+    }
+
+    /// The read-back surfaces the summary on the STREAMING block too — the
+    /// live tail renders the summary as it accumulates. A verbatim-only block
+    /// carries no `summary` field at all (NULL column, additive field).
+    #[tokio::test]
+    async fn streaming_block_surfaces_summary_and_verbatim_blocks_omit_it() {
+        let (ctx, _rx) = fixture().await;
+        drive(
+            &ctx,
+            false,
+            vec![StreamEvent::ThinkingSummaryDelta { text: "live summary".into() }],
+        )
+        .await;
+        let blocks = ctx.store.list_blocks(ctx.conversation_id).await.unwrap();
+        let streaming = blocks
+            .iter()
+            .find(|b| b.block_type == "streaming_thinking")
+            .expect("live tail");
+        assert_eq!(streaming.fields["summary"], serde_json::json!("live summary"));
+        assert_eq!(streaming.fields["content"], serde_json::json!(""));
+
+        let (ctx, _rx) = fixture().await;
+        drive(
+            &ctx,
+            false,
+            vec![
+                StreamEvent::ThinkingDelta { text: "verbatim only".into() },
+                StreamEvent::ThinkingEnd { opaque: None },
+            ],
+        )
+        .await;
+        let blocks = ctx.store.list_blocks(ctx.conversation_id).await.unwrap();
+        let thinking = blocks.iter().find(|b| b.block_type == "thinking").unwrap();
+        assert!(
+            !thinking.fields.contains_key("summary"),
+            "no summary field without a summary channel"
+        );
     }
 
     // ─── Streaming blocks get literally replaced (DECISIONS.md

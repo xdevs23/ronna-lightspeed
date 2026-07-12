@@ -15,7 +15,7 @@ const BLOCKS_QUERY: &str = "SELECT
             bstc.role AS bstc_role, bstc.tool_call_id AS bstc_tool_call_id, bstc.name AS bstc_name, bstc.input AS bstc_input,
             btr.tool_call_id AS btr_tool_call_id, btr.content AS btr_content,
             bte.tool_call_id AS bte_tool_call_id, bte.error AS bte_error,
-            bth.role AS bth_role, bth.content AS bth_content, bth.title AS bth_title,
+            bth.role AS bth_role, bth.content AS bth_content, bth.title AS bth_title, bth.summary AS bth_summary,
             bth.opaque_kind AS bth_opaque_kind, bth.opaque_data AS bth_opaque_data, bth.opaque_item_id AS bth_opaque_item_id,
             bs.status AS bs_status, bs.subtitle AS bs_subtitle,
             bta.tool_call_block_id, bta.activity_type, bta.query AS bta_query,
@@ -157,6 +157,11 @@ fn row_to_block(row: &rusqlite::Row<'_>) -> rusqlite::Result<Block> {
         "thinking" | "streaming_thinking" => {
             role = parse_role(col_opt(row, "bth_role")?);
             fields.insert("content".into(), Value::String(col_str(row, "bth_content")?));
+            // The display-only summary channel — surfaced for rendering,
+            // never consumed by projection (agency/thinking.rs ignores it).
+            if let Some(summary) = col_opt::<String>(row, "bth_summary")? {
+                fields.insert("summary".into(), Value::String(summary));
+            }
             // Raw opaque columns — reconstructed into one `opaque` field by
             // `resolve_reasoning_payloads` (which also fetches the OpenRouter
             // sidecar rows; a row callback has no connection to query with).

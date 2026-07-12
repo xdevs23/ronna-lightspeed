@@ -446,6 +446,16 @@ const MIGRATIONS: &[&str] = &[
      COMMIT;
 
      PRAGMA foreign_keys = ON;",
+    // v15: the display-only reasoning summary channel. Providers that stream
+    //      a lossy summary instead of verbatim reasoning (OpenAI Responses
+    //      `reasoning_summary_text`) accumulate it here, beside `content` —
+    //      the two channels are un-conflated on the wire and stay separate at
+    //      rest. NULL = no summary (verbatim-reasoning providers). Both
+    //      `thinking` and `streaming_thinking` rows live in block_thinking,
+    //      so one column covers streaming accumulation and the finalized
+    //      block. Display data only: it NEVER enters projection — replay
+    //      rides the opaque continuity payload (v11 columns) exclusively.
+    "ALTER TABLE block_thinking ADD COLUMN summary TEXT;",
 ];
 
 pub fn run(conn: &Connection) -> rusqlite::Result<()> {
@@ -808,6 +818,59 @@ mod tests {
         assert_eq!(table_columns(&conn, "block_date_marker"), vec!["block_id", "date"]);
 
         insert_search_lifecycle(&conn);
+    }
+
+    /// v15: a fresh database carries the display-only `summary` column on
+    /// block_thinking, beside the content and opaque columns.
+    #[test]
+    fn v15_adds_the_thinking_summary_column() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        run(&conn).unwrap();
+
+        let columns = table_columns(&conn, "block_thinking");
+        assert!(columns.contains(&"summary".to_string()));
+        assert!(
+            columns.contains(&"content".to_string()) && columns.contains(&"opaque_kind".to_string()),
+            "summary joins content + opaque as separate channels"
+        );
+    }
+
+    /// A v14-shaped database upgrades in place: existing thinking rows read
+    /// back with NULL summary (no summary channel existed), and re-running
+    /// the migration runner is idempotent.
+    #[test]
+    fn v14_database_upgrades_to_v15() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+
+        for (i, sql) in MIGRATIONS[..14].iter().enumerate() {
+            conn.execute_batch(sql).unwrap();
+            conn.pragma_update(None, "user_version", (i + 1) as u32).unwrap();
+        }
+        conn.execute_batch(
+            "INSERT INTO blocks (block_type) VALUES ('thinking');
+             INSERT INTO block_thinking (block_id, role, content) VALUES (1, 'assistant', 'verbatim');",
+        )
+        .unwrap();
+
+        run(&conn).unwrap();
+        run(&conn).unwrap(); // idempotent
+
+        let version: u32 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, MIGRATIONS.len() as u32);
+
+        let (content, summary): (String, Option<String>) = conn
+            .query_row(
+                "SELECT content, summary FROM block_thinking WHERE block_id = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(content, "verbatim");
+        assert_eq!(summary, None, "pre-v15 rows read back with no summary");
     }
 
     /// A HEALTHY v13 database with real search rows keeps them through the

@@ -646,6 +646,13 @@ pub(super) struct SseState {
     /// ThinkingEnd payload capture drains them; inert for vendors that never
     /// send the field.
     reasoning_details: Vec<ReasoningDetailEntry>,
+    /// The last `reasoning.summary` entry `index` seen (§5.2.1 joiner).
+    /// Successive summary parts stream with NO separator on the wire — the
+    /// section boundary is only visible as an index bump, so the joiner
+    /// prefixes a blank line there. Chat completions has a single reasoning
+    /// stream per turn, so one last-index suffices (no per-item keying, unlike
+    /// the Responses parser's parallel items).
+    last_summary_index: Option<u64>,
     /// Stop reason captured at `finish_reason`, held until the terminal usage
     /// chunk (or `[DONE]`) releases the MessageEnd. With
     /// `stream_options.include_usage` the usage arrives one chunk AFTER
@@ -669,6 +676,7 @@ impl SseState {
             tool_buffer: Vec::new(),
             reasoning_open: false,
             reasoning_details: Vec::new(),
+            last_summary_index: None,
             pending_stop: None,
             decoder,
             thinking_payload,
@@ -728,33 +736,87 @@ fn drain_reasoning_details_payload(state: &mut SseState) -> Option<OpaquePayload
     Some(OpaquePayload::OpenRouter { entries: state.reasoning_details.drain(..).collect() })
 }
 
-/// The reasoning ingest probe (§6.1): try `reasoning_details` (OpenRouter's
-/// typed array — entries carry `text` or `summary`, both optional: the first
-/// streaming chunk may be metadata-only) → `reasoning_content` (the
-/// DeepSeek/Fireworks/Kimi-style string) → `reasoning` (the Together/vLLM
-/// rename). When `reasoning_details` is present it wins outright — the flat
-/// `reasoning` string is a duplicate of it. A vendor that sends none of these
-/// (e.g. a non-reasoning OpenAI-compatible model) makes this inert.
+/// Join successive `reasoning.summary` parts of the turn's single reasoning
+/// stream: prefix a blank line when the summary `index` bumps to a new
+/// section — mirroring `openai_responses.rs::joined_summary_delta`, keyed on
+/// the entry `index` rather than the Responses `summary_index`. The wire
+/// concatenates parts with no separator, so the section boundary is only the
+/// index change; without the break a following bold section header glues onto
+/// the prior part's last line. The first summary delta records its index
+/// without a prefix.
+fn joined_summary_delta(state: &mut SseState, index: Option<u64>, text: &str) -> String {
+    let index = index.unwrap_or(0);
+    match state.last_summary_index {
+        Some(last) => {
+            state.last_summary_index = Some(index);
+            if last != index { format!("\n\n{text}") } else { text.to_string() }
+        }
+        None => {
+            state.last_summary_index = Some(index);
+            text.to_string()
+        }
+    }
+}
+
+/// The reasoning ingest probe (§6.1), routing each detail entry's DISPLAY text
+/// by its structural `entry_type` (§5.2.1 — the two channels are distinct):
+/// - `reasoning.summary` → [`StreamEvent::ThinkingSummaryDelta`], the lossy
+///   display-only summary channel (o-series/gpt-5 via OpenRouter, upstream
+///   `azure-openai-responses-v1`); section-joined on the entry `index`.
+/// - `reasoning.text` (and any other type carrying `text`) →
+///   [`StreamEvent::ThinkingDelta`], verbatim reasoning (Anthropic-via-
+///   OpenRouter, signature-bearing).
+/// - `reasoning.encrypted` → NO display text — opaque continuity only.
 ///
-/// Every `reasoning_details` entry is also CAPTURED into the state (§8.4
-/// item 3) — including metadata-only ones — so the closing ThinkingEnd can
-/// carry the full echo payload. Returns the concatenated reasoning text,
-/// empty if none.
-fn ingest_reasoning(delta: &Value, state: &mut SseState) -> String {
+/// Probe precedence is unchanged: `reasoning_details` (typed array) →
+/// `reasoning_content` (string) → `reasoning` (string); when
+/// `reasoning_details` is present it wins outright. The two bare-field legs
+/// are verbatim-CoT vendors (Kimi/DeepSeek-style `reasoning_content`,
+/// Together/vLLM `reasoning`) and stay `ThinkingDelta`. Inert for a vendor
+/// that sends none of these.
+///
+/// Every `reasoning_details` entry is CAPTURED into the state (§8.4 item 3)
+/// UNCHANGED — including metadata-only and encrypted ones — using the SAME
+/// `entry_type` read the routing does (one discipline, not a second parser),
+/// so the closing ThinkingEnd carries the full, byte-identical echo payload.
+/// Routing only chooses which StreamEvent carries the display text. Returns
+/// the reasoning events in wire order, empty if none.
+fn ingest_reasoning(delta: &Value, state: &mut SseState) -> Vec<StreamEvent> {
     if let Some(details) = delta["reasoning_details"].as_array() {
-        let mut text = String::new();
+        let mut events = Vec::new();
         for entry in details {
-            if let Some(t) = entry["text"].as_str().or_else(|| entry["summary"].as_str()) {
-                text.push_str(t);
+            match entry["type"].as_str().unwrap_or_default() {
+                "reasoning.summary" => {
+                    if let Some(text) = entry["summary"].as_str().filter(|t| !t.is_empty()) {
+                        let text = joined_summary_delta(state, entry["index"].as_u64(), text);
+                        events.push(StreamEvent::ThinkingSummaryDelta { text });
+                    }
+                }
+                // The encrypted continuity blob carries no display text — it is
+                // captured for replay only, exactly as before.
+                "reasoning.encrypted" => {}
+                // reasoning.text, and any unrecognized type carrying `text`.
+                _ => {
+                    if let Some(text) = entry["text"].as_str().filter(|t| !t.is_empty()) {
+                        events.push(StreamEvent::ThinkingDelta { text: text.to_string() });
+                    }
+                }
             }
             state.capture_reasoning_detail(entry);
         }
-        return text;
+        return events;
     }
     if let Some(content) = delta["reasoning_content"].as_str() {
-        return content.to_string();
+        return if content.is_empty() {
+            vec![]
+        } else {
+            vec![StreamEvent::ThinkingDelta { text: content.to_string() }]
+        };
     }
-    delta["reasoning"].as_str().unwrap_or_default().to_string()
+    match delta["reasoning"].as_str() {
+        Some(text) if !text.is_empty() => vec![StreamEvent::ThinkingDelta { text: text.to_string() }],
+        _ => vec![],
+    }
 }
 
 /// The default [`ContentDecoder`]: `delta.content` is a plain string. A
@@ -832,11 +894,14 @@ pub(super) fn parse_sse_chunk(data: &str, state: &mut SseState) -> Vec<Result<St
 
     let mut events = vec![];
 
-    // Reasoning precedes content. Emit it first and mark the thinking block open.
-    let reasoning = ingest_reasoning(delta, state);
-    if !reasoning.is_empty() {
+    // Reasoning precedes content. Each detail entry's text is routed by its
+    // type (§5.2.1): verbatim → ThinkingDelta, summary → the display-only
+    // ThinkingSummaryDelta channel. EITHER channel opens the thinking block —
+    // ingestion lazily creates it on the first delta of either.
+    let reasoning_events = ingest_reasoning(delta, state);
+    if !reasoning_events.is_empty() {
         state.open_reasoning();
-        events.push(Ok(StreamEvent::ThinkingDelta { text: reasoning }));
+        events.extend(reasoning_events.into_iter().map(Ok));
     }
 
     // Content: the vendor decoder maps `delta.content` into text (and, for
@@ -1239,10 +1304,13 @@ mod sse_reasoning_tests {
         assert!(state.reasoning_open);
     }
 
-    /// The richer `delta.reasoning_details` array is concatenated (text, then
-    /// summary fallback) into a single ThinkingDelta; empty entries are skipped.
+    /// The `delta.reasoning_details` array routes each entry's text by its
+    /// structural type (§5.2.1): `reasoning.text` → verbatim ThinkingDelta,
+    /// `reasoning.summary` → the display-only ThinkingSummaryDelta channel; an
+    /// empty entry emits nothing. Both channels stream in wire order and open
+    /// the thinking block.
     #[test]
-    fn reasoning_details_array_becomes_thinking_delta() {
+    fn reasoning_details_route_text_and_summary_to_distinct_channels() {
         let mut state = SseState::default();
         let events = parse(
             json!({ "choices": [{ "delta": { "reasoning_details": [
@@ -1252,7 +1320,14 @@ mod sse_reasoning_tests {
             ] } }] }),
             &mut state,
         );
-        assert!(matches!(events.as_slice(), [StreamEvent::ThinkingDelta { text }] if text == "step one step two"));
+        assert!(matches!(
+            events.as_slice(),
+            [
+                StreamEvent::ThinkingDelta { text: verbatim },
+                StreamEvent::ThinkingSummaryDelta { text: summary },
+            ] if verbatim == "step one " && summary == "step two"
+        ));
+        assert!(state.reasoning_open, "either channel opens the thinking block");
     }
 
     /// When a chunk streams reasoning then later carries content, exactly one
@@ -1432,6 +1507,181 @@ mod sse_reasoning_tests {
             events.as_slice(),
             [StreamEvent::ThinkingEnd { opaque: None }, StreamEvent::TextDelta { .. }]
         ));
+    }
+
+    /// The live OpenRouter shape (ledger evidence, `azure-openai-responses-v1`):
+    /// OpenAI-model reasoning arrives as MANY `reasoning.summary` detail deltas,
+    /// one summary token per chunk. Each routes to the display-only
+    /// ThinkingSummaryDelta channel — never ThinkingDelta — so the summary can
+    /// NEVER land in block content. The trailing `reasoning.encrypted` entry
+    /// contributes no display text but is captured; the content boundary closes
+    /// with the OpenRouter opaque payload holding every entry verbatim.
+    #[test]
+    fn openrouter_summary_deltas_stream_the_summary_channel_only() {
+        let mut state = SseState::default();
+
+        let first = parse(
+            json!({ "choices": [{ "delta": { "reasoning_details": [
+                { "type": "reasoning.summary", "format": "azure-openai-responses-v1",
+                  "index": 0, "summary": "**Weighing options**\n\nI" }
+            ] } }] }),
+            &mut state,
+        );
+        assert!(matches!(
+            first.as_slice(),
+            [StreamEvent::ThinkingSummaryDelta { text }] if text == "**Weighing options**\n\nI"
+        ));
+        assert!(state.reasoning_open, "the summary channel opens the thinking block");
+
+        let second = parse(
+            json!({ "choices": [{ "delta": { "reasoning_details": [
+                { "type": "reasoning.summary", "format": "azure-openai-responses-v1",
+                  "index": 0, "summary": " compare." }
+            ] } }] }),
+            &mut state,
+        );
+        assert!(matches!(
+            second.as_slice(),
+            [StreamEvent::ThinkingSummaryDelta { text }] if text == " compare."
+        ));
+
+        // The encrypted continuity entry emits no display text, but IS captured.
+        let encrypted = parse(
+            json!({ "choices": [{ "delta": { "reasoning_details": [
+                { "type": "reasoning.encrypted", "id": "rs_1",
+                  "format": "azure-openai-responses-v1", "index": 0, "data": "BLOB" }
+            ] } }] }),
+            &mut state,
+        );
+        assert!(encrypted.is_empty(), "encrypted entries carry no display text");
+
+        // The answer boundary closes with the OpenRouter payload carrying every
+        // entry (both summaries + the encrypted blob) in position order.
+        let content = parse(
+            json!({ "choices": [{ "delta": { "content": "answer" } }] }),
+            &mut state,
+        );
+        let [StreamEvent::ThinkingEnd { opaque: Some(OpaquePayload::OpenRouter { entries }) }, StreamEvent::TextDelta { .. }] =
+            content.as_slice()
+        else {
+            panic!("expected ThinkingEnd with OpenRouter payload, got {content:?}");
+        };
+        assert_eq!(entries.len(), 3, "all entries captured, encrypted included");
+        assert_eq!(entries[0].entry_type, "reasoning.summary");
+        assert_eq!(entries[0].content, "**Weighing options**\n\nI");
+        assert_eq!(entries[2].entry_type, "reasoning.encrypted");
+        assert_eq!(entries[2].content, "BLOB");
+    }
+
+    /// Anthropic-via-OpenRouter: `reasoning.text` entries (signature-bearing)
+    /// stay VERBATIM — routed to ThinkingDelta, landing in block content, so
+    /// the classic thinking treatment still applies. The signature rides the
+    /// captured payload unchanged.
+    #[test]
+    fn openrouter_signed_text_deltas_stay_verbatim() {
+        let mut state = SseState::default();
+        let events = parse(
+            json!({ "choices": [{ "delta": { "reasoning_details": [
+                { "type": "reasoning.text", "format": "anthropic-claude-v1",
+                  "index": 0, "text": "let me reason", "signature": "sig-1" }
+            ] } }] }),
+            &mut state,
+        );
+        assert!(matches!(
+            events.as_slice(),
+            [StreamEvent::ThinkingDelta { text }] if text == "let me reason"
+        ));
+    }
+
+    /// A MIXED turn — verbatim `reasoning.text` and lossy `reasoning.summary`
+    /// entries in the same wire array — fills BOTH channels in order: verbatim
+    /// to ThinkingDelta, summary to ThinkingSummaryDelta. Downstream ingestion
+    /// accumulates them on one streaming block (separate content/summary
+    /// columns).
+    #[test]
+    fn mixed_text_and_summary_details_fill_both_channels() {
+        let mut state = SseState::default();
+        let events = parse(
+            json!({ "choices": [{ "delta": { "reasoning_details": [
+                { "type": "reasoning.text", "index": 0, "text": "verbatim chain" },
+                { "type": "reasoning.summary", "index": 0, "summary": "the gist" }
+            ] } }] }),
+            &mut state,
+        );
+        assert!(matches!(
+            events.as_slice(),
+            [
+                StreamEvent::ThinkingDelta { text: verbatim },
+                StreamEvent::ThinkingSummaryDelta { text: summary },
+            ] if verbatim == "verbatim chain" && summary == "the gist"
+        ));
+    }
+
+    /// The §5.2.1 joiner (chat-base mirror of openai_responses.rs): a summary
+    /// `index` bump marks a new section, so the first delta of the new section
+    /// gets a blank line prefixed (the wire glues parts with no separator).
+    /// Deltas WITHIN one section join verbatim.
+    #[test]
+    fn summary_index_bump_prefixes_a_blank_line() {
+        let mut state = SseState::default();
+
+        let sec0 = parse(
+            json!({ "choices": [{ "delta": { "reasoning_details": [
+                { "type": "reasoning.summary", "index": 0, "summary": "**First**" }
+            ] } }] }),
+            &mut state,
+        );
+        assert!(matches!(
+            sec0.as_slice(),
+            [StreamEvent::ThinkingSummaryDelta { text }] if text == "**First**"
+        ), "the opening section is not prefixed");
+
+        // Same section (index 0 again) — no prefix.
+        let sec0_more = parse(
+            json!({ "choices": [{ "delta": { "reasoning_details": [
+                { "type": "reasoning.summary", "index": 0, "summary": " continues" }
+            ] } }] }),
+            &mut state,
+        );
+        assert!(matches!(
+            sec0_more.as_slice(),
+            [StreamEvent::ThinkingSummaryDelta { text }] if text == " continues"
+        ));
+
+        // Index bump to a new section — the first delta gets the blank line.
+        let sec1 = parse(
+            json!({ "choices": [{ "delta": { "reasoning_details": [
+                { "type": "reasoning.summary", "index": 1, "summary": "**Second**" }
+            ] } }] }),
+            &mut state,
+        );
+        assert!(matches!(
+            sec1.as_slice(),
+            [StreamEvent::ThinkingSummaryDelta { text }] if text == "\n\n**Second**"
+        ), "a new summary section is separated by a blank line");
+
+        // WIRE SAFETY: the joiner's blank-line prefix is a DISPLAY-only concern.
+        // The captured echo payload must record each entry's RAW wire text —
+        // `capture_reasoning_detail` re-reads `entry["summary"]`, never the
+        // joined display string — so the boundary-crossing section's opaque
+        // content stays free of the `\n\n` prefix. Guards a future refactor that
+        // might accidentally feed the joined text into the capture.
+        let content = parse(
+            json!({ "choices": [{ "delta": { "content": "answer" } }] }),
+            &mut state,
+        );
+        let [StreamEvent::ThinkingEnd { opaque: Some(OpaquePayload::OpenRouter { entries }) }, StreamEvent::TextDelta { .. }] =
+            content.as_slice()
+        else {
+            panic!("expected ThinkingEnd with OpenRouter payload, got {content:?}");
+        };
+        assert_eq!(entries.len(), 3, "all three summary entries captured");
+        assert_eq!(entries[0].content, "**First**");
+        assert_eq!(entries[1].content, " continues");
+        assert_eq!(
+            entries[2].content, "**Second**",
+            "the boundary-crossing entry's captured content has NO joiner prefix"
+        );
     }
 }
 

@@ -436,7 +436,7 @@ async fn title_request_carries_only_prose() {
     store.insert_system_prompt(conv, "be terse".into()).await.unwrap();
     rig.o.user_text("what is a ratchet?").await;
     store
-        .insert_thinking_block_with_content(conv, crate::chat::Role::Assistant, "pondering".into(), None, None)
+        .insert_thinking_block_with_content(conv, crate::chat::Role::Assistant, "pondering".into(), None, None, None)
         .await
         .unwrap();
     store

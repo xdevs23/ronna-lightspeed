@@ -185,8 +185,9 @@ otherwise:
   `.done` `{ item_id, name, arguments, output_index }` (the `.done` event echoes `name` too) `[proven]`.
   `item_id` matches the function_call item's `id` (`fc_…`), not its `call_id` `[uncertain]`.
 
-The parser maps these onto existing `StreamEvent`s (`ThinkingDelta`, `ThinkingEnd`, `TextDelta`,
-`ToolUseStart/InputDelta/End`, `MessageEnd`) so ingestion (`ingestion.rs`) is unchanged downstream.
+The parser maps these onto `StreamEvent`s (`ThinkingDelta`, `ThinkingSummaryDelta` — see §5.2.1,
+`ThinkingEnd`, `TextDelta`, `ToolUseStart/InputDelta/End`, `MessageEnd`) so ingestion (`ingestion.rs`)
+stays single-slot downstream.
 One caveat makes that "unchanged" true rather than assumed: ingestion's tool-call tracker is a
 **single-slot** machine (`current_streaming_tool_call`, `ingestion.rs:325-370`) — a second
 `ToolUseStart` before the first call's `ToolUseEnd` would orphan the first call's streaming block.
@@ -201,8 +202,9 @@ sequence — the same buffering the chat-base parser already does with `SseState
 `function_call_arguments.done`'s full `arguments` string serves as an integrity check against the
 accumulated deltas (mirroring the ContentFinal pattern). `ThinkingEnd` for a reasoning item is likewise
 emitted on the **reasoning item's `response.output_item.done`** — that is the only event carrying the
-completed item's `encrypted_content` + `id` (§5.3), while the visible summary text streams earlier via
-the `reasoning_summary_text.*` / `reasoning_text.*` deltas; the parser correlates them by the item's id.
+completed item's `encrypted_content` + `id` (§5.3), while the reasoning text streams earlier via the
+`reasoning_summary_text.*` (display-only) / `reasoning_text.*` (verbatim) deltas — two distinct channels,
+§5.2.1; the parser correlates them to the item by id.
 (**Stage boundary:** Stage 2 emits today's unit `ThinkingEnd` and discards `encrypted_content`; the
 `ThinkingEnd { opaque }` payload capture is the Stage-4 extension, §8.4 item 3 — the trigger event is the
 same in both stages.) The same **serialization rule as tool calls** applies to reasoning items: if a turn
@@ -215,6 +217,46 @@ stream (O-3); if a summary delta ever arrives after its item's `output_item.done
 block creation on the first `ThinkingDelta` (`ingestion.rs:190-211`, lazy-insert None-arm at `193-205`);
 emitting `ThinkingStart` on a reasoning `output_item.added` would be equivalent but is unnecessary, and
 mis-emitting it for a `message` item would create a spurious empty thinking block.
+
+### 5.2.1 The two reasoning-delta families are distinct channels (shipped)
+§5.2/§5.4 above originally routed **both** delta families to `ThinkingDelta`; that conflated a lossy
+display summary with verbatim reasoning and let summary text leak into a block's `content` (and thus into
+projection). The two families are DISTINCT channels and are routed as such:
+
+| Wire family | Model class | Neutral event | Semantics |
+|---|---|---|---|
+| `response.reasoning_summary_text.delta` | o-series / gpt-5 | `StreamEvent::ThinkingSummaryDelta` | **display-only** — a lossy summary, never projected onto any wire |
+| `response.reasoning_text.delta` | gpt-oss | `StreamEvent::ThinkingDelta` | **verbatim** reasoning — the projected `content`, as before |
+
+`ThinkingSummaryDelta` carries a doc-comment marking it display-only. The Responses parser prefixes a
+blank line at each `summary_index` boundary (`joined_summary_delta`) so concatenated summary parts don't
+glue a following bold section header onto the prior line; that per-item join is done pre-deferral so the
+buffered-run reordering (§5.2, O-3) preserves channel identity. `reasoning_summary_part.*` stays ignored
+bookkeeping.
+
+**Storage — one nullable column, additive (migration v15).** `block_thinking` gains a nullable `summary
+TEXT` column (both `thinking` finals and `streaming_thinking` rows live in that table, so one column
+serves streaming accumulation and the final). Ingestion lazily creates the single-slot thinking block on
+EITHER channel's first delta, appends summary deltas to `summary` (`append_to_thinking_summary`,
+COALESCE base — rides the same `block_thinking` update-hook → live frontend refresh as content), and
+`ThinkingEnd` finalizes when EITHER channel is non-empty (a summary-only turn no longer discards as
+"empty"), persisting content + summary + opaque + the streaming→final tail-replace in one transaction.
+Claude Code's `ContentFinal` paths pass `None` for summary (verbatim-only emitter).
+
+**Projection is untouched by construction.** `agency/thinking.rs`'s `Thinking` struct has NO `summary`
+field; `parse`/`llm_parts` never read it. For a summary-only provider (OpenAI Responses) the stored
+`content` is empty, so `ContentPart::Reasoning.text` is `""` and the OpenAI replay item's
+`summary_text.text` is `""` — continuity rides the opaque `encrypted_content`/`id` (§8.3), exactly as
+before. No golden moved; the summary exists only in a new nullable column + a new frontend `Block` field
+no renderer consumes.
+
+**Frontend treatment (data-discriminated, never provider name).** `ThinkingBlock.vue` picks its
+treatment by `content.length > 0`: verbatim content present → the classic compact THINKING header +
+chevron (verbatim behind it); content empty (summary-only) → a titled one-line header derived from the
+summary (latest whole-line bold section title → last clean sentence → `Thinking…`/`Thought for {N}s`),
+shimmering while the block is the live tail, expanding to the full summary. `responseStarted` and
+`durationMs` (duration measured only within the block's own turn — a role change is a turn boundary) are
+parent-computed in `ChatView.vue`; the component does no store lookups.
 
 ### 5.3 Reasoning item shape `[proven]`
 ```
@@ -288,12 +330,21 @@ contract (`DECISIONS.md` → "Reasoning Effort" point 3) is preserved.
 `azure-openai-responses-v1` / `unknown`), `index?` (optional). The **first** streaming `reasoning_details`
 chunk may be metadata-only — content fields are optional and must be treated as such `[proven]`.
 
-The existing `reasoning_text()` helper (`openai.rs:414-426`, prefers `reasoning_details[].text|summary`
-over flat `reasoning`) generalizes into a small **probe**: try `reasoning_details` (array) →
-`reasoning_content` (string) → `reasoning` (string). This stays inside the chat base; it is inert for
-vendors that send none (the established quirk-not-worth-forking-the-parser precedent —
-`docs/reasoning.md`, "The OpenRouter ingest quirk": *"treated as a quirk, not worth forking the parser
-per provider"*).
+The chat-base **probe** `ingest_reasoning` (`openai.rs`) tries `reasoning_details` (array) →
+`reasoning_content` (string) → `reasoning` (string), the first present winning outright. It stays inside
+the chat base and is inert for vendors that send none (the established quirk-not-worth-forking-the-parser
+precedent — `docs/reasoning.md`, "The OpenRouter ingest quirk": *"treated as a quirk, not worth forking
+the parser per provider"*).
+
+Within `reasoning_details`, display text is routed by the entry's structural `entry_type`, **not** merged
+into one text output (§5.2.1 — the two channels are distinct): a `reasoning.summary` entry's `summary` →
+`ThinkingSummaryDelta` (display-only, section-joined on `index` — `joined_summary_delta`, the chat-base
+mirror of the Responses parser); a `reasoning.text` entry's `text` (and any other text-bearing type) →
+`ThinkingDelta` (verbatim); `reasoning.encrypted` contributes no display text (opaque continuity only,
+§8.4 item 3). The two bare-field legs (`reasoning_content`, `reasoning`) are verbatim-CoT vendors and stay
+`ThinkingDelta`. Regardless of channel, **every** entry is captured (`capture_reasoning_detail`, from the
+raw wire — never the joined display string) into the echo payload, so the closing `ThinkingEnd` carries a
+byte-identical `reasoning_details` rebuild.
 
 **Kimi note:** Kimi has its **own** SSE parser (`kimi.rs`), not the chat-base parser, and already ingests
 `reasoning_content` there (the streaming_thinking handling shipped). The §6.1 probe applies to the

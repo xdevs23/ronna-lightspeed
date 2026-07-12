@@ -351,11 +351,16 @@ struct ResponsesSseState {
     tool_events: Vec<StreamEvent>,
     /// True once any function_call item completed → `StopReason::ToolUse`.
     saw_function_call: bool,
-    /// The reasoning item currently streaming live `ThinkingDelta`s.
+    /// The reasoning item currently streaming live reasoning deltas.
     open_reasoning: Option<String>,
     /// Reasoning deltas that arrived for an item other than the open one,
     /// buffered per item id until they can emit as a contiguous run.
     deferred_reasoning: Vec<DeferredReasoning>,
+    /// Last `summary_index` seen per reasoning item id. Successive summary
+    /// parts stream with NO separator on the wire — the section boundary is
+    /// only visible as an index bump, so the joiner prefixes a blank line
+    /// there (whole-line bold section titles stay whole-line downstream).
+    summary_positions: Vec<(String, u64)>,
 }
 
 struct CallInFlight {
@@ -372,7 +377,10 @@ struct CallInFlight {
 
 struct DeferredReasoning {
     item_id: String,
-    deltas: Vec<String>,
+    /// Buffered delta events, each already carrying its channel —
+    /// `ThinkingDelta` (verbatim) or `ThinkingSummaryDelta` (display-only) —
+    /// so deferral never conflates the two.
+    deltas: Vec<StreamEvent>,
     /// The item's `output_item.done` arrived while another item was open; the
     /// full run is flushed once the open slot frees.
     done: bool,
@@ -423,13 +431,33 @@ fn parse_responses_event(
             _ => vec![],
         },
 
-        // Both reasoning delta families map to ThinkingDelta: summary_text for
-        // o-series/gpt-5, reasoning_text for gpt-oss (§5.2, [uncertain]/O-3 —
-        // pinned by fixtures, live verification is a post-merge step).
-        "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
+        // The two reasoning delta families are DISTINCT channels (§5.2):
+        // summary_text (o-series/gpt-5) is the lossy display-only summary,
+        // reasoning_text (gpt-oss) is verbatim reasoning. Conflating them put
+        // summaries into block content — un-conflated here for good.
+        "response.reasoning_summary_text.delta" => {
             let item_id = value["item_id"].as_str().unwrap_or_default();
             match value["delta"].as_str() {
-                Some(text) if !text.is_empty() => reasoning_delta(state, item_id, text),
+                Some(text) if !text.is_empty() => {
+                    let text = joined_summary_delta(
+                        state,
+                        item_id,
+                        value["summary_index"].as_u64(),
+                        text,
+                    );
+                    reasoning_delta(state, item_id, StreamEvent::ThinkingSummaryDelta { text })
+                }
+                _ => vec![],
+            }
+        }
+        "response.reasoning_text.delta" => {
+            let item_id = value["item_id"].as_str().unwrap_or_default();
+            match value["delta"].as_str() {
+                Some(text) if !text.is_empty() => reasoning_delta(
+                    state,
+                    item_id,
+                    StreamEvent::ThinkingDelta { text: text.to_string() },
+                ),
                 _ => vec![],
             }
         }
@@ -545,20 +573,47 @@ fn finalize_function_call(state: &mut ResponsesSseState, item: &Value) {
     state.saw_function_call = true;
 }
 
-/// Route a reasoning delta: stream live while its item holds the single open
-/// slot; defer deltas for any other item so each item's run stays contiguous
-/// for ingestion's single-slot thinking tracker.
+/// Join successive summary parts of one reasoning item: the first delta of a
+/// new part (a `summary_index` the item hasn't streamed yet) gets a blank
+/// line prefixed, since the wire concatenates parts with no separator — which
+/// otherwise glues a following bold section header onto the prior part's last
+/// line. This is the authoritative fix, driven by the wire's `summary_index`
+/// metadata; `ThinkingBlock.vue`'s `fixedSummary` regex is a display-side
+/// belt-and-suspenders that re-inserts the same break for pre-v15 rows (stored
+/// before this joiner existed) and any header glued mid-part.
+fn joined_summary_delta(
+    state: &mut ResponsesSseState,
+    item_id: &str,
+    summary_index: Option<u64>,
+    text: &str,
+) -> String {
+    let index = summary_index.unwrap_or(0);
+    match state.summary_positions.iter_mut().find(|(id, _)| id == item_id) {
+        Some((_, last)) => {
+            let part_boundary = *last != index;
+            *last = index;
+            if part_boundary { format!("\n\n{text}") } else { text.to_string() }
+        }
+        None => {
+            state.summary_positions.push((item_id.to_string(), index));
+            text.to_string()
+        }
+    }
+}
+
+/// Route a reasoning delta event (verbatim or summary — the channel is baked
+/// into the event): stream live while its item holds the single open slot;
+/// defer deltas for any other item so each item's run stays contiguous for
+/// ingestion's single-slot thinking tracker.
 fn reasoning_delta(
     state: &mut ResponsesSseState,
     item_id: &str,
-    text: &str,
+    event: StreamEvent,
 ) -> Vec<Result<StreamEvent, LlmError>> {
     match state.open_reasoning.as_deref() {
-        Some(open) if open == item_id => {
-            vec![Ok(StreamEvent::ThinkingDelta { text: text.to_string() })]
-        }
+        Some(open) if open == item_id => vec![Ok(event)],
         Some(_) => {
-            defer_reasoning(state, item_id, text);
+            defer_reasoning(state, item_id, event);
             vec![]
         }
         None => {
@@ -567,36 +622,33 @@ fn reasoning_delta(
             // Append to its buffered run so it stays one contiguous block rather
             // than reopening the slot and splitting off a spurious new block.
             if state.deferred_reasoning.iter().any(|d| d.item_id == item_id && d.done) {
-                defer_reasoning(state, item_id, text);
+                defer_reasoning(state, item_id, event);
                 return vec![];
             }
             // A fresh item — or one deferred while another held the slot but not
             // yet closed — takes the open slot and pulls its buffered deltas.
             state.open_reasoning = Some(item_id.to_string());
             let mut events: Vec<Result<StreamEvent, LlmError>> =
-                take_deferred(state, item_id)
-                    .into_iter()
-                    .map(|t| Ok(StreamEvent::ThinkingDelta { text: t }))
-                    .collect();
-            events.push(Ok(StreamEvent::ThinkingDelta { text: text.to_string() }));
+                take_deferred(state, item_id).into_iter().map(Ok).collect();
+            events.push(Ok(event));
             events
         }
     }
 }
 
-fn defer_reasoning(state: &mut ResponsesSseState, item_id: &str, text: &str) {
+fn defer_reasoning(state: &mut ResponsesSseState, item_id: &str, event: StreamEvent) {
     match state.deferred_reasoning.iter_mut().find(|d| d.item_id == item_id) {
-        Some(entry) => entry.deltas.push(text.to_string()),
+        Some(entry) => entry.deltas.push(event),
         None => state.deferred_reasoning.push(DeferredReasoning {
             item_id: item_id.to_string(),
-            deltas: vec![text.to_string()],
+            deltas: vec![event],
             done: false,
             opaque: None,
         }),
     }
 }
 
-fn take_deferred(state: &mut ResponsesSseState, item_id: &str) -> Vec<String> {
+fn take_deferred(state: &mut ResponsesSseState, item_id: &str) -> Vec<StreamEvent> {
     match state.deferred_reasoning.iter().position(|d| d.item_id == item_id) {
         Some(idx) => state.deferred_reasoning.remove(idx).deltas,
         None => vec![],
@@ -664,9 +716,7 @@ fn flush_completed_deferred(state: &mut ResponsesSseState) -> Vec<Result<StreamE
     let mut events = vec![];
     while let Some(idx) = state.deferred_reasoning.iter().position(|d| d.done) {
         let entry = state.deferred_reasoning.remove(idx);
-        for text in entry.deltas {
-            events.push(Ok(StreamEvent::ThinkingDelta { text }));
-        }
+        events.extend(entry.deltas.into_iter().map(Ok));
         events.push(Ok(StreamEvent::ThinkingEnd { opaque: entry.opaque }));
     }
     events
@@ -682,9 +732,7 @@ fn flush_all_reasoning(state: &mut ResponsesSseState) -> Vec<Result<StreamEvent,
         events.push(Ok(StreamEvent::ThinkingEnd { opaque: None }));
     }
     for entry in state.deferred_reasoning.drain(..) {
-        for text in entry.deltas {
-            events.push(Ok(StreamEvent::ThinkingDelta { text }));
-        }
+        events.extend(entry.deltas.into_iter().map(Ok));
         events.push(Ok(StreamEvent::ThinkingEnd { opaque: entry.opaque }));
     }
     events
@@ -1384,10 +1432,12 @@ mod parser_fixtures {
         assert_eq!(out.len(), 4);
     }
 
-    /// A reasoning-item turn: summary deltas stream live as ThinkingDelta;
-    /// the item's `output_item.done` — correlated by item id — emits the
-    /// ThinkingEnd CARRYING the item's `encrypted_content` + id as the
-    /// continuity payload (§8.4 item 3). No ThinkingStart is ever emitted.
+    /// A reasoning-item turn: summary deltas stream live as the display-only
+    /// ThinkingSummaryDelta (never ThinkingDelta — the lossy summary must not
+    /// enter block content); the item's `output_item.done` — correlated by
+    /// item id — emits the ThinkingEnd CARRYING the item's
+    /// `encrypted_content` + id as the continuity payload (§8.4 item 3).
+    /// No ThinkingStart is ever emitted.
     #[test]
     fn reasoning_item_turn_correlates_deltas_with_item_done() {
         let out = drive(vec![
@@ -1406,8 +1456,8 @@ mod parser_fixtures {
         ]);
         let out: Vec<StreamEvent> = out.into_iter().map(|r| r.unwrap()).collect();
 
-        assert!(matches!(&out[0], StreamEvent::ThinkingDelta { text } if text == "weighing "));
-        assert!(matches!(&out[1], StreamEvent::ThinkingDelta { text } if text == "options"));
+        assert!(matches!(&out[0], StreamEvent::ThinkingSummaryDelta { text } if text == "weighing "));
+        assert!(matches!(&out[1], StreamEvent::ThinkingSummaryDelta { text } if text == "options"));
         assert!(matches!(
             &out[2],
             StreamEvent::ThinkingEnd { opaque: Some(OpaquePayload::OpenAiResponses { item_id, encrypted_content }) }
@@ -1428,8 +1478,8 @@ mod parser_fixtures {
         assert_eq!(out.len(), 5);
     }
 
-    /// The gpt-oss reasoning family (`response.reasoning_text.delta`) maps to
-    /// ThinkingDelta exactly like the summary family.
+    /// The gpt-oss reasoning family (`response.reasoning_text.delta`) is the
+    /// VERBATIM channel — it maps to ThinkingDelta, unlike the summary family.
     #[test]
     fn gpt_oss_reasoning_text_family_maps_to_thinking_delta() {
         let mut state = ResponsesSseState::default();
@@ -1438,6 +1488,81 @@ mod parser_fixtures {
             json!({ "type": "response.reasoning_text.delta", "item_id": "rs_1", "delta": "raw chain" }),
         );
         assert!(matches!(out.as_slice(), [StreamEvent::ThinkingDelta { text }] if text == "raw chain"));
+    }
+
+    /// The two reasoning delta families route to their two distinct events —
+    /// the summary is display-only and must never masquerade as verbatim
+    /// reasoning (the old conflation put summaries into block content).
+    #[test]
+    fn summary_family_maps_to_thinking_summary_delta() {
+        let mut state = ResponsesSseState::default();
+        let out = parse_ok(
+            &mut state,
+            json!({ "type": "response.reasoning_summary_text.delta", "item_id": "rs_1",
+                    "summary_index": 0, "delta": "lossy summary" }),
+        );
+        assert!(matches!(
+            out.as_slice(),
+            [StreamEvent::ThinkingSummaryDelta { text }] if text == "lossy summary"
+        ));
+    }
+
+    /// Successive summary PARTS stream with no separator — the boundary is a
+    /// `summary_index` bump. The first delta of a new part gets a blank line
+    /// prefixed so whole-line bold section titles stay whole-line; deltas
+    /// within a part are untouched, and tracking is per item.
+    #[test]
+    fn summary_part_boundary_joins_with_blank_line() {
+        let out = drive(vec![
+            json!({ "type": "response.reasoning_summary_text.delta", "item_id": "rs_1",
+                    "summary_index": 0, "delta": "**First**" }),
+            json!({ "type": "response.reasoning_summary_text.delta", "item_id": "rs_1",
+                    "summary_index": 0, "delta": " section." }),
+            json!({ "type": "response.reasoning_summary_text.delta", "item_id": "rs_1",
+                    "summary_index": 1, "delta": "**Second**" }),
+            json!({ "type": "response.reasoning_summary_text.delta", "item_id": "rs_1",
+                    "summary_index": 1, "delta": " section." }),
+            json!({ "type": "response.output_item.done", "item": { "type": "reasoning", "id": "rs_1" } }),
+            completed(json!({ "input_tokens": 1, "output_tokens": 2 })),
+        ]);
+        let out: Vec<StreamEvent> = out.into_iter().map(|r| r.unwrap()).collect();
+
+        let texts: Vec<&str> = out
+            .iter()
+            .filter_map(|e| match e {
+                StreamEvent::ThinkingSummaryDelta { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            texts,
+            vec!["**First**", " section.", "\n\n**Second**", " section."],
+            "only the new part's first delta carries the join"
+        );
+    }
+
+    /// The part joiner tracks items independently: a second item starting at
+    /// its own first part never inherits the first item's index history.
+    #[test]
+    fn summary_part_joining_is_per_item() {
+        let mut state = ResponsesSseState::default();
+        let _ = parse_ok(
+            &mut state,
+            json!({ "type": "response.reasoning_summary_text.delta", "item_id": "rs_1",
+                    "summary_index": 1, "delta": "first item, part 1" }),
+        );
+        let out = parse(
+            &mut state,
+            json!({ "type": "response.reasoning_summary_text.delta", "item_id": "rs_2",
+                    "summary_index": 0, "delta": "second item" }),
+        );
+        // rs_1 holds the open slot, so rs_2's delta defers — but the JOIN
+        // decision happens before deferral, and must not prefix.
+        assert!(out.is_empty());
+        assert!(matches!(
+            state.deferred_reasoning[0].deltas.as_slice(),
+            [StreamEvent::ThinkingSummaryDelta { text }] if text == "second item"
+        ));
     }
 
     /// Interleaved argument deltas for two parallel function calls: buffering
@@ -1494,11 +1619,11 @@ mod parser_fixtures {
 
         // rs_1 streams live; rs_2 defers, then flushes contiguously after
         // rs_1's ThinkingEnd (its own done arrived while rs_1 was open).
-        assert!(matches!(&out[0], StreamEvent::ThinkingDelta { text } if text == "first "));
-        assert!(matches!(&out[1], StreamEvent::ThinkingDelta { text } if text == "item"));
+        assert!(matches!(&out[0], StreamEvent::ThinkingSummaryDelta { text } if text == "first "));
+        assert!(matches!(&out[1], StreamEvent::ThinkingSummaryDelta { text } if text == "item"));
         assert!(matches!(&out[2], StreamEvent::ThinkingEnd { .. }));
-        assert!(matches!(&out[3], StreamEvent::ThinkingDelta { text } if text == "second "));
-        assert!(matches!(&out[4], StreamEvent::ThinkingDelta { text } if text == "item"));
+        assert!(matches!(&out[3], StreamEvent::ThinkingSummaryDelta { text } if text == "second "));
+        assert!(matches!(&out[4], StreamEvent::ThinkingSummaryDelta { text } if text == "item"));
         assert!(matches!(&out[5], StreamEvent::ThinkingEnd { .. }));
         assert!(matches!(&out[6], StreamEvent::MessageEnd { .. }));
         assert_eq!(out.len(), 7);
@@ -1518,7 +1643,7 @@ mod parser_fixtures {
         ]);
         let out: Vec<StreamEvent> = out.into_iter().map(|r| r.unwrap()).collect();
         // Exactly one contiguous run for the single logical item — no reopen.
-        assert!(matches!(&out[0], StreamEvent::ThinkingDelta { text } if text == "late thought"));
+        assert!(matches!(&out[0], StreamEvent::ThinkingSummaryDelta { text } if text == "late thought"));
         assert!(matches!(&out[1], StreamEvent::ThinkingEnd { .. }));
         assert!(matches!(&out[2], StreamEvent::MessageEnd { .. }));
         assert_eq!(
@@ -1561,7 +1686,7 @@ mod parser_fixtures {
             completed(json!({ "input_tokens": 1, "output_tokens": 2 })),
         ]);
         let out: Vec<StreamEvent> = out.into_iter().map(|r| r.unwrap()).collect();
-        assert!(matches!(&out[0], StreamEvent::ThinkingDelta { text } if text == "dangling"));
+        assert!(matches!(&out[0], StreamEvent::ThinkingSummaryDelta { text } if text == "dangling"));
         assert!(matches!(&out[1], StreamEvent::ThinkingEnd { opaque: None }));
         assert!(matches!(&out[2], StreamEvent::MessageEnd { .. }));
     }
@@ -1606,7 +1731,7 @@ mod parser_fixtures {
             StreamEvent::ThinkingEnd { opaque: Some(OpaquePayload::OpenAiResponses { item_id, encrypted_content }) }
                 if item_id == "rs_1" && encrypted_content == "blob-1"
         ));
-        assert!(matches!(&out[2], StreamEvent::ThinkingDelta { text } if text == "second"));
+        assert!(matches!(&out[2], StreamEvent::ThinkingSummaryDelta { text } if text == "second"));
         assert!(matches!(
             &out[3],
             StreamEvent::ThinkingEnd { opaque: Some(OpaquePayload::OpenAiResponses { item_id, encrypted_content }) }

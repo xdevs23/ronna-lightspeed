@@ -157,6 +157,21 @@
   --color-success: var(--color-success);
   --color-info: var(--color-info);
   --color-info-subtle: var(--color-info-subtle);
+
+  /* Streaming-thinking header: a gradient sweep clipped to the text
+     (paired with bg-clip-text utilities in ThinkingBlock.vue). */
+  --animate-thinking-shimmer: thinking-shimmer 2.2s linear infinite;
+  @keyframes thinking-shimmer {
+    0% { background-position: 200% 0; }
+    100% { background-position: -200% 0; }
+  }
+
+  /* The classic THINKING header's live-activity dot. */
+  --animate-thinking-pulse: thinking-pulse 1.8s ease-in-out infinite;
+  @keyframes thinking-pulse {
+    0%, 100% { opacity: 0.3; transform: scale(0.8); }
+    50% { opacity: 1; transform: scale(1); }
+  }
 }
 
 /* ── Elevation cascade ── */

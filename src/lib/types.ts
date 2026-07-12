@@ -198,8 +198,12 @@ export type Block = BlockBase & (
   | { type: 'streaming_tool_call'; tool_call_id: string; name: string; input: string }
   | { type: 'tool_result'; tool_call_id: string; content: string }
   | { type: 'tool_error'; tool_call_id: string; error: string }
-  | { type: 'thinking'; content: string }
-  | { type: 'streaming_thinking'; content: string }
+  // `summary` is the display-only reasoning-summary channel — providers that
+  // stream a lossy summary instead of verbatim reasoning fill it while
+  // `content` stays empty. Presence/absence of content discriminates the two
+  // ThinkingBlock treatments; never the provider name.
+  | { type: 'thinking'; content: string; summary?: string }
+  | { type: 'streaming_thinking'; content: string; summary?: string }
   | { type: 'status'; status: string; subtitle: string | null }
   | { type: 'streaming'; content: string }
   | { type: 'tool_activity'; tool_call_block_id: number; activity_type: string; query?: string }

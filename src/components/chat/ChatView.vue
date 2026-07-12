@@ -86,6 +86,49 @@ function groupAnchor(blocks: Block[]): number {
   return blocks[blocks.length - 1]!.id
 }
 
+/** Parent-computed display inputs for thinking blocks (the component does no
+ *  store lookups): responseStarted = any later visible block exists after the
+ *  thinking block (kept flat so a finished orphaned block still collapses
+ *  rather than auto-opening forever); durationMs = the gap to the next block
+ *  IN THE SAME TURN (null while streaming/unmeasurable); active = the live
+ *  streaming tail of a processing conversation, which drives the header
+ *  shimmer. */
+interface ThinkingInputs {
+  responseStarted: boolean
+  durationMs: number | null
+  active: boolean
+}
+
+const thinkingInputs = computed(() => {
+  const inputs = new Map<number, ThinkingInputs>()
+  const blocks = chat.activeBlocks.filter((b) => b.type !== 'date_marker')
+  blocks.forEach((block, i) => {
+    if (block.type !== 'thinking' && block.type !== 'streaming_thinking') return
+    const next = blocks[i + 1]
+    const responseStarted = next !== undefined
+    // The duration is measured only to a block that shares this reasoning's
+    // role — its own contiguous assistant group. A role change is a turn
+    // boundary (the next `user` message); the gap across it is idle time until
+    // the user replied, not thinking time, so it stays unmeasurable rather than
+    // reporting a nonsensical "Thought for 3600s" on a truncated/interrupted turn.
+    let durationMs: number | null = null
+    if (block.type === 'thinking' && next && next.role === block.role) {
+      const gap = Date.parse(next.created_at) - Date.parse(block.created_at)
+      durationMs = Number.isFinite(gap) && gap > 0 ? gap : null
+    }
+    inputs.set(block.id, {
+      responseStarted,
+      durationMs,
+      active: block.type === 'streaming_thinking' && !responseStarted && chat.isStreaming,
+    })
+  })
+  return inputs
+})
+
+function thinkingInputsFor(blockId: number): ThinkingInputs {
+  return thinkingInputs.value.get(blockId) ?? { responseStarted: true, durationMs: null, active: false }
+}
+
 const copiedGroup = ref<number | null>(null)
 function copyGroup(gi: number, blocks: Block[]) {
   const parts: string[] = []
@@ -428,12 +471,20 @@ function hasToolCall(toolCallId: string): boolean {
                 <ThinkingBlock
                   v-if="block.type === 'thinking'"
                   :content="block.content"
+                  :summary="block.summary"
                   :done="true"
+                  :active="false"
+                  :response-started="thinkingInputsFor(block.id).responseStarted"
+                  :duration-ms="thinkingInputsFor(block.id).durationMs"
                 />
                 <ThinkingBlock
                   v-else-if="block.type === 'streaming_thinking' && !group.blocks.some(b => b.type === 'thinking')"
                   :content="block.content"
+                  :summary="block.summary"
                   :done="false"
+                  :active="thinkingInputsFor(block.id).active"
+                  :response-started="thinkingInputsFor(block.id).responseStarted"
+                  :duration-ms="thinkingInputsFor(block.id).durationMs"
                 />
                 <div 
                   v-else-if="block.type === 'tool_call'"

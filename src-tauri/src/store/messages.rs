@@ -193,8 +193,9 @@ impl Store {
         }).await
     }
 
-    /// Finalize a thinking block with its content and, when captured, its
-    /// opaque continuity payload — all in ONE transaction with the block
+    /// Finalize a thinking block with its content, its display-only summary
+    /// (the second reasoning channel — never projected) and, when captured,
+    /// its opaque continuity payload — all in ONE transaction with the block
     /// insert (§8.4 item 2: blocks are immutable once promoted, so the
     /// payload rides the finalization INSERT; there is no UPDATE path).
     /// `replaces_streaming` is the streamed tail this final replaces,
@@ -205,6 +206,7 @@ impl Store {
         conversation_id: i64,
         role: Role,
         content: String,
+        summary: Option<String>,
         opaque: Option<OpaquePayload>,
         replaces_streaming: Option<i64>,
     ) -> Result<i64, StoreError> {
@@ -213,9 +215,9 @@ impl Store {
             let block_id = insert_block(&tx, conversation_id, "thinking")?;
             let (kind, data, item_id) = opaque_columns(&opaque);
             tx.execute(
-                "INSERT INTO block_thinking (block_id, role, content, opaque_kind, opaque_data, opaque_item_id)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![block_id, role.as_str(), content, kind, data, item_id],
+                "INSERT INTO block_thinking (block_id, role, content, summary, opaque_kind, opaque_data, opaque_item_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![block_id, role.as_str(), content, summary, kind, data, item_id],
             )?;
             if let Some(OpaquePayload::OpenRouter { entries }) = &opaque {
                 for entry in entries {
@@ -329,18 +331,47 @@ impl Store {
         }).await
     }
 
-    pub async fn get_thinking_block_content(
+    /// Read both reasoning channels off a thinking block: the verbatim
+    /// content and the display-only summary (`None` when the provider never
+    /// streamed one).
+    pub async fn get_thinking_block_channels(
         &self,
         block_id: i64,
-    ) -> Result<Option<String>, StoreError> {
+    ) -> Result<Option<(String, Option<String>)>, StoreError> {
         self.run(move |conn| {
             conn.query_row(
-                "SELECT content FROM block_thinking WHERE block_id = ?1",
+                "SELECT content, summary FROM block_thinking WHERE block_id = ?1",
                 [block_id],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
             .map_err(Into::into)
+        }).await
+    }
+
+    /// Append a summary delta to a streaming thinking block's `summary`
+    /// channel. COALESCE turns the column's NULL (no summary yet) into the
+    /// empty accumulation base on the first delta.
+    pub async fn append_to_thinking_summary(
+        &self,
+        block_id: i64,
+        text: String,
+        updated_at: String,
+    ) -> Result<(), StoreError> {
+        self.run(move |conn| {
+            let tx = conn.transaction()?;
+            let rows = tx.execute(
+                "UPDATE block_thinking SET summary = COALESCE(summary, '') || ?1 WHERE block_id = ?2",
+                params![text, block_id],
+            )?;
+            if rows > 0 {
+                tx.execute(
+                    "UPDATE blocks SET updated_at = ?1 WHERE id = ?2",
+                    params![updated_at, block_id],
+                )?;
+            }
+            tx.commit()?;
+            Ok(())
         }).await
     }
 
@@ -741,6 +772,7 @@ mod reasoning_payload_tests {
                     conv,
                     Role::Assistant,
                     "thought".into(),
+                    None,
                     Some(payload.clone()),
                     None,
                 )
@@ -761,6 +793,7 @@ mod reasoning_payload_tests {
                 conv,
                 Role::Assistant,
                 "thought".into(),
+                None,
                 Some(payload.clone()),
                 None,
             )
@@ -775,7 +808,7 @@ mod reasoning_payload_tests {
     async fn payload_less_block_has_no_opaque_field() {
         let (store, conv) = fixture().await;
         let id = store
-            .insert_thinking_block_with_content(conv, Role::Assistant, "plain".into(), None, None)
+            .insert_thinking_block_with_content(conv, Role::Assistant, "plain".into(), None, None, None)
             .await
             .unwrap();
         let blocks = store.list_blocks(conv).await.unwrap();
@@ -799,6 +832,7 @@ mod reasoning_payload_tests {
                 conv,
                 Role::Assistant,
                 "prior reasoning".into(),
+                None,
                 Some(payload.clone()),
                 None,
             )
