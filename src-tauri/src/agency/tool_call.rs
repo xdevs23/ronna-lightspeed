@@ -1,9 +1,10 @@
 use serde_json::Value;
 
-use crate::chat::{Block, BusEvent};
+use crate::chat::{Block, BusEvent, Role};
+use crate::llm::types::ContentPart;
 use crate::store::StoreError;
 
-use super::{Agency, AgencyCtx, Awaiting};
+use super::{Agency, AgencyCtx, Awaiting, Projection};
 
 /// A model's request for tool work. A regular call owes the SYSTEM its
 /// execution: `run()` emits the `ToolCallReady` wakeup and stays not-done
@@ -13,7 +14,12 @@ use super::{Agency, AgencyCtx, Awaiting};
 #[derive(Debug, Clone)]
 pub struct ToolCall {
     pub id: i64,
+    pub role: Option<Role>,
     pub tool_call_id: String,
+    pub name: String,
+    /// The raw input string as stored; parsed to JSON only at projection
+    /// time so malformed input degrades instead of panicking.
+    pub input: String,
     /// Stamped on the block at insert — a fact about the tool at execution
     /// time, surfaced by the block loader; absent (bare block) means false.
     pub interactive: bool,
@@ -23,7 +29,10 @@ impl ToolCall {
     pub(super) fn parse(block: &Block) -> Self {
         Self {
             id: block.id,
+            role: block.role,
             tool_call_id: super::string_field(block, "tool_call_id"),
+            name: super::string_field(block, "name"),
+            input: super::string_field(block, "input"),
             interactive: block
                 .fields
                 .get("interactive")
@@ -76,5 +85,28 @@ impl Agency for ToolCall {
     /// body executes.
     async fn run_post_gate(&self, ctx: &AgencyCtx) -> Result<(), StoreError> {
         self.run(ctx).await.map(|_| ())
+    }
+}
+
+impl Projection for ToolCall {
+    fn group_role(&self) -> Option<Role> {
+        self.role
+    }
+
+    /// A native part only — the model's own request is never echoed back as
+    /// text. Non-JSON input rides as a JSON string, verbatim: degrade, never
+    /// panic.
+    fn llm_parts(&self) -> Option<Vec<ContentPart>> {
+        let input = serde_json::from_str(&self.input)
+            .unwrap_or(Value::String(self.input.clone()));
+        Some(vec![ContentPart::ToolUse {
+            id: self.tool_call_id.clone(),
+            name: self.name.clone(),
+            input,
+        }])
+    }
+
+    fn forces_parts(&self) -> bool {
+        true
     }
 }

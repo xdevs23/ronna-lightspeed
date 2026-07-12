@@ -1,12 +1,13 @@
-//! Default block-to-markdown renderers.
+//! The generic block→neutral pass: grouping and message boundaries only.
 //!
-//! Each block type has a default rendering function that produces universally
-//! understood markdown. These are the fallbacks used by `ProviderModule::render_message`
-//! when a provider doesn't override specific block types.
-//!
-//! Providers with native structured support (citations, tool use, image attachments)
-//! override the trait methods to emit richer representations instead of markdown.
+//! WHAT a block contributes to the model is the block kind's own knowledge
+//! ([`Projection`], docs/block-agency.md §9) — this module never branches
+//! on a block type. It owns exactly the structure that is not per-kind:
+//! contiguous grouping by the kind-stated role fact, the Parts-vs-Text
+//! group policy, the `"\n\n"` text join, and the shared markdown formatting
+//! vocabulary (`render_quote`, `render_code`, …) the kinds speak.
 
+use crate::agency::{BlockKind, Projection};
 use crate::chat::{Block, Role as ChatRole};
 
 use super::types::{Message, MessageContent};
@@ -38,92 +39,24 @@ pub fn render_tool_error(error: &str) -> String {
     error.to_string()
 }
 
-fn str_field<'a>(block: &'a Block, key: &str) -> &'a str {
-    block.fields.get(key).and_then(|v| v.as_str()).unwrap_or("")
-}
-
-/// Deserialize a thinking block's stored opaque continuity payload — the
-/// read-back (§8.4 item 6) places it on the block's `opaque` field. Shared by
-/// every `render_group` so each renderer can build
-/// `ContentPart::Reasoning { opaque }` generically.
-pub(super) fn block_opaque_payload(block: &Block) -> Option<super::types::OpaquePayload> {
-    block
-        .fields
-        .get("opaque")
-        .and_then(|v| serde_json::from_value(v.clone()).ok())
-}
-
-fn opt_str_field<'a>(block: &'a Block, key: &str) -> Option<&'a str> {
-    block.fields.get(key).and_then(|v| v.as_str())
-}
-
-/// Render a single block to markdown, returning None for blocks that
-/// should be excluded (thinking, status, streaming).
-fn render_block(block: &Block) -> Option<String> {
-    match block.block_type.as_str() {
-        "text" | "system_prompt" => Some(render_text(str_field(block, "content"))),
-        "quote" => Some(render_quote(str_field(block, "text"))),
-        "code" => Some(render_code(
-            opt_str_field(block, "language"),
-            str_field(block, "content"),
-        )),
-        "tool_result" => Some(render_tool_result(str_field(block, "content"))),
-        "tool_error" => Some(render_tool_error(str_field(block, "error"))),
-        // LLM's own request - don't send back
-        "tool_call" => None,
-        // Transient UI blocks - not sent to LLM
-        "streaming" | "streaming_tool_call" | "streaming_thinking" | "thinking"
-            | "status" | "tool_activity" | "search_result" | "search_complete" => None,
-        // System-only permission blocks — the model must never learn
-        // permission was asked or decided.
-        "approval_request" | "approval_decision" => None,
-        // Unknown block type - log warning and exclude
-        unknown => {
-            tracing::warn!(
-                block_type = unknown,
-                block_id = block.id,
-                "unknown block type in render"
-            );
-            None
-        }
-    }
-}
-
-/// Derive the effective role for message grouping. Roleless tool_result/tool_error
-/// blocks map to Tool (rendered as user messages per API contract).
-/// Streaming blocks are ephemeral — they are replaced by final blocks and must
-/// never be sent to the LLM API. Skipping them here prevents empty assistant
-/// messages when a streaming_tool_call exists but its tool_call counterpart
-/// has not yet been inserted.
-fn effective_role(block: &Block) -> Option<ChatRole> {
-    match block.block_type.as_str() {
-        "streaming" | "streaming_tool_call" | "streaming_thinking" => None,
-        // The approval blocks carry role user but are system-only: they must
-        // not even contribute a message boundary, or an empty user message
-        // would leak that permission was asked.
-        "approval_request" | "approval_decision" => None,
-        "tool_result" | "tool_error" => Some(ChatRole::Tool),
-        _ => block.role,
-    }
-}
-
-/// Group contiguous blocks by role into LLM messages, rendering each group
-/// to markdown text. This is the default conversion used by API-based
-/// providers (Anthropic, OpenAI). Persistent-subprocess providers (CC)
-/// implement their own block-to-message logic.
+/// Group contiguous blocks by their kind-stated role into LLM messages.
+/// This is the default conversion used by API-based providers (Anthropic,
+/// OpenAI). Persistent-subprocess providers (CC) implement their own
+/// block-to-message logic. Each block is parsed to its typed kind ONCE;
+/// everything after that is blind hook consultation.
 pub fn blocks_to_messages(blocks: &[Block]) -> Vec<Message> {
+    let kinds: Vec<BlockKind> = blocks.iter().map(BlockKind::from_block).collect();
     let mut messages = Vec::new();
     let mut i = 0;
-    while i < blocks.len() {
-        let role = match effective_role(&blocks[i]) {
+    while i < kinds.len() {
+        let role = match kinds[i].group_role() {
             Some(r) => r,
             None => { i += 1; continue; }
         };
         let start = i;
-        while i < blocks.len() && effective_role(&blocks[i]) == Some(role) {
+        while i < kinds.len() && kinds[i].group_role() == Some(role) {
             i += 1;
         }
-        let group = &blocks[start..i];
         let llm_role = match role {
             ChatRole::System => super::types::Role::System,
             ChatRole::Assistant => super::types::Role::Assistant,
@@ -131,96 +64,50 @@ pub fn blocks_to_messages(blocks: &[Block]) -> Vec<Message> {
         };
         messages.push(Message {
             role: llm_role,
-            content: render_group(group),
+            content: group_content(&kinds[start..i]),
         });
     }
     messages
 }
 
-/// Render a group of same-role blocks. Uses native ContentParts when tool
-/// blocks are present, falls back to plain text otherwise.
-fn render_group(blocks: &[Block]) -> MessageContent {
-    let has_tool_blocks = blocks.iter().any(|b| {
-        matches!(
-            b.block_type.as_str(),
-            "tool_call" | "tool_result" | "tool_error"
-        )
-    });
-
-    if !has_tool_blocks {
-        return render_blocks_to_text(blocks);
+/// One same-role group's content — the central Parts-vs-Text policy: a
+/// block whose parts have no text form switches the whole group to native
+/// parts; otherwise the text contributions join as markdown. The policy is
+/// structure; what each block contributes is the kind's own answer.
+fn group_content(group: &[BlockKind]) -> MessageContent {
+    if group.iter().any(Projection::forces_parts) {
+        MessageContent::Parts(group.iter().filter_map(Projection::llm_parts).flatten().collect())
+    } else {
+        text_content(group)
     }
-
-    let parts: Vec<super::types::ContentPart> = blocks
-        .iter()
-        .filter_map(|block| match block.block_type.as_str() {
-            "text" => Some(super::types::ContentPart::Text {
-                text: str_field(block, "content").to_string(),
-            }),
-            "tool_call" => {
-                let input = str_field(block, "input");
-                let input_value = serde_json::from_str(input)
-                    .unwrap_or(serde_json::Value::String(input.to_string()));
-                Some(super::types::ContentPart::ToolUse {
-                    id: str_field(block, "tool_call_id").to_string(),
-                    name: str_field(block, "name").to_string(),
-                    input: input_value,
-                })
-            }
-            "tool_result" => Some(super::types::ContentPart::ToolResult {
-                tool_use_id: str_field(block, "tool_call_id").to_string(),
-                content: str_field(block, "content").to_string(),
-            }),
-            "tool_error" => Some(super::types::ContentPart::ToolResult {
-                tool_use_id: str_field(block, "tool_call_id").to_string(),
-                content: str_field(block, "error").to_string(),
-            }),
-            "quote" => Some(super::types::ContentPart::Text {
-                text: render_quote(str_field(block, "text")),
-            }),
-            "code" => Some(super::types::ContentPart::Text {
-                text: render_code(
-                    block.fields.get("language").and_then(|v| v.as_str()),
-                    str_field(block, "content"),
-                ),
-            }),
-            // Reasoning is a first-class neutral part (§7), never stringified.
-            // The stored continuity payload (§8.4 read-back) rides along.
-            "thinking" | "streaming_thinking" => Some(super::types::ContentPart::Reasoning {
-                text: str_field(block, "content").to_string(),
-                opaque: block_opaque_payload(block),
-            }),
-            // Skip streaming and internal blocks; the approval blocks are
-            // system-only — invisible to the model.
-            "streaming" | "streaming_tool_call" | "status" | "tool_activity"
-                | "search_result" | "search_complete"
-                | "approval_request" | "approval_decision" => {
-                None
-            }
-            unknown => {
-                tracing::warn!(
-                    block_type = unknown,
-                    block_id = block.id,
-                    "unknown block type in render_group"
-                );
-                None
-            }
-        })
-        .collect();
-
-    super::types::MessageContent::Parts(parts)
 }
 
-/// Render a message's blocks into a single text content using the default
-/// markdown renderers. Thinking and status blocks are excluded.
-pub fn render_blocks_to_text(blocks: &[Block]) -> MessageContent {
-    let parts: Vec<String> = blocks
+/// The text-mode join: empty contributions are dropped, the rest join with
+/// a blank line. Kinds with no text form (thinking, the records) simply
+/// answer None — the pinned text-only-drops-reasoning asymmetry lives on
+/// the kinds, not here.
+fn text_content(group: &[BlockKind]) -> MessageContent {
+    let parts: Vec<String> = group
         .iter()
-        .filter_map(render_block)
+        .filter_map(Projection::llm_text)
         .filter(|s| !s.is_empty())
         .collect();
 
     MessageContent::Text(parts.join("\n\n"))
+}
+
+/// Render a message's blocks into a single text content via each kind's
+/// text-mode contribution.
+pub fn render_blocks_to_text(blocks: &[Block]) -> MessageContent {
+    text_content(&blocks.iter().map(BlockKind::from_block).collect::<Vec<_>>())
+}
+
+/// The pre-stage-5 `render_group` call shape, kept as a test seam so the
+/// stage-1 reasoning pins compile unchanged — it routes through the SAME
+/// `group_content` the production pass uses.
+#[cfg(test)]
+fn render_group(blocks: &[Block]) -> MessageContent {
+    group_content(&blocks.iter().map(BlockKind::from_block).collect::<Vec<_>>())
 }
 
 /// Render an entire conversation's blocks into a single copyable markdown
@@ -390,5 +277,298 @@ mod tests {
             MessageContent::Text(t) => assert_eq!(t, "shown"),
             _ => panic!("expected text content for a tool-less group"),
         }
+    }
+
+    // ─── Stage-5 group J: projection goldens (docs/block-agency.md §12) ──
+    //
+    // Each pins the EXACT neutral output of the block-owned projection for
+    // a shape the pre-stage-5 type-ladders produced. Byte-identity is the
+    // acceptance gate (§9): any drift here is a regression, not a cleanup.
+
+    use serde_json::json;
+
+    fn role_block(id: i64, role: Option<Role>, block_type: &str, pairs: &[(&str, Value)]) -> Block {
+        let mut m = serde_json::Map::new();
+        for (key, value) in pairs {
+            m.insert((*key).to_string(), value.clone());
+        }
+        Block { id, role, block_type: block_type.into(), created_at: String::new(), fields: m }
+    }
+
+    fn neutral(blocks: &[Block]) -> Value {
+        serde_json::to_value(blocks_to_messages(blocks)).unwrap()
+    }
+
+    #[test]
+    fn golden_plain_text_group() {
+        let blocks = vec![
+            role_block(1, Some(Role::User), "text", &[("content", json!("first"))]),
+            role_block(2, Some(Role::User), "text", &[("content", json!("second"))]),
+        ];
+        assert_eq!(neutral(&blocks), json!([{ "role": "user", "content": "first\n\nsecond" }]));
+    }
+
+    #[test]
+    fn golden_quote_and_text_group() {
+        let blocks = vec![
+            role_block(1, Some(Role::User), "quote", &[("text", json!("two\nlines"))]),
+            role_block(2, Some(Role::User), "text", &[("content", json!("I agree"))]),
+        ];
+        assert_eq!(
+            neutral(&blocks),
+            json!([{ "role": "user", "content": "> two\n> lines\n\nI agree" }])
+        );
+    }
+
+    #[test]
+    fn golden_code_with_and_without_language() {
+        let blocks = vec![
+            role_block(1, Some(Role::User), "code", &[
+                ("language", json!("rust")),
+                ("content", json!("fn main() {}")),
+            ]),
+            role_block(2, Some(Role::User), "code", &[("content", json!("plain"))]),
+        ];
+        assert_eq!(
+            neutral(&blocks),
+            json!([{ "role": "user", "content": "```rust\nfn main() {}\n```\n\n```\nplain\n```" }])
+        );
+    }
+
+    #[test]
+    fn golden_system_prompt_message() {
+        let blocks = vec![role_block(1, Some(Role::System), "system_prompt", &[
+            ("content", json!("be terse")),
+        ])];
+        assert_eq!(neutral(&blocks), json!([{ "role": "system", "content": "be terse" }]));
+    }
+
+    /// The flagship parts-mode shape: interleaved reasoning (with its stored
+    /// continuity payload riding through untouched), multiple calls, and the
+    /// result/error pair grouping as one Tool→user message.
+    #[test]
+    fn golden_tool_group_with_interleaved_thinking() {
+        let opaque = serde_json::to_value(crate::llm::types::OpaquePayload::Anthropic {
+            signature: "sig-1".into(),
+        })
+        .unwrap();
+        let blocks = vec![
+            role_block(1, Some(Role::User), "text", &[("content", json!("do it"))]),
+            role_block(2, Some(Role::Assistant), "thinking", &[
+                ("content", json!("plan")),
+                ("opaque", opaque),
+            ]),
+            role_block(3, Some(Role::Assistant), "text", &[("content", json!("on it"))]),
+            role_block(4, Some(Role::Assistant), "tool_call", &[
+                ("tool_call_id", json!("c1")),
+                ("name", json!("search")),
+                ("input", json!("{\"q\":\"x\"}")),
+            ]),
+            role_block(5, Some(Role::Assistant), "tool_call", &[
+                ("tool_call_id", json!("c2")),
+                ("name", json!("fetch")),
+                ("input", json!("{\"u\":\"y\"}")),
+            ]),
+            role_block(6, None, "tool_result", &[
+                ("tool_call_id", json!("c1")),
+                ("content", json!("found")),
+            ]),
+            role_block(7, None, "tool_error", &[
+                ("tool_call_id", json!("c2")),
+                ("error", json!("boom")),
+            ]),
+            role_block(8, Some(Role::Assistant), "text", &[("content", json!("done"))]),
+        ];
+        assert_eq!(
+            neutral(&blocks),
+            json!([
+                { "role": "user", "content": "do it" },
+                { "role": "assistant", "content": [
+                    { "type": "reasoning", "text": "plan",
+                      "opaque": { "anthropic": { "signature": "sig-1" } } },
+                    { "type": "text", "text": "on it" },
+                    { "type": "tool_use", "id": "c1", "name": "search", "input": { "q": "x" } },
+                    { "type": "tool_use", "id": "c2", "name": "fetch", "input": { "u": "y" } },
+                ] },
+                { "role": "user", "content": [
+                    { "type": "tool_result", "tool_use_id": "c1", "content": "found" },
+                    { "type": "tool_result", "tool_use_id": "c2", "content": "boom" },
+                ] },
+                { "role": "assistant", "content": "done" },
+            ])
+        );
+    }
+
+    #[test]
+    fn golden_text_only_group_drops_thinking() {
+        let blocks = vec![
+            role_block(1, Some(Role::Assistant), "thinking", &[("content", json!("hidden"))]),
+            role_block(2, Some(Role::Assistant), "text", &[("content", json!("shown"))]),
+        ];
+        assert_eq!(neutral(&blocks), json!([{ "role": "assistant", "content": "shown" }]));
+    }
+
+    /// The empty-assistant-message hazard the old `effective_role` comment
+    /// names: a `streaming_tool_call` whose `tool_call` counterpart has not
+    /// landed yet must not leak a message boundary.
+    #[test]
+    fn golden_streaming_excluded_without_boundary_leak() {
+        let blocks = vec![
+            role_block(1, Some(Role::User), "text", &[("content", json!("hi"))]),
+            role_block(2, Some(Role::Assistant), "streaming_tool_call", &[]),
+        ];
+        assert_eq!(neutral(&blocks), json!([{ "role": "user", "content": "hi" }]));
+
+        let blocks = vec![
+            role_block(1, Some(Role::Assistant), "streaming_thinking", &[
+                ("content", json!("partial")),
+            ]),
+            role_block(2, Some(Role::Assistant), "text", &[("content", json!("final"))]),
+        ];
+        assert_eq!(neutral(&blocks), json!([{ "role": "assistant", "content": "final" }]));
+    }
+
+    /// The approval blocks are invisible in BOTH modes and contribute no
+    /// boundary: the neutral output is identical with and without them, in
+    /// the realistic call→request→decision→result shape (parts mode) and
+    /// as a group tail (text mode — no trailing empty user message).
+    #[test]
+    fn golden_approval_blocks_invisible_in_both_modes() {
+        let ledger = vec![
+            role_block(1, Some(Role::User), "text", &[("content", json!("run it"))]),
+            role_block(2, Some(Role::Assistant), "tool_call", &[
+                ("tool_call_id", json!("c9")),
+                ("name", json!("deploy")),
+                ("input", json!("{}")),
+            ]),
+            role_block(3, Some(Role::User), "approval_request", &[
+                ("for_block_id", json!(2)),
+            ]),
+            role_block(4, Some(Role::User), "approval_decision", &[
+                ("for_block_id", json!(3)),
+                ("decision", json!("approved")),
+            ]),
+            role_block(5, None, "tool_result", &[
+                ("tool_call_id", json!("c9")),
+                ("content", json!("deployed")),
+            ]),
+        ];
+        let stripped: Vec<Block> = ledger
+            .iter()
+            .filter(|b| !b.block_type.starts_with("approval_"))
+            .cloned()
+            .collect();
+        let expected = json!([
+            { "role": "user", "content": "run it" },
+            { "role": "assistant", "content": [
+                { "type": "tool_use", "id": "c9", "name": "deploy", "input": {} },
+            ] },
+            { "role": "user", "content": [
+                { "type": "tool_result", "tool_use_id": "c9", "content": "deployed" },
+            ] },
+        ]);
+        assert_eq!(neutral(&ledger), expected);
+        assert_eq!(neutral(&stripped), expected);
+
+        let text_mode = vec![
+            role_block(1, Some(Role::User), "text", &[("content", json!("a"))]),
+            role_block(2, Some(Role::User), "approval_request", &[("for_block_id", json!(1))]),
+            role_block(3, Some(Role::User), "approval_decision", &[
+                ("for_block_id", json!(2)),
+                ("decision", json!("denied")),
+            ]),
+        ];
+        assert_eq!(neutral(&text_mode), json!([{ "role": "user", "content": "a" }]));
+    }
+
+    /// An unknown type contributes no content in either mode but still
+    /// groups under its stored role, exactly as the old ladder's role
+    /// fallback did — including the lone-unknown empty message, pinned
+    /// as-is because byte-identity is the gate.
+    #[test]
+    fn golden_unknown_type_skipped_but_groups_under_role() {
+        let blocks = vec![
+            role_block(1, Some(Role::Assistant), "text", &[("content", json!("known"))]),
+            role_block(2, Some(Role::Assistant), "holographic_block", &[]),
+        ];
+        assert_eq!(neutral(&blocks), json!([{ "role": "assistant", "content": "known" }]));
+
+        let lone = vec![role_block(1, Some(Role::User), "holographic_block", &[])];
+        assert_eq!(neutral(&lone), json!([{ "role": "user", "content": "" }]));
+    }
+
+    /// Missing or malformed fields degrade to empty/verbatim values — never
+    /// a panic: an absent tool_call field projects as "", non-JSON input
+    /// rides as a JSON string, a corrupt opaque payload drops to null, an
+    /// absent quote text projects as an empty text part.
+    #[test]
+    fn golden_malformed_fields_degrade() {
+        let bare_call = vec![role_block(1, Some(Role::Assistant), "tool_call", &[])];
+        assert_eq!(
+            neutral(&bare_call),
+            json!([{ "role": "assistant", "content": [
+                { "type": "tool_use", "id": "", "name": "", "input": "" },
+            ] }])
+        );
+
+        let blocks = vec![
+            role_block(1, Some(Role::Assistant), "thinking", &[
+                ("content", json!("t")),
+                ("opaque", json!(42)),
+            ]),
+            role_block(2, Some(Role::Assistant), "quote", &[]),
+            role_block(3, Some(Role::Assistant), "tool_call", &[
+                ("tool_call_id", json!("c1")),
+                ("name", json!("n")),
+                ("input", json!("not json{")),
+            ]),
+        ];
+        assert_eq!(
+            neutral(&blocks),
+            json!([{ "role": "assistant", "content": [
+                { "type": "reasoning", "text": "t", "opaque": null },
+                { "type": "text", "text": "" },
+                { "type": "tool_use", "id": "c1", "name": "n", "input": "not json{" },
+            ] }])
+        );
+    }
+
+    /// Role-carrying records (status, tool_activity, …) sit inside a
+    /// same-role run without splitting it and without contributing content.
+    #[test]
+    fn golden_records_do_not_split_a_same_role_run() {
+        let blocks = vec![
+            role_block(1, Some(Role::Assistant), "text", &[("content", json!("a"))]),
+            role_block(2, Some(Role::Assistant), "status", &[("status", json!("interrupted"))]),
+            role_block(3, Some(Role::Assistant), "tool_activity", &[]),
+            role_block(4, Some(Role::Assistant), "text", &[("content", json!("b"))]),
+        ];
+        assert_eq!(neutral(&blocks), json!([{ "role": "assistant", "content": "a\n\nb" }]));
+    }
+
+    /// The transcript export rides the same per-kind text contributions:
+    /// system prompt skipped, thinking dropped, labeled sections joined
+    /// with a rule.
+    #[test]
+    fn golden_transcript_of_a_mixed_conversation() {
+        let blocks = vec![
+            role_block(1, Some(Role::System), "system_prompt", &[("content", json!("sys"))]),
+            role_block(2, Some(Role::User), "text", &[("content", json!("hello"))]),
+            role_block(3, Some(Role::User), "quote", &[("text", json!("q1\nq2"))]),
+            role_block(4, Some(Role::Assistant), "thinking", &[("content", json!("think"))]),
+            role_block(5, Some(Role::Assistant), "text", &[("content", json!("answer"))]),
+            role_block(6, Some(Role::Assistant), "code", &[
+                ("language", json!("rust")),
+                ("content", json!("x()")),
+            ]),
+            role_block(7, Some(Role::Tool), "tool_result", &[
+                ("tool_call_id", json!("c1")),
+                ("content", json!("out")),
+            ]),
+        ];
+        assert_eq!(
+            render_conversation(&blocks),
+            "**You:**\nhello\n\n> q1\n> q2\n\n---\n\n**Assistant:**\nanswer\n\n```rust\nx()\n```\n\n---\n\n**Tool:**\nout"
+        );
     }
 }

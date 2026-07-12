@@ -1,7 +1,7 @@
 use crate::chat::{Block, BusEvent};
 use crate::store::StoreError;
 
-use super::{Agency, AgencyCtx, Awaiting};
+use super::{Agency, AgencyCtx, Awaiting, Projection};
 
 /// The metadata ledger's ask for a derived title (docs/block-agency.md §2.2,
 /// §8). The SYSTEM owes the derivation: `run()` emits the fulfillment wakeup
@@ -48,3 +48,7 @@ impl Agency for MetadataTitleRequest {
         Ok(false)
     }
 }
+
+/// Lives in the metadata ledger, which never enters the neutral pass —
+/// invisible by inertness, nothing special-cased.
+impl Projection for MetadataTitleRequest {}

@@ -2,7 +2,7 @@ use serde_json::Value;
 
 use crate::chat::{ApprovalChoice, Block};
 
-use super::{Agency, Awaiting, BlockKind};
+use super::{Agency, Awaiting, BlockKind, Projection};
 
 /// The human's verdict on an approval request. Approved → routes the walk
 /// to its request (which routes on to the call) while the underlying call
@@ -48,6 +48,11 @@ impl Agency for ApprovalDecision {
         }
     }
 }
+
+/// System-only: the model must never learn permission was decided — no
+/// content, no message boundary. Every hook stays at the invisible default
+/// (pinned by the gating tests' model-view assertions).
+impl Projection for ApprovalDecision {}
 
 /// The tool error a denial records on the originating call — built so the
 /// model learns WHO denied and why: `system_reason` means the system

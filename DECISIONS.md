@@ -561,7 +561,7 @@ The hook filters by table name — only `blocks`, `conversation_blocks`, and `co
 
 ### Block Agency
 
-`docs/block-agency.md` is the governing document for the block-agency layer: the `Agency` trait (every block kind answers *who owes my next move? do my own work; am I done?* from its own module — the machinery never branches on a block type), the processed cursor and frontier gate (§3–§4), the redispatch walk (§7 step 3, riding each unlatched tick ungated by the model-turn axis), and permission gating (§7: approval request/decision blocks, the runner chokepoint, denial resolving the call with a tool error). Read it before touching orchestration, tool driving, or block→neutral rendering.
+`docs/block-agency.md` is the governing document for the block-agency layer: the `Agency` trait (every block kind answers *who owes my next move? do my own work; am I done?* from its own module — the machinery never branches on a block type), the processed cursor and frontier gate (§3–§4), the redispatch walk (§7 step 3, riding each unlatched tick ungated by the model-turn axis), permission gating (§7: approval request/decision blocks, the runner chokepoint, denial resolving the call with a tool error), and the block-owned projection into the neutral layer (§9: the sibling `Projection` trait — the block owns WHAT it says to the model; `llm/render.rs` owns only grouping, message boundaries, and the Parts-vs-Text policy; neutral→wire stays the `ProviderModule`'s per "Two Representation Layers Per Block"). Read it before touching orchestration, tool driving, or block→neutral rendering.
 
 ### Code Execution Runtime
 

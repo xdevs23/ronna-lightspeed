@@ -17,11 +17,14 @@ mod approval_request;
 mod code;
 mod metadata_title_request;
 mod metadata_title_response;
+mod projection;
 mod quote;
 pub mod ratchet;
 mod records;
 pub mod redispatch;
+mod system_prompt;
 mod text;
+mod thinking;
 mod tool_call;
 mod tool_error;
 mod tool_result;
@@ -31,12 +34,15 @@ pub use approval_request::ApprovalRequest;
 pub use code::Code;
 pub use metadata_title_request::MetadataTitleRequest;
 pub use metadata_title_response::MetadataTitleResponse;
+pub use projection::Projection;
 pub use quote::Quote;
 pub use records::{
     SearchComplete, SearchResult, Status, Streaming, StreamingThinking, StreamingToolCall,
-    SystemPrompt, Thinking, ToolActivity, Unknown,
+    ToolActivity, Unknown,
 };
+pub use system_prompt::SystemPrompt;
 pub use text::Text;
+pub use thinking::Thinking;
 pub use tool_call::ToolCall;
 pub use tool_error::ToolError;
 pub use tool_result::ToolResult;
@@ -156,25 +162,25 @@ impl BlockKind {
             "text" => Self::Text(Text::parse(block)),
             "quote" => Self::Quote(Quote::parse(block)),
             "code" => Self::Code(Code::parse(block)),
-            "thinking" => Self::Thinking(Thinking),
+            "thinking" => Self::Thinking(Thinking::parse(block)),
             "tool_call" => Self::ToolCall(ToolCall::parse(block)),
-            "tool_result" => Self::ToolResult(ToolResult),
-            "tool_error" => Self::ToolError(ToolError),
-            "status" => Self::Status(Status),
-            "system_prompt" => Self::SystemPrompt(SystemPrompt),
+            "tool_result" => Self::ToolResult(ToolResult::parse(block)),
+            "tool_error" => Self::ToolError(ToolError::parse(block)),
+            "status" => Self::Status(Status::parse(block)),
+            "system_prompt" => Self::SystemPrompt(SystemPrompt::parse(block)),
             "streaming" => Self::Streaming(Streaming),
             "streaming_thinking" => Self::StreamingThinking(StreamingThinking),
             "streaming_tool_call" => Self::StreamingToolCall(StreamingToolCall),
-            "tool_activity" => Self::ToolActivity(ToolActivity),
-            "search_result" => Self::SearchResult(SearchResult),
-            "search_complete" => Self::SearchComplete(SearchComplete),
+            "tool_activity" => Self::ToolActivity(ToolActivity::parse(block)),
+            "search_result" => Self::SearchResult(SearchResult::parse(block)),
+            "search_complete" => Self::SearchComplete(SearchComplete::parse(block)),
             "approval_request" => Self::ApprovalRequest(ApprovalRequest::parse(block)),
             "approval_decision" => Self::ApprovalDecision(ApprovalDecision::parse(block)),
             "title_request" => Self::MetadataTitleRequest(MetadataTitleRequest::parse(block)),
             "title_response" => Self::MetadataTitleResponse(MetadataTitleResponse),
             other => {
                 tracing::warn!(block_id = block.id, block_type = other, "unknown block_type — inert agency");
-                Self::Unknown(Unknown)
+                Self::Unknown(Unknown::parse(block))
             }
         }
     }
@@ -227,6 +233,24 @@ impl Agency for BlockKind {
 
     async fn run_post_gate(&self, ctx: &AgencyCtx) -> Result<(), StoreError> {
         dispatch!(self, kind => kind.run_post_gate(ctx).await)
+    }
+}
+
+impl Projection for BlockKind {
+    fn group_role(&self) -> Option<crate::chat::Role> {
+        dispatch!(self, kind => kind.group_role())
+    }
+
+    fn llm_parts(&self) -> Option<Vec<crate::llm::types::ContentPart>> {
+        dispatch!(self, kind => kind.llm_parts())
+    }
+
+    fn llm_text(&self) -> Option<String> {
+        dispatch!(self, kind => kind.llm_text())
+    }
+
+    fn forces_parts(&self) -> bool {
+        dispatch!(self, kind => kind.forces_parts())
     }
 }
 

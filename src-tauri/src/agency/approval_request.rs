@@ -1,6 +1,6 @@
 use crate::chat::Block;
 
-use super::{Agency, ApprovalDecision, Awaiting, BlockKind};
+use super::{Agency, ApprovalDecision, Awaiting, BlockKind, Projection};
 
 /// The system's ask for a human's clearance on a tool call. Awaits an
 /// out-of-band UI action (`Awaiting::OutOfBand` — parks like User, chat box
@@ -75,3 +75,8 @@ impl Agency for ApprovalRequest {
         }
     }
 }
+
+/// System-only: the model must never learn permission was asked — no
+/// content, no message boundary. Every hook stays at the invisible default
+/// (pinned by the gating tests' model-view assertions).
+impl Projection for ApprovalRequest {}

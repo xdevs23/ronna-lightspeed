@@ -14,118 +14,13 @@ use super::LlmProvider;
 use super::provider_module::{self, ProviderModule, StreamContext, StreamOutput};
 use super::types::*;
 
-use crate::chat::{Block, Role as ChatRole};
+// Blocks project into neutral messages via the ONE central pass — the
+// blocks own their parts (docs/block-agency.md §9); this module owns only
+// neutral→wire.
+use super::render::blocks_to_messages;
 
 const API_VERSION: &str = "2023-06-01";
 const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
-
-/// Derive the effective role for message grouping. Roleless tool_result/tool_error
-/// blocks map to Tool (rendered as user messages per API contract).
-/// Streaming blocks are ephemeral — they are replaced by final blocks and must
-/// never be sent to the LLM API. Skipping them here prevents empty assistant
-/// messages when a streaming_tool_call exists but its tool_call counterpart
-/// has not yet been inserted.
-fn effective_role(block: &Block) -> Option<ChatRole> {
-    match block.block_type.as_str() {
-        "streaming" | "streaming_tool_call" | "streaming_thinking" => None,
-        "tool_result" | "tool_error" => Some(ChatRole::Tool),
-        _ => block.role,
-    }
-}
-
-/// Convert Ronna blocks into Anthropic messages with native tool support.
-fn blocks_to_messages(blocks: &[Block]) -> Vec<Message> {
-    let mut messages = Vec::new();
-    let mut i = 0;
-    while i < blocks.len() {
-        let role = match effective_role(&blocks[i]) {
-            Some(r) => r,
-            None => { i += 1; continue; }
-        };
-        let start = i;
-        while i < blocks.len() && effective_role(&blocks[i]) == Some(role) {
-            i += 1;
-        }
-        let group = &blocks[start..i];
-        let llm_role = match role {
-            ChatRole::System => Role::System,
-            ChatRole::Assistant => Role::Assistant,
-            ChatRole::User | ChatRole::Tool => Role::User,
-        };
-        messages.push(Message {
-            role: llm_role,
-            content: render_group(group),
-        });
-    }
-    messages
-}
-
-/// Render a group of same-role blocks. Uses native ContentParts when tool
-/// blocks are present, falls back to plain text otherwise.
-fn str_field<'a>(block: &'a Block, key: &str) -> &'a str {
-    block.fields.get(key).and_then(|v| v.as_str()).unwrap_or("")
-}
-
-fn render_group(blocks: &[Block]) -> MessageContent {
-    let has_tool_blocks = blocks.iter().any(|b| {
-        matches!(b.block_type.as_str(), "tool_call" | "tool_result" | "tool_error")
-    });
-
-    if !has_tool_blocks {
-        return super::render::render_blocks_to_text(blocks);
-    }
-
-    let parts: Vec<ContentPart> = blocks
-        .iter()
-        .filter_map(|block| match block.block_type.as_str() {
-            "text" => Some(ContentPart::Text { text: str_field(block, "content").to_string() }),
-            "tool_call" => {
-                let input = str_field(block, "input");
-                let input_value = serde_json::from_str(input)
-                    .unwrap_or(Value::String(input.to_string()));
-                Some(ContentPart::ToolUse {
-                    id: str_field(block, "tool_call_id").to_string(),
-                    name: str_field(block, "name").to_string(),
-                    input: input_value,
-                })
-            }
-            "tool_result" => {
-                Some(ContentPart::ToolResult {
-                    tool_use_id: str_field(block, "tool_call_id").to_string(),
-                    content: str_field(block, "content").to_string(),
-                })
-            }
-            "tool_error" => {
-                Some(ContentPart::ToolResult {
-                    tool_use_id: str_field(block, "tool_call_id").to_string(),
-                    content: str_field(block, "error").to_string(),
-                })
-            }
-            // Reasoning is a first-class neutral part (§7), never stringified.
-            // The stored continuity payload (§8.4 read-back) rides along.
-            "thinking" | "streaming_thinking" => Some(ContentPart::Reasoning {
-                text: str_field(block, "content").to_string(),
-                opaque: super::render::block_opaque_payload(block),
-            }),
-            "status" | "streaming" | "streaming_tool_call" => None,
-            "quote" => Some(ContentPart::Text {
-                text: super::render::render_quote(str_field(block, "text")),
-            }),
-            "code" => Some(ContentPart::Text {
-                text: super::render::render_code(
-                    block.fields.get("language").and_then(|v| v.as_str()),
-                    str_field(block, "content"),
-                ),
-            }),
-            unknown => {
-                tracing::warn!(block_type = unknown, block_id = block.id, "unknown block type in render_group");
-                None
-            }
-        })
-        .collect();
-
-    MessageContent::Parts(parts)
-}
 
 pub struct AnthropicProvider {
     client: Client,
@@ -1007,6 +902,8 @@ mod thinking_ingest_fixtures {
 mod anthropic_replay_tests {
     use super::*;
 
+    use crate::chat::{Block, Role as ChatRole};
+
     fn blocks_with_payload(payload: &OpaquePayload) -> Vec<Block> {
         let mut thinking = serde_json::Map::new();
         thinking.insert("content".into(), Value::String("let me think".into()));
@@ -1084,6 +981,8 @@ mod anthropic_replay_tests {
 #[cfg(test)]
 mod stage1_reasoning_wire_golden {
     use super::*;
+
+    use crate::chat::{Block, Role as ChatRole};
 
     fn block(id: i64, role: Option<ChatRole>, ty: &str, fields: &[(&str, &str)]) -> Block {
         let mut m = serde_json::Map::new();
