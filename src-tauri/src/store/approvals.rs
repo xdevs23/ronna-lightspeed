@@ -133,7 +133,7 @@ mod tests {
             .await
             .unwrap();
         let call = store
-            .insert_tool_call_block(conv, Role::Assistant, "call_1".into(), "danger".into(), "{}".into(), false)
+            .insert_tool_call_block(conv, Role::Assistant, "call_1".into(), "danger".into(), "{}".into(), false, None)
             .await
             .unwrap();
         (store, conv, call)

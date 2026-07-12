@@ -9,6 +9,8 @@ use reqwest::Client;
 use reqwest::header::{HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use crate::agency::Projection;
 use tauri::Manager;
 use tracing::{info, warn};
 
@@ -247,6 +249,10 @@ fn blocks_to_wire_messages(blocks: &[crate::chat::Block], thinking_enabled: bool
             "streaming" | "streaming_tool_call" => None,
             "streaming_thinking" => Some(ChatRole::Assistant),
             "tool_result" | "tool_error" => Some(ChatRole::Tool),
+            // The date_marker is roleless on the raw block; on the projection
+            // axis it is a System line (DECISIONS.md "The Date Marker") — group
+            // it with system content so the model learns the current date.
+            "date_marker" => Some(ChatRole::System),
             _ => block.role,
         }
     }
@@ -291,6 +297,9 @@ fn blocks_to_wire_messages(blocks: &[crate::chat::Block], thinking_enabled: bool
                     .iter()
                     .filter_map(|b| match b.block_type.as_str() {
                         "text" | "system_prompt" => Some(str_field(b, "content").to_string()),
+                        // The line is the block's own projection, never a
+                        // duplicated format string.
+                        "date_marker" => crate::agency::BlockKind::from_block(b).llm_text(),
                         _ => None,
                     })
                     .collect();
@@ -1295,6 +1304,37 @@ mod wire_message_tests {
         assert_eq!(assistant.role, "assistant");
         assert_eq!(assistant.reasoning_content.as_deref(), Some("let me think"));
         assert!(assistant.tool_calls.as_ref().is_some_and(|t| t.len() == 1));
+    }
+
+    /// The date_marker (roleless on the raw block) projects as a System line
+    /// and joins the system message so the Kimi model learns the current date
+    /// (DECISIONS.md "The Date Marker").
+    #[test]
+    fn date_marker_joins_the_system_message() {
+        let marker = Block {
+            id: 2,
+            role: None,
+            block_type: "date_marker".into(),
+            created_at: String::new(),
+            fields: {
+                let mut m = serde_json::Map::new();
+                m.insert("date".into(), Value::String("2026-07-12".into()));
+                m
+            },
+        };
+        let blocks = vec![
+            block(1, Role::System, "system_prompt", &[("content", "be terse")]),
+            marker,
+            block(3, Role::User, "text", &[("content", "hi")]),
+        ];
+        let wire = blocks_to_wire_messages(&blocks, false);
+
+        assert_eq!(wire[0].role, "system");
+        assert_eq!(
+            wire[0].content.as_deref(),
+            Some("be terse\n\nCurrent date: 2026-07-12 (Sunday)"),
+            "the projected date line joins the system content"
+        );
     }
 
     /// A finalized `thinking` block is authoritative and wins over any

@@ -18,6 +18,7 @@ use tokio::process::Child;
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 
+use crate::agency::{BlockKind, Projection};
 use crate::chat::{Block, Role as ChatRole};
 use crate::llm::types::*;
 
@@ -246,14 +247,8 @@ async fn spawn_process(
     args.push("--model".into());
     args.push(model.to_string());
 
-    let mut system_prompt = blocks
-        .iter()
-        .find(|b| b.role == Some(ChatRole::System) && b.block_type == "system_prompt")
-        .and_then(|b| b.fields.get("content").and_then(|v| v.as_str()).map(String::from))
-        .unwrap_or_default();
-    system_prompt.push_str(super::TOOL_INSTRUCTIONS);
     args.push("--system-prompt".into());
-    args.push(system_prompt);
+    args.push(build_system_prompt(blocks));
 
     if !use_subscription {
         if let Some(key) = config["api_key"].as_str() {
@@ -364,6 +359,33 @@ async fn spawn_process(
     })
 }
 
+// ─── System-prompt assembly ──────────────────────────────────────────────
+
+/// The `--system-prompt` value: the conversation's system_prompt block, the
+/// tool instructions, and — folded in like Anthropic folds its System group
+/// into the `system` param — the ledger's current date (its latest
+/// date_marker, projected through the block's own `llm_text`). CC has no
+/// in-history system messages, so this is where the model learns the date
+/// (DECISIONS.md "The Date Marker").
+fn build_system_prompt(blocks: &[Block]) -> String {
+    let mut system_prompt = blocks
+        .iter()
+        .find(|b| b.role == Some(ChatRole::System) && b.block_type == "system_prompt")
+        .and_then(|b| b.fields.get("content").and_then(|v| v.as_str()).map(String::from))
+        .unwrap_or_default();
+    system_prompt.push_str(super::TOOL_INSTRUCTIONS);
+    if let Some(date_line) = blocks
+        .iter()
+        .rev()
+        .find(|b| b.block_type == "date_marker")
+        .and_then(|b| BlockKind::from_block(b).llm_text())
+    {
+        system_prompt.push_str("\n\n");
+        system_prompt.push_str(&date_line);
+    }
+    system_prompt
+}
+
 // ─── Stdin message building ──────────────────────────────────────────────
 
 fn build_stdin_messages(blocks: &[Block], sent_block_id: i64) -> Vec<String> {
@@ -435,4 +457,57 @@ fn build_stdin_messages(blocks: &[Block], sent_block_id: i64) -> Vec<String> {
     flush_user_text(&mut user_text_parts, &mut messages);
 
     messages
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn block(id: i64, role: Option<ChatRole>, block_type: &str, fields: &[(&str, &str)]) -> Block {
+        let mut map = serde_json::Map::new();
+        for (k, v) in fields {
+            map.insert((*k).into(), Value::String((*v).into()));
+        }
+        Block { id, role, block_type: block_type.into(), created_at: String::new(), fields: map }
+    }
+
+    /// The date_marker (role None on the raw block, so the bespoke role-keyed
+    /// serializers never grouped it) folds into --system-prompt via its own
+    /// projection — this is how the CC model learns the current date.
+    #[test]
+    fn system_prompt_folds_in_the_current_date() {
+        let blocks = vec![
+            block(1, Some(ChatRole::System), "system_prompt", &[("content", "be terse")]),
+            block(2, None, "date_marker", &[("date", "2026-07-12")]),
+            block(3, Some(ChatRole::User), "text", &[("content", "hi")]),
+        ];
+        let prompt = build_system_prompt(&blocks);
+        assert!(prompt.starts_with("be terse"), "the system_prompt content leads");
+        assert!(
+            prompt.ends_with("Current date: 2026-07-12 (Sunday)"),
+            "the projected date line is folded in last: {prompt:?}"
+        );
+    }
+
+    /// The LATEST date_marker wins when a conversation spans days.
+    #[test]
+    fn system_prompt_uses_the_latest_date_marker() {
+        let blocks = vec![
+            block(1, None, "date_marker", &[("date", "2026-07-11")]),
+            block(2, Some(ChatRole::User), "text", &[("content", "yesterday")]),
+            block(3, None, "date_marker", &[("date", "2026-07-12")]),
+            block(4, Some(ChatRole::User), "text", &[("content", "today")]),
+        ];
+        let prompt = build_system_prompt(&blocks);
+        assert!(prompt.ends_with("Current date: 2026-07-12 (Sunday)"), "{prompt:?}");
+    }
+
+    /// No date_marker (e.g. a pre-existing conversation before the feature):
+    /// the prompt is the system content plus tool instructions, unchanged.
+    #[test]
+    fn system_prompt_without_a_marker_is_unchanged() {
+        let blocks = vec![block(1, Some(ChatRole::User), "text", &[("content", "hi")])];
+        let prompt = build_system_prompt(&blocks);
+        assert!(!prompt.contains("Current date:"));
+    }
 }

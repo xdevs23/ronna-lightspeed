@@ -267,6 +267,7 @@ impl ConversationActor {
             tool_call_id.to_string(),
             name.to_owned(),
             input.to_owned(),
+            None,
         )
         .await
         {
@@ -553,7 +554,10 @@ pub(crate) async fn scheduler_tick(
 /// definition here, the one seam with registry access. The drive honors the
 /// latch (§5 — a full short-circuit): latched, the block is RECORDED and
 /// nothing acts — recording data is not orchestration — and the dangle
-/// heals on the next unlatch via the cursor.
+/// heals on the next unlatch via the cursor. `replaces_streaming` is the
+/// ingestion path's streamed-input tail: the final call block replaces it
+/// in the same transaction (streaming blocks are ephemeral); the actor's
+/// subprocess path, which never opens one, passes None.
 pub(crate) async fn insert_streamed_tool_call<R: tauri::Runtime>(
     ctx: &AgencyCtx,
     registry: &tools::ToolRegistry<R>,
@@ -561,11 +565,20 @@ pub(crate) async fn insert_streamed_tool_call<R: tauri::Runtime>(
     tool_call_id: String,
     name: String,
     input: String,
+    replaces_streaming: Option<i64>,
 ) -> Result<i64, StoreError> {
     let interactive = registry.get(&name).is_some_and(|handler| handler.interactive());
     let block_id = ctx
         .store
-        .insert_tool_call_block(ctx.conversation_id, Role::Assistant, tool_call_id, name, input, interactive)
+        .insert_tool_call_block(
+            ctx.conversation_id,
+            Role::Assistant,
+            tool_call_id,
+            name,
+            input,
+            interactive,
+            replaces_streaming,
+        )
         .await?;
     if latched {
         return Ok(block_id);
@@ -1157,6 +1170,7 @@ mod tests {
             "raced".into(),
             "read_file".into(),
             "{}".into(),
+            None,
         )
         .await
         .unwrap();

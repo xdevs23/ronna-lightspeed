@@ -41,7 +41,11 @@ async fn run_channel(
     let mut current_thinking_block: Option<i64> = None;
     let mut content_final_received = false;
     let mut thinking_finalized = false;
-    let mut current_streaming_tool_call: Option<(i64, String, String)> = None;
+    // Every concurrently-open streaming tool call, in start order — the
+    // chat-base translator (openai.rs) buffers N parallel calls and emits a
+    // SINGLE terminal ToolUseEnd, so a Vec (not one slot) is what keeps
+    // genuine parallel siblings from clobbering each other.
+    let mut open_streaming_tool_calls: Vec<(i64, String, String)> = Vec::new();
 
     while let Some(response) = provider_rx.recv().await {
         if latched.get() {
@@ -62,7 +66,7 @@ async fn run_channel(
                     &mut current_thinking_block,
                     &mut content_final_received,
                     &mut thinking_finalized,
-                    &mut current_streaming_tool_call,
+                    &mut open_streaming_tool_calls,
                 )
                 .await;
             }
@@ -86,7 +90,7 @@ async fn run_channel(
                 current_thinking_block = None;
                 content_final_received = false;
                 thinking_finalized = false;
-                current_streaming_tool_call = None;
+                open_streaming_tool_calls.clear();
             }
             ProviderResponse::Error(error) => {
                 tracing::warn!(conversation_id = conv_id, error = %error, "provider error");
@@ -121,7 +125,7 @@ async fn run_channel(
                 current_thinking_block = None;
                 content_final_received = false;
                 thinking_finalized = false;
-                current_streaming_tool_call = None;
+                open_streaming_tool_calls.clear();
             }
             ProviderResponse::Done => {
                 bus.send(BusEvent::StreamClosed {
@@ -144,7 +148,7 @@ async fn handle_stream_event(
     current_thinking_block: &mut Option<i64>,
     content_final_received: &mut bool,
     thinking_finalized: &mut bool,
-    current_streaming_tool_call: &mut Option<(i64, String, String)>,
+    open_streaming_tool_calls: &mut Vec<(i64, String, String)>,
 ) {
     let conv_id = ctx.conversation_id;
     let store = &ctx.store;
@@ -251,18 +255,31 @@ async fn handle_stream_event(
 
         StreamEvent::ThinkingEnd { opaque } => {
             if let Some(block_id) = current_thinking_block.take() {
-                if let Ok(Some(content)) = store.get_thinking_block_content(block_id).await {
-                    if !content.is_empty() {
+                match store.get_thinking_block_content(block_id).await {
+                    Ok(Some(content)) if !content.is_empty() => {
                         // The captured continuity payload rides the same
                         // finalization INSERT as the block — immutability
-                        // (§8.4 item 2): no UPDATE to a committed block.
+                        // (§8.4 item 2): no UPDATE to a committed block. The
+                        // streaming tail is deleted in the SAME transaction:
+                        // streaming blocks are ephemeral, replaced by finals.
                         let _ = store
-                            .insert_thinking_block_with_content(conv_id, Role::Assistant, content, opaque)
+                            .insert_thinking_block_with_content(
+                                conv_id,
+                                Role::Assistant,
+                                content,
+                                opaque,
+                                Some(block_id),
+                            )
                             .await;
                         // This turn's thinking is now persisted from the live stream.
                         // A later `ContentFinal` (Claude Code's authoritative integrity
                         // event) must not re-insert it — mirrors the text guard below.
                         *thinking_finalized = true;
+                    }
+                    _ => {
+                        // An empty (or unreadable) streaming tail can never
+                        // finalize — discard it instead of orphaning it.
+                        let _ = store.discard_streaming_block(block_id).await;
                     }
                 }
             }
@@ -274,8 +291,15 @@ async fn handle_stream_event(
             for block in &blocks {
                 match block {
                     crate::llm::types::FinalContentBlock::Text { text } => {
+                        // The first final text replaces the turn's streaming
+                        // text tail atomically (ephemeral, replaced by finals).
                         let _ = store
-                            .insert_text_block(conv_id, Role::Assistant, text.clone())
+                            .insert_final_text_block(
+                                conv_id,
+                                Role::Assistant,
+                                text.clone(),
+                                current_streaming_block.take(),
+                            )
                             .await;
                     }
                     crate::llm::types::FinalContentBlock::Thinking { text } => {
@@ -284,18 +308,15 @@ async fn handle_stream_event(
                         // finalize and this integrity persist). Symmetric to the
                         // `content_final_received` guard that protects text.
                         if !*thinking_finalized {
-                            if let Ok(block_id) =
-                                store.insert_thinking_block(conv_id, Role::Assistant).await
-                            {
-                                let _ = store
-                                    .append_to_block_by_id(
-                                        block_id,
-                                        "block_thinking",
-                                        text.clone(),
-                                        now.clone(),
-                                    )
-                                    .await;
-                            }
+                            let _ = store
+                                .insert_thinking_block_with_content(
+                                    conv_id,
+                                    Role::Assistant,
+                                    text.clone(),
+                                    None,
+                                    current_thinking_block.take(),
+                                )
+                                .await;
                         }
                     }
                     crate::llm::types::FinalContentBlock::Reasoning { text, opaque } => {
@@ -309,6 +330,7 @@ async fn handle_stream_event(
                                     Role::Assistant,
                                     text.clone(),
                                     opaque.clone(),
+                                    current_thinking_block.take(),
                                 )
                                 .await;
                         }
@@ -321,7 +343,12 @@ async fn handle_stream_event(
         StreamEvent::TextFinal { text } => {
             if !*content_final_received {
                 let _ = store
-                    .insert_text_block(conv_id, Role::Assistant, text)
+                    .insert_final_text_block(
+                        conv_id,
+                        Role::Assistant,
+                        text,
+                        current_streaming_block.take(),
+                    )
                     .await;
             }
         }
@@ -330,12 +357,19 @@ async fn handle_stream_event(
 
         StreamEvent::MessageEnd { usage, stop_reason } => {
             if !*content_final_received {
-                if let Some(block_id) = *current_streaming_block {
+                if let Some(block_id) = current_streaming_block.take() {
                     if let Ok(Some(content)) =
                         store.get_block_content(block_id, "block_text").await
                     {
+                        // The atomic replace: the final text lands and the
+                        // streaming tail dies in one transaction.
                         let _ = store
-                            .insert_text_block(conv_id, Role::Assistant, content)
+                            .insert_final_text_block(
+                                conv_id,
+                                Role::Assistant,
+                                content,
+                                Some(block_id),
+                            )
                             .await;
                     }
                 }
@@ -391,12 +425,17 @@ async fn handle_stream_event(
             *current_thinking_block = None;
             *content_final_received = false;
             *thinking_finalized = false;
-            *current_streaming_tool_call = None;
+            open_streaming_tool_calls.clear();
         }
 
         // ── Tool use blocks ──────────────────────────────────────
 
         StreamEvent::ToolUseStart { id, name } => {
+            // Opens ANOTHER concurrent streaming tool call. A second Start
+            // before the terminal End is NOT a duplicate — the chat-base
+            // provider (openai.rs) buffers every parallel sibling and emits
+            // one ToolUseEnd for all of them, so each Start is a distinct
+            // call the model requested and each is tracked in its own slot.
             match store
                 .insert_streaming_tool_call_block(
                     conv_id,
@@ -407,14 +446,18 @@ async fn handle_stream_event(
                 .await
             {
                 Ok(block_id) => {
-                    *current_streaming_tool_call = Some((block_id, id, name));
+                    open_streaming_tool_calls.push((block_id, id, name));
                 }
                 Err(e) => tracing::error!(conversation_id = conv_id, error = %e, "insert streaming tool call failed"),
             }
         }
 
         StreamEvent::ToolUseInputDelta { json } => {
-            if let Some((block_id, _, _)) = current_streaming_tool_call {
+            // Argument deltas stream in start order (chat-base buffers a
+            // call's deltas contiguously after its Start; Anthropic sends
+            // one call at a time), so they belong to the most-recently
+            // opened call.
+            if let Some((block_id, _, _)) = open_streaming_tool_calls.last() {
                 let _ = store
                     .append_to_streaming_tool_call(*block_id, json, now)
                     .await;
@@ -422,8 +465,12 @@ async fn handle_stream_event(
         }
 
         StreamEvent::ToolUseEnd => {
-            if let Some((streaming_block_id, tool_call_id, name)) =
-                current_streaming_tool_call.take()
+            // Finalize EVERY currently-open streaming tool call, not just one:
+            // the chat-base emits a single terminal End for N buffered
+            // siblings, and Anthropic emits End per sequential call (never
+            // more than one open) — draining the Vec is correct for both.
+            for (streaming_block_id, tool_call_id, name) in
+                std::mem::take(open_streaming_tool_calls)
             {
                 let input = store
                     .get_streaming_tool_call_input(streaming_block_id)
@@ -434,7 +481,9 @@ async fn handle_stream_event(
 
                 if input.is_empty() {
                     tracing::warn!(conversation_id = conv_id, tool_call_id = %tool_call_id, name = %name, "tool call with empty input — skipping");
-                    return;
+                    // Nothing will ever finalize this tail — discard it.
+                    let _ = store.discard_streaming_block(streaming_block_id).await;
+                    continue;
                 }
 
                 // The live-tail drive at the ingestion insert site
@@ -443,6 +492,8 @@ async fn handle_stream_event(
                 // HTTP providers too. The latch is re-read here, not taken
                 // from the loop's entry check: an interrupt racing this
                 // mid-stream insert records the block and drives nothing.
+                // The final call block replaces its streaming tail in the
+                // same transaction (ephemeral, replaced by finals).
                 match crate::turns::insert_streamed_tool_call(
                     ctx,
                     registry,
@@ -450,6 +501,7 @@ async fn handle_stream_event(
                     tool_call_id.clone(),
                     name,
                     input,
+                    Some(streaming_block_id),
                 )
                 .await
                 {
@@ -488,7 +540,7 @@ mod tests {
         let mut thinking_block = None;
         let mut content_final_received = false;
         let mut thinking_finalized = false;
-        let mut streaming_tool_call = None;
+        let mut open_streaming_tool_calls = Vec::new();
         for event in events {
             handle_stream_event(
                 event,
@@ -500,7 +552,7 @@ mod tests {
                 &mut thinking_block,
                 &mut content_final_received,
                 &mut thinking_finalized,
-                &mut streaming_tool_call,
+                &mut open_streaming_tool_calls,
             )
             .await;
         }
@@ -742,6 +794,207 @@ mod tests {
         )
         .await;
         assert_eq!(count_type(&ctx, "thinking").await, 2, "no duplicate from ContentFinal");
+    }
+
+    // ─── Streaming blocks get literally replaced (DECISIONS.md
+    //     "Streaming Persistence": ephemeral, replaced by finals) ─────────
+
+    async fn streaming_count(ctx: &AgencyCtx) -> usize {
+        ctx.store
+            .list_blocks(ctx.conversation_id)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|b| b.block_type.starts_with("streaming"))
+            .count()
+    }
+
+    /// The text happy path: MessageEnd's finalization REPLACES the streaming
+    /// block — zero streaming rows survive, the final carries the streamed
+    /// content.
+    #[tokio::test]
+    async fn text_finalization_replaces_the_streaming_block() {
+        let (ctx, _rx) = fixture().await;
+        drive(
+            &ctx,
+            false,
+            vec![
+                StreamEvent::TextBlockStart,
+                StreamEvent::TextDelta { text: "hel".into() },
+                StreamEvent::TextDelta { text: "lo".into() },
+                StreamEvent::MessageEnd { usage: Usage::default(), stop_reason: StopReason::EndTurn },
+            ],
+        )
+        .await;
+
+        assert_eq!(streaming_count(&ctx).await, 0, "no streaming orphan on the happy path");
+        let blocks = ctx.store.list_blocks(ctx.conversation_id).await.unwrap();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].block_type, "text");
+        assert_eq!(blocks[0].fields["content"], serde_json::json!("hello"));
+    }
+
+    /// The thinking happy path: ThinkingEnd's finalization replaces the
+    /// streaming_thinking tail atomically.
+    #[tokio::test]
+    async fn thinking_finalization_replaces_the_streaming_block() {
+        let (ctx, _rx) = fixture().await;
+        drive(
+            &ctx,
+            false,
+            vec![
+                StreamEvent::ThinkingStart,
+                StreamEvent::ThinkingDelta { text: "hmm".into() },
+                StreamEvent::ThinkingEnd { opaque: None },
+                StreamEvent::MessageEnd { usage: Usage::default(), stop_reason: StopReason::EndTurn },
+            ],
+        )
+        .await;
+
+        assert_eq!(streaming_count(&ctx).await, 0);
+        assert_eq!(count_type(&ctx, "thinking").await, 1);
+    }
+
+    /// An EMPTY streaming thinking tail (opened, never fed) can never
+    /// finalize — ThinkingEnd discards it instead of orphaning it.
+    #[tokio::test]
+    async fn empty_thinking_tail_is_discarded_at_thinking_end() {
+        let (ctx, _rx) = fixture().await;
+        drive(
+            &ctx,
+            false,
+            vec![StreamEvent::ThinkingStart, StreamEvent::ThinkingEnd { opaque: None }],
+        )
+        .await;
+
+        assert_eq!(streaming_count(&ctx).await, 0);
+        assert_eq!(count_type(&ctx, "thinking").await, 0);
+    }
+
+    /// The tool-call happy path: the final call block replaces its
+    /// streaming_tool_call tail in the shared `insert_streamed_tool_call`
+    /// transaction — for every sibling.
+    #[tokio::test]
+    async fn tool_call_finalization_replaces_the_streaming_block() {
+        let (ctx, _rx) = fixture().await;
+        let events = tool_use("rep-1").into_iter().chain(tool_use("rep-2")).collect();
+        drive(&ctx, false, events).await;
+
+        assert_eq!(streaming_count(&ctx).await, 0, "both tails replaced by their finals");
+        assert_eq!(count_type(&ctx, "tool_call").await, 2);
+    }
+
+    /// The Claude Code integrity path: ContentFinal's persists replace the
+    /// turn's streaming tails too — zero streaming rows after the turn.
+    #[tokio::test]
+    async fn content_final_replaces_the_streaming_tails() {
+        let (ctx, _rx) = fixture().await;
+        drive(
+            &ctx,
+            false,
+            vec![
+                StreamEvent::ThinkingStart,
+                StreamEvent::ThinkingDelta { text: "plan".into() },
+                StreamEvent::TextBlockStart,
+                StreamEvent::TextDelta { text: "answer".into() },
+                StreamEvent::ContentFinal {
+                    blocks: vec![
+                        FinalContentBlock::Thinking { text: "plan".into() },
+                        FinalContentBlock::Text { text: "answer".into() },
+                    ],
+                },
+                StreamEvent::MessageEnd { usage: Usage::default(), stop_reason: StopReason::EndTurn },
+            ],
+        )
+        .await;
+
+        assert_eq!(streaming_count(&ctx).await, 0);
+        assert_eq!(count_type(&ctx, "thinking").await, 1);
+        assert_eq!(count_type(&ctx, "text").await, 1);
+    }
+
+    /// Two parallel tool calls in the chat-base shape: N `ToolUseStart`s,
+    /// each with its own buffered input delta, closed by a SINGLE terminal
+    /// `ToolUseEnd` (openai.rs buffers siblings and emits one End for all).
+    /// BOTH calls must finalize — a second Start is a distinct requested
+    /// action, never a duplicate to discard. This is the D3 root cause: the
+    /// old single-slot tracker dropped the first sibling silently.
+    #[tokio::test]
+    async fn terminal_tool_use_end_finalizes_every_open_parallel_call() {
+        // Mid-stream: two Starts leave TWO live tails, nothing discarded.
+        let (ctx, _rx) = fixture().await;
+        drive(
+            &ctx,
+            false,
+            vec![
+                StreamEvent::ToolUseStart { id: "a".into(), name: "read_file".into() },
+                StreamEvent::ToolUseStart { id: "b".into(), name: "read_file".into() },
+            ],
+        )
+        .await;
+        assert_eq!(
+            streaming_count(&ctx).await,
+            2,
+            "both parallel tails live until the terminal End"
+        );
+
+        // The full chat-base sequence: Start(a), Delta(a), Start(b), Delta(b),
+        // one End — both calls finalize, both tails replaced.
+        let (ctx, _rx) = fixture().await;
+        drive(
+            &ctx,
+            false,
+            vec![
+                StreamEvent::ToolUseStart { id: "a".into(), name: "read_file".into() },
+                StreamEvent::ToolUseInputDelta { json: "{\"a\":1}".into() },
+                StreamEvent::ToolUseStart { id: "b".into(), name: "read_file".into() },
+                StreamEvent::ToolUseInputDelta { json: "{\"b\":2}".into() },
+                StreamEvent::ToolUseEnd,
+            ],
+        )
+        .await;
+        assert_eq!(streaming_count(&ctx).await, 0, "both tails replaced by their finals");
+        let calls: Vec<(String, String)> = ctx
+            .store
+            .list_blocks(ctx.conversation_id)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|b| b.block_type == "tool_call")
+            .map(|b| {
+                (
+                    b.fields["tool_call_id"].as_str().unwrap().to_string(),
+                    b.fields["input"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            calls,
+            vec![
+                ("a".to_string(), "{\"a\":1}".to_string()),
+                ("b".to_string(), "{\"b\":2}".to_string()),
+            ],
+            "both siblings finalized with their own buffered input — neither dropped"
+        );
+    }
+
+    /// An empty-input ToolUseEnd (the pre-existing skip) now also discards
+    /// the tail it can never finalize.
+    #[tokio::test]
+    async fn empty_input_tool_use_end_discards_the_tail() {
+        let (ctx, _rx) = fixture().await;
+        drive(
+            &ctx,
+            false,
+            vec![
+                StreamEvent::ToolUseStart { id: "empty".into(), name: "read_file".into() },
+                StreamEvent::ToolUseEnd,
+            ],
+        )
+        .await;
+
+        assert_eq!(streaming_count(&ctx).await, 0);
+        assert_eq!(count_type(&ctx, "tool_call").await, 0);
     }
 
     /// A `content_filter` stop inserts an error status block, mirroring the

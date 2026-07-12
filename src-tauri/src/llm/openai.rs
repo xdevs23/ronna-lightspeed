@@ -1060,6 +1060,14 @@ pub(super) fn provider_from_config(
 
 // --- OpenRouter ---
 
+/// The `ModelSelector::Lightweight` slug for OpenRouter — cheap background
+/// work (title derivation). Must be a CURRENT, live listing: its
+/// predecessor, `google/gemini-2.0-flash-001`, was DELISTED and 404'd every
+/// fulfillment ("No endpoints found"), a deterministic failure the retry
+/// loop then hammered. Verified live against
+/// `https://openrouter.ai/api/v1/models` on 2026-07-12.
+pub(crate) const OPENROUTER_LIGHTWEIGHT_MODEL: &str = "google/gemini-3.1-flash-lite";
+
 pub struct OpenRouterModule {
     store: super::http_store::HttpProviderStore,
 }
@@ -1136,8 +1144,7 @@ impl ProviderModule for OpenRouterModule {
             move |blocks, selector, tools, reasoning, include_reasoning_payloads| {
                 let model = match selector {
                     super::types::ModelSelector::Specific(m) => m,
-                    // TODO: get the correct model dynamically
-                    super::types::ModelSelector::Lightweight => "google/gemini-2.0-flash-001".into(),
+                    super::types::ModelSelector::Lightweight => OPENROUTER_LIGHTWEIGHT_MODEL.into(),
                 };
                 let provider = OpenAiProvider::openrouter(api_key.clone(), base_url.clone());
                 let request = CompletionRequest {
@@ -1190,6 +1197,21 @@ impl ProviderModule for OpenRouterModule {
                 .list_models_with(openrouter_reasoning)
                 .await
         })
+    }
+}
+
+#[cfg(test)]
+mod lightweight_model_tests {
+    use super::*;
+
+    /// Pins the Lightweight slug. If this changes, RE-VERIFY the new slug is
+    /// listed by `https://openrouter.ai/api/v1/models` (public, no key)
+    /// before landing it — a delisted slug fails every background
+    /// fulfillment deterministically. Current value verified live on
+    /// 2026-07-12.
+    #[test]
+    fn lightweight_slug_is_the_verified_live_listing() {
+        assert_eq!(OPENROUTER_LIGHTWEIGHT_MODEL, "google/gemini-3.1-flash-lite");
     }
 }
 
@@ -1536,6 +1558,45 @@ mod usage_tests {
                 && name == "search"
                 && json == "{\"q\":1}"
         ));
+    }
+
+    /// Parallel tool calls: N buffered `ToolUseStart`/`ToolUseInputDelta`
+    /// pairs are released by a SINGLE terminal `ToolUseEnd`. This is the
+    /// exact cardinality ingestion's multi-call finalizer relies on (a
+    /// second Start is a distinct sibling, not a duplicate) — pinning it
+    /// here guards the D3 fix against a provider-side regression.
+    #[test]
+    fn parallel_tool_calls_share_one_terminal_end() {
+        let mut state = SseState::default();
+        parse(
+            json!({ "choices": [{ "delta": { "tool_calls": [
+                { "index": 0, "id": "call_a", "function": { "name": "search", "arguments": "{\"q\":1}" } }
+            ] } }] }),
+            &mut state,
+        );
+        parse(
+            json!({ "choices": [{ "delta": { "tool_calls": [
+                { "index": 1, "id": "call_b", "function": { "name": "fetch", "arguments": "{\"u\":2}" } }
+            ] } }] }),
+            &mut state,
+        );
+        parse(json!({ "choices": [{ "delta": {}, "finish_reason": "tool_calls" }] }), &mut state);
+
+        let events = parse(
+            json!({ "choices": [], "usage": { "prompt_tokens": 1, "completion_tokens": 2 } }),
+            &mut state,
+        );
+        assert!(matches!(
+            events.as_slice(),
+            [
+                StreamEvent::MessageEnd { stop_reason: StopReason::ToolUse, .. },
+                StreamEvent::ToolUseStart { id: a_id, .. },
+                StreamEvent::ToolUseInputDelta { .. },
+                StreamEvent::ToolUseStart { id: b_id, .. },
+                StreamEvent::ToolUseInputDelta { .. },
+                StreamEvent::ToolUseEnd,
+            ] if a_id == "call_a" && b_id == "call_b"
+        ), "two Starts, one terminal End: {events:?}");
     }
 
     /// A vendor that never sends the usage chunk (include_usage unsupported):

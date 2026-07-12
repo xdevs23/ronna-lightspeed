@@ -15,6 +15,7 @@ use crate::turns::EventBus;
 mod approval_decision;
 mod approval_request;
 mod code;
+mod date_marker;
 mod metadata_title_request;
 mod metadata_title_response;
 mod projection;
@@ -32,6 +33,7 @@ mod tool_result;
 pub use approval_decision::{ApprovalDecision, denial_error_text};
 pub use approval_request::ApprovalRequest;
 pub use code::Code;
+pub use date_marker::DateMarker;
 pub use metadata_title_request::MetadataTitleRequest;
 pub use metadata_title_response::MetadataTitleResponse;
 pub use projection::Projection;
@@ -149,6 +151,7 @@ pub enum BlockKind {
     SearchComplete(SearchComplete),
     ApprovalRequest(ApprovalRequest),
     ApprovalDecision(ApprovalDecision),
+    DateMarker(DateMarker),
     MetadataTitleRequest(MetadataTitleRequest),
     MetadataTitleResponse(MetadataTitleResponse),
     /// A block type this build does not know — fully inert, so an old build
@@ -176,6 +179,7 @@ impl BlockKind {
             "search_complete" => Self::SearchComplete(SearchComplete::parse(block)),
             "approval_request" => Self::ApprovalRequest(ApprovalRequest::parse(block)),
             "approval_decision" => Self::ApprovalDecision(ApprovalDecision::parse(block)),
+            "date_marker" => Self::DateMarker(DateMarker::parse(block)),
             "title_request" => Self::MetadataTitleRequest(MetadataTitleRequest::parse(block)),
             "title_response" => Self::MetadataTitleResponse(MetadataTitleResponse),
             other => {
@@ -207,6 +211,7 @@ macro_rules! dispatch {
             BlockKind::SearchComplete($kind) => $call,
             BlockKind::ApprovalRequest($kind) => $call,
             BlockKind::ApprovalDecision($kind) => $call,
+            BlockKind::DateMarker($kind) => $call,
             BlockKind::MetadataTitleRequest($kind) => $call,
             BlockKind::MetadataTitleResponse($kind) => $call,
             BlockKind::Unknown($kind) => $call,

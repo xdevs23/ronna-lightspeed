@@ -7,7 +7,7 @@ use crate::chat::Role;
 
 use super::*;
 
-const INERT_TYPES: [&str; 9] = [
+const INERT_TYPES: [&str; 10] = [
     "thinking",
     "system_prompt",
     "status",
@@ -17,6 +17,7 @@ const INERT_TYPES: [&str; 9] = [
     "tool_activity",
     "search_result",
     "search_complete",
+    "date_marker",
 ];
 
 const AUTHORED_TYPES: [&str; 3] = ["text", "quote", "code"];
@@ -67,6 +68,7 @@ async fn insert_call(rig: &Rig, tool_call_id: &str) -> i64 {
             "read_file".into(),
             "{}".into(),
             false,
+            None,
         )
         .await
         .unwrap()
@@ -113,6 +115,7 @@ fn every_stored_type_parses_to_its_variant() {
     assert!(matches!(kind("search_complete", None), BlockKind::SearchComplete(_)));
     assert!(matches!(kind("approval_request", None), BlockKind::ApprovalRequest(_)));
     assert!(matches!(kind("approval_decision", None), BlockKind::ApprovalDecision(_)));
+    assert!(matches!(kind("date_marker", None), BlockKind::DateMarker(_)));
     assert!(matches!(kind("title_request", None), BlockKind::MetadataTitleRequest(_)));
     assert!(matches!(kind("title_response", None), BlockKind::MetadataTitleResponse(_)));
     assert!(matches!(kind("holographic_block", None), BlockKind::Unknown(_)));
@@ -323,6 +326,7 @@ async fn interactive_stamp_round_trips_through_the_store() {
             "ask_human".into(),
             "{}".into(),
             true,
+            None,
         )
         .await
         .unwrap();

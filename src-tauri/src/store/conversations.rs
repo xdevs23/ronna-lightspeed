@@ -225,6 +225,16 @@ impl Store {
                     let new_id = insert_conversation(&tx, Some(source_id), model_id, search_key, reasoning)?;
                     copy_junction_before(&tx, source_id, new_id, group.first_block_id)?;
                     confirm_inherited_history(&tx, source_id, new_id)?;
+                    // The edited message is fresh user content owing a turn, so
+                    // it gets the same date change-detection as any append —
+                    // an edit resubmitted a day after the source was last
+                    // written must correct the inherited date, not carry it
+                    // stale (DECISIONS.md "The Date Marker").
+                    super::date_markers::ensure_date_marker(
+                        &tx,
+                        new_id,
+                        &super::date_markers::today_local(),
+                    )?;
                     for block in blocks {
                         insert_input_block(&tx, new_id, block)?;
                     }
@@ -238,6 +248,15 @@ impl Store {
                     // derives the whole (tiny) ledger.
                     let new_id = insert_conversation(&tx, None, model_id, search_key, reasoning)?;
                     insert_system_prompt_block(&tx, new_id)?;
+                    // The deep-copied group is the fresh thread's first turn,
+                    // owed to the model today — precede it with the date marker
+                    // so the model knows the date on turn one (same intent as
+                    // the append path; the thread has no inherited marker).
+                    super::date_markers::ensure_date_marker(
+                        &tx,
+                        new_id,
+                        &super::date_markers::today_local(),
+                    )?;
                     deep_copy_group_into(&tx, new_id, &group)?;
                     new_id
                 }

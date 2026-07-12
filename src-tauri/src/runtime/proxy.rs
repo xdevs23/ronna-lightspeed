@@ -325,13 +325,21 @@ impl Subscription for SearchSubscription {
         let batch = &self.results[self.cursor..end];
 
         for result in batch {
-            let _ = self.store.insert_search_result_block(
+            if let Err(e) = self.store.insert_search_result_block(
                 self.conversation_id,
                 self.activity_block_id,
                 result.title.clone(),
                 result.url.clone(),
                 if result.snippet.is_empty() { None } else { Some(result.snippet.clone()) },
-            ).await;
+            ).await {
+                tracing::error!(
+                    conversation_id = self.conversation_id,
+                    activity_block_id = self.activity_block_id,
+                    url = %result.url,
+                    error = %e,
+                    "search_result insertion failed"
+                );
+            }
         }
 
         let value = serde_json::to_value(&batch).map_err(|e| e.to_string())?;

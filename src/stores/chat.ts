@@ -35,9 +35,12 @@ export const useChatStore = defineStore('chat', () => {
       : [],
   )
 
-  /** Blocks grouped by contiguous role — the visual "messages" in the chat. */
+  /** Blocks grouped by contiguous role — the visual "messages" in the chat.
+   *  date_marker blocks are model-facing records, not chat content: message
+   *  timestamps already convey dates, and an unrendered group would leave a
+   *  phantom gap in the message flow. */
   const activeGroups = computed((): BlockGroup[] =>
-    groupBlocks(activeBlocks.value),
+    groupBlocks(activeBlocks.value.filter((b) => b.type !== 'date_marker')),
   )
 
   /** Map tool_call_id → tool_result content for the active conversation. */

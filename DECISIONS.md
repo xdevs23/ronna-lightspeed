@@ -417,6 +417,8 @@ Stop reason is **recorded and surfaced data only** — it drives no continuation
 
 Assistant content is written to DB as it arrives, batched for performance. The DB always has a recent copy of the partial response. If the app crashes, the partial assistant block is preserved — the user sees what was received up to the crash point.
 
+Streaming blocks (`streaming`, `streaming_thinking`, `streaming_tool_call`) are **ephemeral — they are replaced by final blocks**: every finalization insert deletes its streaming counterpart in the same transaction (one atomic replace, no window where both or neither exist). This is the ONE exception to append-only block storage, and the store's delete seam is type-guarded so committed blocks are unreachable through it. The restart-clean and error sweeps remain the recovery path for crashes and pre-existing orphans.
+
 #### Streaming Events as Optimization
 
 `stream_status` events on the bus allow the frontend to update UI without re-fetching from DB on every chunk. This is a **performance optimization** — the bus carries small status updates, the frontend reflects them.
@@ -426,6 +428,21 @@ When the stream completes (`stream_done`), the frontend does a final DB fetch of
 #### Buffering Strategy
 
 The frontend uses a double-buffer: a non-reactive accumulator ingests tokens at wire speed, a reactive buffer is flushed on a timer (~60ms) to coalesce updates and prevent render thrashing.
+
+### The Date Marker
+
+The model needs to know the current date, and the ledger must be able to replay everything the wire carried. A dedicated `date_marker` block records the machine's local date (`block_date_marker.date`, `YYYY-MM-DD`) and projects exactly `Current date: YYYY-MM-DD (Weekday)` as a System-grouped line (docs/block-agency.md §2.2 — agency-inert, the ratchet sails past it).
+
+Insertion is **change-detection, not a creation special-case**: every transaction that introduces fresh user content — the append and draft-promote paths, plus the fork continuations that author new user content (`Edit`, `NewThread`) — compares today's local date against the latest `date_marker` in the ledger and, when it differs — or none exists, which the first message trips for free — inserts a fresh marker BEFORE the new blocks, atomically with them. A conversation nobody writes to never gets one; a conversation spanning midnight gets a fresh marker on the next user message; an edit resubmitted a day after its source was last written corrects the inherited date rather than carrying it stale. The store owns the compare+insert; the actor calls the insert paths blind.
+
+Projection reaches every provider: the neutral render (`llm/render.rs`, used by Anthropic/OpenAI/OpenRouter/Mistral) groups the marker as a System line, and the two providers with bespoke pre-projection serializers fold it into their system message the same way Anthropic folds every System group into its `system` param — Kimi inline in its system group, Claude Code appended to `--system-prompt` (it has no in-history system messages). All route through the block's own `llm_text`, never a duplicated format string.
+
+Accepted nuance: Claude Code carries only the LATEST marker (the current date in its system prompt) — its bespoke session-history writer does not replay historical markers at their ledger positions the way the neutral-render providers and Kimi do. Acceptable because the current date is what the model acts on; positional history replay for the bespoke providers unifies if/when they move onto the block-owned projection (docs/block-agency.md §9), not before.
+
+**Rejected alternatives:**
+
+- *A request-time system line* (inject "today is …" while building the provider request): the wire would carry content the ledger cannot replay — a violation of ledger-faithful projection. A replayed conversation would render different bytes than the turn actually saw.
+- *A static line in the system prompt block*: stale the moment a conversation spans a day; making it dynamic busts the provider's cached prefix on every turn. The marker is ledger-true, replay-faithful, and changes at most daily.
 
 ### UX During Active Turns
 

@@ -24,6 +24,22 @@ fn opaque_columns(
     }
 }
 
+/// The ephemeral streaming block types — the ONLY rows a finalization may
+/// delete. Block storage is append-only once promoted; streaming blocks are
+/// the documented exception (DECISIONS.md "Streaming Persistence"): they are
+/// replaced by their final blocks.
+const STREAMING_TYPES_SQL: &str = "('streaming', 'streaming_thinking', 'streaming_tool_call')";
+
+/// Delete one streaming block by id, type-guarded so this seam can never
+/// touch a committed block. Cascades to the content table and junction rows.
+fn delete_streaming_counterpart(conn: &Connection, block_id: i64) -> Result<bool, StoreError> {
+    let deleted = conn.execute(
+        &format!("DELETE FROM blocks WHERE id = ?1 AND block_type IN {STREAMING_TYPES_SQL}"),
+        params![block_id],
+    )?;
+    Ok(deleted > 0)
+}
+
 /// Insert a block row and link it to a conversation. Returns the block ID.
 pub(super) fn insert_block(
     conn: &Connection,
@@ -81,6 +97,40 @@ impl Store {
             )?;
             Ok(block_id)
         }).await
+    }
+
+    /// Finalize a streamed text: insert the final `text` block and delete its
+    /// streaming counterpart in ONE transaction — the literal atomic replace
+    /// of DECISIONS.md "Streaming Persistence" (streaming blocks are
+    /// ephemeral; finals replace them). `replaces_streaming = None` covers
+    /// the finalization events that never opened a streaming tail.
+    pub async fn insert_final_text_block(
+        &self,
+        conversation_id: i64,
+        role: Role,
+        content: String,
+        replaces_streaming: Option<i64>,
+    ) -> Result<i64, StoreError> {
+        self.run(move |conn| {
+            let tx = conn.transaction()?;
+            let block_id = insert_block(&tx, conversation_id, "text")?;
+            tx.execute(
+                "INSERT INTO block_text (block_id, role, content) VALUES (?1, ?2, ?3)",
+                params![block_id, role.as_str(), content],
+            )?;
+            if let Some(streaming_id) = replaces_streaming {
+                delete_streaming_counterpart(&tx, streaming_id)?;
+            }
+            tx.commit()?;
+            Ok(block_id)
+        }).await
+    }
+
+    /// Discard one streaming block that can never finalize (a duplicate
+    /// `ToolUseStart` orphan, an empty-input call, an empty thinking tail).
+    /// Type-guarded — committed blocks are unreachable through this seam.
+    pub async fn discard_streaming_block(&self, block_id: i64) -> Result<bool, StoreError> {
+        self.run(move |conn| delete_streaming_counterpart(conn, block_id)).await
     }
 
     pub async fn insert_system_prompt(
@@ -147,12 +197,16 @@ impl Store {
     /// opaque continuity payload — all in ONE transaction with the block
     /// insert (§8.4 item 2: blocks are immutable once promoted, so the
     /// payload rides the finalization INSERT; there is no UPDATE path).
+    /// `replaces_streaming` is the streamed tail this final replaces,
+    /// deleted in the SAME transaction (DECISIONS.md "Streaming
+    /// Persistence": streaming blocks are ephemeral).
     pub async fn insert_thinking_block_with_content(
         &self,
         conversation_id: i64,
         role: Role,
         content: String,
         opaque: Option<OpaquePayload>,
+        replaces_streaming: Option<i64>,
     ) -> Result<i64, StoreError> {
         self.run(move |conn| {
             let tx = conn.transaction()?;
@@ -182,6 +236,9 @@ impl Store {
                     )?;
                 }
             }
+            if let Some(streaming_id) = replaces_streaming {
+                delete_streaming_counterpart(&tx, streaming_id)?;
+            }
             tx.commit()?;
             Ok(block_id)
         }).await
@@ -190,7 +247,9 @@ impl Store {
     /// `interactive` is the §2.2 stamp — a fact about the tool at execution
     /// time, resolved from the tool definition by the inserting site and
     /// recorded on the block so it answers who owes its move from its own
-    /// data on replay, never a tool-name match.
+    /// data on replay, never a tool-name match. `replaces_streaming` is the
+    /// streamed input tail this final call replaces, deleted in the SAME
+    /// transaction (DECISIONS.md "Streaming Persistence").
     pub async fn insert_tool_call_block(
         &self,
         conversation_id: i64,
@@ -199,14 +258,20 @@ impl Store {
         name: String,
         input: String,
         interactive: bool,
+        replaces_streaming: Option<i64>,
     ) -> Result<i64, StoreError> {
         self.run(move |conn| {
-            let block_id = insert_block(conn, conversation_id, "tool_call")?;
-            conn.execute(
+            let tx = conn.transaction()?;
+            let block_id = insert_block(&tx, conversation_id, "tool_call")?;
+            tx.execute(
                 "INSERT INTO block_tool_call (block_id, role, tool_call_id, name, input, interactive)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 params![block_id, role.as_str(), tool_call_id, name, input, interactive],
             )?;
+            if let Some(streaming_id) = replaces_streaming {
+                delete_streaming_counterpart(&tx, streaming_id)?;
+            }
+            tx.commit()?;
             Ok(block_id)
         }).await
     }
@@ -353,13 +418,30 @@ impl Store {
         conversation_id: i64,
         blocks: Vec<InputBlock>,
     ) -> Result<Vec<i64>, StoreError> {
+        self.insert_user_blocks_dated(conversation_id, blocks, super::date_markers::today_local())
+            .await
+    }
+
+    /// The injectable-date seam behind [`insert_user_blocks`]: one atomic
+    /// transaction that runs the date_marker change-detection (DECISIONS.md
+    /// "The Date Marker") BEFORE the user blocks land. Production always
+    /// routes through `insert_user_blocks` with today's local date; tests
+    /// drive midnight crossings deterministically.
+    pub(crate) async fn insert_user_blocks_dated(
+        &self,
+        conversation_id: i64,
+        blocks: Vec<InputBlock>,
+        today: String,
+    ) -> Result<Vec<i64>, StoreError> {
         self.run(move |conn| {
+            let tx = conn.transaction()?;
+            super::date_markers::ensure_date_marker(&tx, conversation_id, &today)?;
             let mut ids = Vec::with_capacity(blocks.len());
             for block in &blocks {
                 match block {
                     InputBlock::Text { content } => {
-                        let block_id = insert_block(conn, conversation_id, "text")?;
-                        conn.execute(
+                        let block_id = insert_block(&tx, conversation_id, "text")?;
+                        tx.execute(
                             "INSERT INTO block_text (block_id, role, content) VALUES (?1, 'user', ?2)",
                             params![block_id, content],
                         )?;
@@ -371,8 +453,8 @@ impl Store {
                         end_block_id,
                         end_pos,
                     } => {
-                        let block_id = insert_block(conn, conversation_id, "quote")?;
-                        conn.execute(
+                        let block_id = insert_block(&tx, conversation_id, "quote")?;
+                        tx.execute(
                             "INSERT INTO block_quote (block_id, role, start_block_id, start_pos, end_block_id, end_pos)
                              VALUES (?1, 'user', ?2, ?3, ?4, ?5)",
                             params![block_id, start_block_id, start_pos, end_block_id, end_pos],
@@ -381,6 +463,7 @@ impl Store {
                     }
                 }
             }
+            tx.commit()?;
             Ok(ids)
         }).await
     }
@@ -659,6 +742,7 @@ mod reasoning_payload_tests {
                     Role::Assistant,
                     "thought".into(),
                     Some(payload.clone()),
+                    None,
                 )
                 .await
                 .unwrap();
@@ -678,6 +762,7 @@ mod reasoning_payload_tests {
                 Role::Assistant,
                 "thought".into(),
                 Some(payload.clone()),
+                None,
             )
             .await
             .unwrap();
@@ -690,7 +775,7 @@ mod reasoning_payload_tests {
     async fn payload_less_block_has_no_opaque_field() {
         let (store, conv) = fixture().await;
         let id = store
-            .insert_thinking_block_with_content(conv, Role::Assistant, "plain".into(), None)
+            .insert_thinking_block_with_content(conv, Role::Assistant, "plain".into(), None, None)
             .await
             .unwrap();
         let blocks = store.list_blocks(conv).await.unwrap();
@@ -715,6 +800,7 @@ mod reasoning_payload_tests {
                 Role::Assistant,
                 "prior reasoning".into(),
                 Some(payload.clone()),
+                None,
             )
             .await
             .unwrap();

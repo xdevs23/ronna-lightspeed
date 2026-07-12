@@ -197,6 +197,30 @@ async fn user_text_tail_fires() {
     assert_eq!(outcome.cursor, user);
 }
 
+/// A date_marker is agency-inert (docs/block-agency.md §2.2): inserted by
+/// the REAL user-append transaction BEFORE the message, the ratchet sails
+/// past it in silence — the cursor drains to the user tail and the turn
+/// fires exactly as without it.
+#[tokio::test]
+async fn the_ratchet_sails_past_a_date_marker() {
+    let mut o = Oracle::new().await;
+    let ids = o
+        .ctx
+        .store
+        .insert_user_blocks(o.ctx.conversation_id, vec![InputBlock::Text { content: "hi".into() }])
+        .await
+        .unwrap();
+
+    let ledger = o.ctx.store.list_blocks(o.ctx.conversation_id).await.unwrap();
+    assert_eq!(ledger[0].block_type, "date_marker", "the marker precedes the message");
+
+    let outcome = o.drive().await;
+    assert!(outcome.owes_turn, "the marker never masks the owed turn");
+    assert!(!outcome.parked, "…and never parks the cursor");
+    assert_eq!(outcome.cursor, ids[0], "the cursor drained past the marker to the tail");
+    o.expect_silence();
+}
+
 #[tokio::test]
 async fn assistant_text_tail_rests() {
     let o = Oracle::new().await;
@@ -361,7 +385,7 @@ async fn rerun_fork_confirms_inherited_history_and_drives_only_the_tail() {
 async fn edit_fork_confirms_inherited_history_and_drives_only_the_edit() {
     let (source, anchor) = driven_source().await;
     let source_ledger = source.ledger_ids().await;
-    let last_inherited = source_ledger[source_ledger.len() - 2]; // the assistant reply before the group
+    let last_inherited = source_ledger[source_ledger.len() - 2]; // the date_marker before the anchor group
 
     let fork_id = source
         .ctx

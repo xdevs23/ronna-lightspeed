@@ -205,6 +205,9 @@ export type Block = BlockBase & (
   | { type: 'tool_activity'; tool_call_block_id: number; activity_type: string; query?: string }
   | { type: 'search_result'; activity_block_id: number; title: string; url: string; snippet?: string }
   | { type: 'search_complete'; activity_block_id: number }
+  // Ledger-true calendar line for the model; not rendered (timestamps
+  // already convey dates in the UI).
+  | { type: 'date_marker'; date: string }
 )
 
 /** A visual grouping of contiguous blocks sharing the same role. */

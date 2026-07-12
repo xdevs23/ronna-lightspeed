@@ -131,6 +131,7 @@ impl GateRig {
             tool_call_id.into(),
             "gated_probe".into(),
             "{}".into(),
+            None,
         )
         .await
         .unwrap()
@@ -462,10 +463,10 @@ async fn live_tail_siblings_emit_wakeups_before_either_resolves() {
     let registry = ToolRegistry::<MockRuntime>::new();
     let mut o = Oracle::new().await;
     o.user_text("fan out").await;
-    insert_streamed_tool_call(&o.ctx, &registry, false, "d3-sib1".into(), "read_file".into(), "{}".into())
+    insert_streamed_tool_call(&o.ctx, &registry, false, "d3-sib1".into(), "read_file".into(), "{}".into(), None)
         .await
         .unwrap();
-    insert_streamed_tool_call(&o.ctx, &registry, false, "d3-sib2".into(), "read_file".into(), "{}".into())
+    insert_streamed_tool_call(&o.ctx, &registry, false, "d3-sib2".into(), "read_file".into(), "{}".into(), None)
         .await
         .unwrap();
 
@@ -546,6 +547,7 @@ async fn dangling_call_stays_dangling_while_latched_and_heals_on_unlatch() {
         "heal".into(),
         "gated_probe".into(),
         "{}".into(),
+        None,
     )
     .await
     .unwrap();
@@ -612,6 +614,7 @@ async fn latched_runner_drops_a_delivered_wakeup() {
             "gated_probe".into(),
             "{}".into(),
             false,
+            None,
         )
     };
     insert("dropped").await.unwrap();
@@ -686,6 +689,7 @@ async fn interactive_stamp_lands_at_insert_from_the_registry() {
         "iv-1".into(),
         "ask_human".into(),
         "{}".into(),
+        None,
     )
     .await
     .unwrap();

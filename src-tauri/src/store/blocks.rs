@@ -22,7 +22,8 @@ const BLOCKS_QUERY: &str = "SELECT
             bsr.activity_block_id AS bsr_activity, bsr.title AS bsr_title, bsr.url AS bsr_url, bsr.snippet AS bsr_snippet,
             bsc.activity_block_id AS bsc_activity,
             bar.for_block_id AS bar_for_block_id,
-            bad.for_block_id AS bad_for_block_id, bad.decision AS bad_decision, bad.system_reason AS bad_system_reason, bad.user_reason AS bad_user_reason
+            bad.for_block_id AS bad_for_block_id, bad.decision AS bad_decision, bad.system_reason AS bad_system_reason, bad.user_reason AS bad_user_reason,
+            bdm.date AS bdm_date
      FROM blocks b
      LEFT JOIN block_text bt ON bt.block_id = b.id AND b.block_type IN ('text', 'streaming', 'system_prompt')
      LEFT JOIN block_quote bq ON bq.block_id = b.id AND b.block_type = 'quote'
@@ -37,7 +38,8 @@ const BLOCKS_QUERY: &str = "SELECT
      LEFT JOIN block_search_result bsr ON bsr.block_id = b.id AND b.block_type = 'search_result'
      LEFT JOIN block_search_complete bsc ON bsc.block_id = b.id AND b.block_type = 'search_complete'
      LEFT JOIN block_approval_request bar ON bar.block_id = b.id AND b.block_type = 'approval_request'
-     LEFT JOIN block_approval_decision bad ON bad.block_id = b.id AND b.block_type = 'approval_decision'";
+     LEFT JOIN block_approval_decision bad ON bad.block_id = b.id AND b.block_type = 'approval_decision'
+     LEFT JOIN block_date_marker bdm ON bdm.block_id = b.id AND b.block_type = 'date_marker'";
 
 pub(super) fn load_blocks_for_conversation(
     conn: &Connection,
@@ -190,6 +192,11 @@ fn row_to_block(row: &rusqlite::Row<'_>) -> rusqlite::Result<Block> {
         }
         "search_complete" => {
             fields.insert("activity_block_id".into(), Value::Number(col::<i64>(row, "bsc_activity")?.into()));
+        }
+        // Roleless in the row — its System grouping is the KIND's projection
+        // fact (agency/date_marker.rs), not a stored column.
+        "date_marker" => {
+            fields.insert("date".into(), Value::String(col_str(row, "bdm_date")?));
         }
         // The approval blocks are the human's (§7) — role user by nature,
         // not by column. Mechanically load-bearing: `find_group_bounds`

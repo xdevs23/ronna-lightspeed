@@ -73,6 +73,18 @@ impl MimeHandler for HtmlHandler {
     }
 }
 
+/// The longest prefix of `text` that is at most `max_bytes` long AND ends on
+/// a char boundary — byte-index truncation on multi-byte content panics
+/// ("byte index N is not a char boundary"), which killed a live PDF stream
+/// thread on a 'ß'.
+fn char_boundary_prefix(text: &str, max_bytes: usize) -> &str {
+    let mut end = text.len().min(max_bytes);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
 struct PdfHandler;
 
 impl MimeHandler for PdfHandler {
@@ -94,7 +106,7 @@ impl MimeHandler for PdfHandler {
             let renderer = unpdf::render::StreamingRenderer::new(&doc, Default::default());
             for event in renderer {
                 if let Some(content) = event.content() {
-                    tracing::info!(len = content.len(), preview = %&content[..content.len().min(200)], "pdf chunk");
+                    tracing::info!(len = content.len(), preview = %char_boundary_prefix(content, 200), "pdf chunk");
                     if tx.send(Ok(content.to_string())).is_err() {
                         break;
                     }
@@ -169,4 +181,30 @@ pub fn content_stream(
     let handler = handler_for(&handle.mime)
         .ok_or_else(|| format!("no handler for: {}", handle.mime))?;
     handler.stream(Box::new(reader))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::char_boundary_prefix;
+
+    /// The live crash shape: a 2-byte char ('ß') straddling the byte limit.
+    /// The prefix backs off to the boundary instead of panicking.
+    #[test]
+    fn prefix_backs_off_a_straddled_multibyte_char() {
+        // "aß" = [0x61, 0xC3, 0x9F]; limit 2 lands mid-'ß'.
+        assert_eq!(char_boundary_prefix("aß", 2), "a");
+        assert_eq!(char_boundary_prefix("aß", 3), "aß");
+        // A 4-byte char cut at every interior byte.
+        for cut in 1..4 {
+            assert_eq!(char_boundary_prefix("𝄞", cut), "");
+        }
+        assert_eq!(char_boundary_prefix("𝄞", 4), "𝄞");
+    }
+
+    #[test]
+    fn prefix_of_short_or_ascii_text_is_identity() {
+        assert_eq!(char_boundary_prefix("short", 200), "short");
+        assert_eq!(char_boundary_prefix("", 200), "");
+        assert_eq!(char_boundary_prefix("abcdef", 3), "abc");
+    }
 }

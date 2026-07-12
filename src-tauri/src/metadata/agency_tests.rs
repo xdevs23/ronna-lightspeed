@@ -17,7 +17,7 @@ use crate::chat::BusEvent;
 use crate::llm::ProviderRequest;
 use crate::reactivity::{WriteSignal, create_signal};
 
-use super::{fulfillment_loop, metadata_tick, policy_tick};
+use super::{FulfillmentThrottle, fulfillment_loop, metadata_tick, policy_tick};
 
 async fn title_request(o: &Oracle) -> i64 {
     o.ctx
@@ -153,6 +153,7 @@ struct FulfillmentRig {
     _app: tauri::App<MockRuntime>,
     stub_rx: tokio::sync::mpsc::UnboundedReceiver<ProviderRequest>,
     write_latched: WriteSignal<bool>,
+    throttle: Arc<FulfillmentThrottle>,
     actor: tokio::task::JoinHandle<()>,
 }
 
@@ -165,17 +166,19 @@ impl FulfillmentRig {
 
         let (stub_tx, stub_rx) = tokio::sync::mpsc::unbounded_channel();
         let (read_latched, write_latched) = create_signal(latched);
+        let throttle = Arc::new(FulfillmentThrottle::new());
         let subscribers_before = o.ctx.bus.receiver_count();
         let actor = tokio::spawn(fulfillment_loop(
             o.ctx.conversation_id,
             app.handle().clone(),
             read_latched,
             Some(stub_tx),
+            Arc::clone(&throttle),
         ));
         while o.ctx.bus.receiver_count() == subscribers_before {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        Self { o, _app: app, stub_rx, write_latched, actor }
+        Self { o, _app: app, stub_rx, write_latched, throttle, actor }
     }
 
     fn send_wakeup(&self, request_id: i64) {
@@ -183,6 +186,22 @@ impl FulfillmentRig {
             conversation_id: self.o.ctx.conversation_id,
             request_id,
         });
+    }
+
+    /// The next stream request's blocks, awaited up to `window` — panics if
+    /// none arrives (the dispatch was expected).
+    async fn next_stream_blocks(&mut self, window: Duration) -> Vec<crate::chat::Block> {
+        let deadline = Instant::now() + window;
+        loop {
+            match self.stub_rx.try_recv() {
+                Ok(ProviderRequest::Stream { blocks, .. }) => return blocks,
+                Ok(_) => {}
+                Err(_) if Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(_) => panic!("expected a stream request within the window"),
+            }
+        }
     }
 
     /// Count the stream requests reaching the stub within the window.
@@ -323,6 +342,128 @@ async fn policy_inserts_the_request_once_and_only_when_eligible() {
     policy_tick(store, conv).await;
     let ledger = store.list_metadata_blocks(conv).await.unwrap();
     assert_eq!(ledger.iter().filter(|b| b.block_type == "title_request").count(), 1);
+}
+
+// ─── The fulfillment throttle (backoff at delivery) ──────────────────────
+
+/// The schedule itself, deterministic: 1s doubling per consecutive failure
+/// to the 60s cap; success resets the streak and the window.
+#[test]
+fn backoff_schedule_doubles_to_the_cap_and_resets_on_success() {
+    let throttle = FulfillmentThrottle::new();
+    let expected_secs = [1, 2, 4, 8, 16, 32, 60, 60];
+    for (i, secs) in expected_secs.into_iter().enumerate() {
+        let (failures, delay) = throttle.record_failure();
+        assert_eq!(failures as usize, i + 1);
+        assert_eq!(delay, Duration::from_secs(secs), "delay after failure {}", i + 1);
+    }
+    assert!(throttle.suppressed(), "inside the window after failures");
+    assert_eq!(throttle.next_attempt(), 9);
+
+    throttle.record_success();
+    assert!(!throttle.suppressed(), "success clears the window");
+    assert_eq!(throttle.next_attempt(), 1, "…and the streak");
+}
+
+/// Backoff consulted at DELIVERY: wakeups landing inside the window are
+/// dropped like latched ones — no stream request goes out no matter how
+/// many rapid ticks re-emit — and a success reopens delivery.
+#[tokio::test]
+async fn wakeups_inside_the_backoff_window_are_dropped() {
+    let mut rig = FulfillmentRig::new(false).await;
+    rig.o.user_text("hello").await;
+    let request = title_request(&rig.o).await;
+
+    rig.throttle.record_failure(); // 1s window opens
+    for _ in 0..5 {
+        rig.send_wakeup(request);
+    }
+    assert_eq!(
+        rig.stream_requests(Duration::from_millis(150)).await,
+        0,
+        "every wakeup inside the window is suppressed"
+    );
+
+    rig.throttle.record_success();
+    rig.send_wakeup(request);
+    assert_eq!(
+        rig.stream_requests(Duration::from_millis(300)).await,
+        1,
+        "a cleared throttle dispatches again"
+    );
+}
+
+/// The failure signal reaches the throttle from the REAL ingestion reader:
+/// a provider error opens the window and releases the in-flight flag.
+#[tokio::test]
+async fn ingestion_error_records_the_failure_and_releases_streaming() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let o = Oracle::new().await;
+    let app = tokio::task::spawn_blocking(tauri::test::mock_app).await.unwrap();
+    app.manage(o.ctx.store.clone());
+    app.manage(Arc::clone(&o.ctx.bus));
+
+    let throttle = Arc::new(FulfillmentThrottle::new());
+    let streaming = Arc::new(AtomicBool::new(true));
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let reader = tokio::spawn(super::run_fulfillment_ingestion(
+        o.ctx.conversation_id,
+        app.handle().clone(),
+        rx,
+        Arc::clone(&streaming),
+        Arc::clone(&throttle),
+    ));
+
+    tx.send(crate::llm::ProviderResponse::Error("404 No endpoints found".into())).unwrap();
+    drop(tx);
+    reader.await.unwrap();
+
+    assert!(throttle.suppressed(), "the deterministic failure opened the backoff window");
+    assert!(!streaming.load(Ordering::Relaxed), "the in-flight flag is released for the retry");
+}
+
+/// The title request carries PROSE only: user/assistant text through the
+/// projection surface — no tool calls, no tool results, no reasoning, no
+/// system rows — plus the trailing instruction. The neutral render of the
+/// dispatched blocks contains zero tool parts.
+#[tokio::test]
+async fn title_request_carries_only_prose() {
+    let mut rig = FulfillmentRig::new(false).await;
+    let store = rig.o.ctx.store.clone();
+    let conv = rig.o.ctx.conversation_id;
+
+    store.insert_system_prompt(conv, "be terse".into()).await.unwrap();
+    rig.o.user_text("what is a ratchet?").await;
+    store
+        .insert_thinking_block_with_content(conv, crate::chat::Role::Assistant, "pondering".into(), None, None)
+        .await
+        .unwrap();
+    store
+        .insert_tool_call_block(conv, crate::chat::Role::Assistant, "c1".into(), "read_file".into(), "{}".into(), false, None)
+        .await
+        .unwrap();
+    rig.o.result("c1").await;
+    rig.o.assistant_text("a one-way advance").await;
+
+    let request = title_request(&rig.o).await;
+    rig.send_wakeup(request);
+
+    let blocks = rig.next_stream_blocks(Duration::from_secs(2)).await;
+    let types: Vec<&str> = blocks.iter().map(|b| b.block_type.as_str()).collect();
+    assert_eq!(
+        types,
+        vec!["text", "text", "text"],
+        "user prose, assistant prose, the instruction — nothing else"
+    );
+
+    let messages = crate::llm::render::blocks_to_messages(&blocks);
+    assert!(
+        messages
+            .iter()
+            .all(|m| matches!(m.content, crate::llm::types::MessageContent::Text(_))),
+        "no message renders as native parts — no tool shapes on the wire"
+    );
 }
 
 #[tokio::test]

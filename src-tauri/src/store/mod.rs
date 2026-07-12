@@ -7,6 +7,7 @@ mod block_content;
 mod blocks;
 mod code_executions;
 pub mod conversations;
+mod date_markers;
 mod drafts;
 mod messages;
 mod metadata;
@@ -23,6 +24,8 @@ use rusqlite::Connection;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::reactivity::ChangeLog;
+
+pub use code_executions::ExecutionInsert;
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct CodeExecution {
@@ -429,11 +432,11 @@ mod tests {
         // Committed blocks that MUST survive a restart-clean.
         let committed_text = s.insert_text_block(c1, Role::Assistant, "committed".into()).await.unwrap();
         let committed_thinking = s
-            .insert_thinking_block_with_content(c1, Role::Assistant, "reasoned".into(), None)
+            .insert_thinking_block_with_content(c1, Role::Assistant, "reasoned".into(), None, None)
             .await
             .unwrap();
         let committed_tool_call = s
-            .insert_tool_call_block(c1, Role::Assistant, "call_1".into(), "search".into(), "{}".into(), false)
+            .insert_tool_call_block(c1, Role::Assistant, "call_1".into(), "search".into(), "{}".into(), false, None)
             .await
             .unwrap();
         let tool_result = s
@@ -557,9 +560,13 @@ mod tests {
         let c2 = s.fork_continuation(c1, u_a, Continuation::Rerun, ModelOverride::default())
             .await.unwrap();
 
+        // insert_user_blocks prepends the day's date_marker — it is shared
+        // through the junction like every other inherited block.
+        let marker = s.list_blocks(c1).await.unwrap()
+            .iter().find(|b| b.block_type == "date_marker").unwrap().id;
         let fork_blocks = s.list_blocks(c2).await.unwrap();
         let fork_ids: Vec<i64> = fork_blocks.iter().map(|b| b.id).collect();
-        assert_eq!(fork_ids, vec![b1, b2, u_a, u_b], "rerun shares entire group via junction");
+        assert_eq!(fork_ids, vec![b1, b2, marker, u_a, u_b], "rerun shares entire group via junction");
     }
 
     #[tokio::test]
@@ -582,10 +589,49 @@ mod tests {
         ).await.unwrap();
 
         let fork_blocks = s.list_blocks(c2).await.unwrap();
-        assert_eq!(fork_blocks.len(), 3);
+        assert_eq!(fork_blocks.len(), 4, "b1, b2, the shared date_marker, the edited block");
         assert_eq!(fork_blocks[0].id, b1);
         assert_eq!(fork_blocks[1].id, b2);
-        assert_ne!(fork_blocks[2].id, b3[0], "edit should insert a fresh block");
+        assert_eq!(fork_blocks[2].block_type, "date_marker");
+        assert_ne!(fork_blocks[3].id, b3[0], "edit should insert a fresh block");
+    }
+
+    /// An edit resubmitted on a LATER day than the source was last written
+    /// gets a fresh date_marker — the inherited (stale) marker is not carried
+    /// forward as the current date. Seeds the source with a past-dated marker,
+    /// then edits today.
+    #[tokio::test]
+    async fn edit_fork_on_a_new_day_inserts_a_fresh_marker() {
+        use crate::store::conversations::{Continuation, ModelOverride};
+        let s = store();
+        let c1 = make_conv(&s, "p1", "model").await;
+
+        let seeded = s
+            .insert_user_blocks_dated(c1, vec![InputBlock::Text { content: "original".into() }], "2020-01-01".into())
+            .await
+            .unwrap();
+
+        let c2 = s
+            .fork_continuation(
+                c1,
+                seeded[0],
+                Continuation::Edit(vec![InputBlock::Text { content: "edited".into() }]),
+                ModelOverride::default(),
+            )
+            .await
+            .unwrap();
+
+        let markers: Vec<String> = s
+            .list_blocks(c2)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|b| b.block_type == "date_marker")
+            .map(|b| b.fields["date"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(markers.len(), 2, "the inherited past marker plus a fresh one for today");
+        assert_eq!(markers[0], "2020-01-01", "the inherited marker rides the junction unchanged");
+        assert_eq!(markers[1], super::date_markers::today_local(), "the edit's own day is recorded");
     }
 
     #[tokio::test]
@@ -613,8 +659,11 @@ mod tests {
         assert_eq!(fork.parent_id, None, "NewThread has no parent");
 
         let fork_blocks = s.list_blocks(c2).await.unwrap();
-        // system_prompt + cloned group (text + quote) — 3 linked blocks
-        assert_eq!(fork_blocks.len(), 3);
+        // system_prompt + fresh date_marker + cloned group (text + quote) —
+        // the new thread's first turn owes the model today's date.
+        assert_eq!(fork_blocks.len(), 4);
+        let types: Vec<&str> = fork_blocks.iter().map(|b| b.block_type.as_str()).collect();
+        assert_eq!(types, vec!["system_prompt", "date_marker", "text", "quote"]);
         for fb in &fork_blocks {
             assert!(!user_blocks.contains(&fb.id), "blocks must be freshly cloned, not shared");
         }
@@ -738,15 +787,18 @@ mod tests {
         let new_ids = s.promote_draft(c1).await.unwrap();
         assert_eq!(new_ids.len(), 2);
 
+        // The promote transaction prepends the day's date_marker before the
+        // promoted user blocks (DECISIONS.md "The Date Marker").
         let blocks = s.list_blocks(c1).await.unwrap();
-        assert_eq!(blocks.len(), 3);
+        assert_eq!(blocks.len(), 4);
         assert_eq!(blocks[0].role, Some(Role::Assistant));
-        assert_eq!(blocks[1].role, Some(Role::User));
-        assert_eq!(blocks[1].block_type, "text");
-        assert_eq!(blocks[1].fields["content"].as_str().unwrap(), "promoted text");
+        assert_eq!(blocks[1].block_type, "date_marker");
         assert_eq!(blocks[2].role, Some(Role::User));
-        assert_eq!(blocks[2].block_type, "quote");
-        assert_eq!(blocks[2].fields["text"].as_str().unwrap(), "some text");
+        assert_eq!(blocks[2].block_type, "text");
+        assert_eq!(blocks[2].fields["content"].as_str().unwrap(), "promoted text");
+        assert_eq!(blocks[3].role, Some(Role::User));
+        assert_eq!(blocks[3].block_type, "quote");
+        assert_eq!(blocks[3].fields["text"].as_str().unwrap(), "some text");
 
         assert!(s.load_draft(c1).await.unwrap().is_empty());
     }

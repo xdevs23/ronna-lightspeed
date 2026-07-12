@@ -157,6 +157,14 @@ impl Store {
                     .collect()
             };
 
+            // The date_marker change-detection rides the promote transaction,
+            // BEFORE the promoted user blocks (DECISIONS.md "The Date Marker").
+            super::date_markers::ensure_date_marker(
+                &tx,
+                conversation_id,
+                &super::date_markers::today_local(),
+            )?;
+
             let mut block_ids = Vec::with_capacity(draft_blocks.len());
 
             for (draft_block_id, block_type) in &draft_blocks {

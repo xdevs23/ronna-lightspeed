@@ -533,6 +533,44 @@ mod tests {
         );
     }
 
+    /// The date_marker's projection golden (docs/block-agency.md §2.2): the
+    /// EXACT dated System line, grouped as system — and adjacent to a
+    /// system prompt it joins that message instead of opening a second one.
+    #[test]
+    fn golden_date_marker_renders_the_dated_system_line() {
+        let blocks = vec![
+            role_block(1, None, "date_marker", &[("date", json!("2026-07-12"))]),
+            role_block(2, Some(Role::User), "text", &[("content", json!("hi"))]),
+        ];
+        assert_eq!(
+            neutral(&blocks),
+            json!([
+                { "role": "system", "content": "Current date: 2026-07-12 (Sunday)" },
+                { "role": "user", "content": "hi" },
+            ])
+        );
+
+        let with_prompt = vec![
+            role_block(1, Some(Role::System), "system_prompt", &[("content", json!("be terse"))]),
+            role_block(2, None, "date_marker", &[("date", json!("2026-07-12"))]),
+            role_block(3, Some(Role::User), "text", &[("content", json!("hi"))]),
+        ];
+        assert_eq!(
+            neutral(&with_prompt),
+            json!([
+                { "role": "system", "content": "be terse\n\nCurrent date: 2026-07-12 (Sunday)" },
+                { "role": "user", "content": "hi" },
+            ])
+        );
+
+        // An unparseable stored date degrades to the bare line — never a panic.
+        let malformed = vec![role_block(1, None, "date_marker", &[("date", json!("not-a-date"))])];
+        assert_eq!(
+            neutral(&malformed),
+            json!([{ "role": "system", "content": "Current date: not-a-date" }])
+        );
+    }
+
     /// Role-carrying records (status, tool_activity, …) sit inside a
     /// same-role run without splitting it and without contributing content.
     #[test]

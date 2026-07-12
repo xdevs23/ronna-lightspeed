@@ -215,6 +215,7 @@ pub(crate) mod oracle {
                     "read_file".into(),
                     "{}".into(),
                     false,
+                    None,
                 )
                 .await
                 .unwrap()

@@ -109,6 +109,7 @@ letting logic accrete at the dispatch site, not sharing a file between empty imp
 | `status` (interrupted, …) | — | inert — caps the frontier, no turn fires past it |
 | `streaming_*` | — | inert (ephemeral UI tails) |
 | `system_prompt` | — | inert |
+| `date_marker` | — | inert — the ledger's calendar line (`Current date: YYYY-MM-DD (Weekday)`, System-grouped on projection). Inserted by the user-append transaction when the local date changed, BEFORE the user message that owes the turn; the ratchet sails past it. See DECISIONS.md "The Date Marker". |
 | approval request | OutOfBand | inert; `post_gate_id` routes to the call **only after** an approved decision exists and the call has no result yet |
 | approval decision | OutOfBand | inert; approved → routes to the request (→ call) while unresolved; denied → routes nowhere |
 | metadata `title_request` | System | emit fulfillment wakeup; false until the response block lands |

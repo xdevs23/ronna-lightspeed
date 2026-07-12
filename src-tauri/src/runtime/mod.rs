@@ -302,7 +302,7 @@ impl DenoRuntime {
 
 /// Locate the harness directory. In dev, it's at the project root.
 /// In production, it's bundled as a Tauri resource.
-pub fn harness_path(app: &tauri::AppHandle) -> PathBuf {
+pub fn harness_path<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> PathBuf {
     use tauri::Manager;
 
     // 1. FHS install: $out/share/ronna-lightspeed/harness/runtime

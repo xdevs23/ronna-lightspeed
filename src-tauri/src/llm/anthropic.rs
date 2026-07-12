@@ -96,14 +96,22 @@ impl AnthropicProvider {
         messages: &[Message],
         include_reasoning_payloads: bool,
     ) -> (Option<String>, Vec<WireMessage>, bool) {
-        let mut system = None;
+        let mut system: Option<String> = None;
         let mut wire_messages = Vec::new();
         let mut carried_payloads = false;
 
         for msg in messages {
             if msg.role == Role::System {
                 if let MessageContent::Text(text) = &msg.content {
-                    system = Some(text.clone());
+                    // Anthropic has no in-stream system messages, so every
+                    // System group folds into the one `system` param —
+                    // JOINED, never overwritten (a later system line, e.g. a
+                    // mid-conversation date_marker, must not erase the
+                    // system prompt).
+                    system = Some(match system.take() {
+                        Some(existing) => format!("{existing}\n\n{text}"),
+                        None => text.clone(),
+                    });
                 }
                 continue;
             }
@@ -1032,6 +1040,30 @@ mod stage1_reasoning_wire_golden {
             }
         ]);
         assert_eq!(actual, expected);
+    }
+
+    /// Anthropic folds EVERY System group into the one `system` param,
+    /// joined — a mid-conversation date_marker (its own System message)
+    /// must never overwrite-and-erase the system prompt.
+    #[test]
+    fn later_system_group_joins_the_system_param_instead_of_erasing_it() {
+        let blocks = vec![
+            block(1, Some(ChatRole::System), "system_prompt", &[("content", "be terse")]),
+            block(2, None, "date_marker", &[("date", "2026-07-11")]),
+            block(3, Some(ChatRole::User), "text", &[("content", "hi")]),
+            block(4, Some(ChatRole::Assistant), "text", &[("content", "hello")]),
+            block(5, None, "date_marker", &[("date", "2026-07-12")]),
+            block(6, Some(ChatRole::User), "text", &[("content", "next day")]),
+        ];
+
+        let provider = AnthropicProvider::new("test-key".into(), None);
+        let (system, wire, _) = provider.convert_messages(&blocks_to_messages(&blocks), true);
+        assert_eq!(
+            system.as_deref(),
+            Some("be terse\n\nCurrent date: 2026-07-11 (Saturday)\n\nCurrent date: 2026-07-12 (Sunday)"),
+            "the prompt survives; both dated lines ride along"
+        );
+        assert_eq!(wire.len(), 3, "user, assistant, user — no system leakage into messages");
     }
 }
 

@@ -34,12 +34,17 @@ pub struct StreamOutput {
 
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// Mask a secret for display (e.g., "sk-ant-a…wxyz").
+/// Mask a secret for display (e.g., "sk-ant-a…wxyz"). Char-counted, never
+/// byte-sliced — a pasted secret is arbitrary user input, and a byte index
+/// landing inside a multi-byte char panics.
 pub fn mask_secret(s: &str) -> String {
-    if s.len() <= 12 {
-        "\u{2022}".repeat(s.len().min(8))
+    let char_count = s.chars().count();
+    if char_count <= 12 {
+        "\u{2022}".repeat(char_count.min(8))
     } else {
-        format!("{}…{}", &s[..8], &s[s.len() - 4..])
+        let head: String = s.chars().take(8).collect();
+        let tail: String = s.chars().skip(char_count - 4).collect();
+        format!("{head}…{tail}")
     }
 }
 
@@ -770,5 +775,24 @@ mod payload_fallback_tests {
         assert!(out.iter().any(|r| matches!(r, ProviderResponse::Error(_))));
         assert!(!out.iter().any(|r| matches!(r, ProviderResponse::Restart)));
         assert!(matches!(out.last(), Some(ProviderResponse::Done)));
+    }
+}
+
+#[cfg(test)]
+mod mask_secret_tests {
+    use super::mask_secret;
+
+    /// The D5 sweep pin: a secret containing multi-byte chars must mask by
+    /// char count, not byte index — `&s[..8]` panicked mid-char.
+    #[test]
+    fn multibyte_secret_masks_without_panicking() {
+        assert_eq!(mask_secret("ßßßßßßßßßßßßß"), "ßßßßßßßß…ßßßß");
+        assert_eq!(mask_secret("ßß"), "\u{2022}\u{2022}");
+    }
+
+    #[test]
+    fn ascii_secret_keeps_the_head_and_tail_shape() {
+        assert_eq!(mask_secret("sk-ant-abcdefwxyz"), "sk-ant-a…wxyz");
+        assert_eq!(mask_secret("short"), "\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}");
     }
 }

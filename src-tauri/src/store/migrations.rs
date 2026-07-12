@@ -377,6 +377,75 @@ const MIGRATIONS: &[&str] = &[
     //      last_processed_block_id: 0 = nothing confirmed, the first drive
     //      re-derives the metadata ledger from the start.
     "ALTER TABLE conversations ADD COLUMN last_processed_metadata_id INTEGER NOT NULL DEFAULT 0;",
+    // v14: two repairs and one addition.
+    //
+    //      1. Rebuild block_search_result / block_search_complete with the
+    //         CORRECT parent FK. Long-lived dev databases carry these tables
+    //         from an abandoned schema iteration whose FK referenced
+    //         `block_search_activity` — a table current code never writes —
+    //         so every search_result/search_complete insert failed with
+    //         "FOREIGN KEY constraint failed". The rebuild is the standard
+    //         create-copy-drop-rename recipe: foreign_keys is switched OFF
+    //         first (the migration runner executes this batch on the live
+    //         connection, whose pragma is ON, outside any transaction — so
+    //         the pragma takes effect) and restored at the end; the copy
+    //         keeps only rows whose parent exists in block_tool_activity
+    //         (belt-and-suspenders — the affected tables are empty on every
+    //         stale database by construction, and the filter is a no-op on
+    //         healthy ones). BEGIN/COMMIT makes the rebuild atomic, and the
+    //         whole batch is re-runnable if a crash lands between COMMIT and
+    //         the user_version bump.
+    //      2. DROP the abandoned legacy parent, block_search_activity.
+    //      3. block_date_marker — the date_marker block kind's content table
+    //         (docs/block-agency.md §2.2, DECISIONS.md "The Date Marker"):
+    //         a ledger-true record of the local date at the moment user
+    //         blocks were appended.
+    "PRAGMA foreign_keys = OFF;
+
+     BEGIN;
+
+     CREATE TABLE IF NOT EXISTS block_search_result_v14 (
+         block_id            INTEGER PRIMARY KEY REFERENCES blocks(id) ON DELETE CASCADE,
+         activity_block_id   INTEGER NOT NULL REFERENCES block_tool_activity(block_id),
+         title               TEXT NOT NULL,
+         url                 TEXT NOT NULL,
+         snippet             TEXT
+     );
+
+     INSERT INTO block_search_result_v14 (block_id, activity_block_id, title, url, snippet)
+         SELECT block_id, activity_block_id, title, url, snippet
+         FROM block_search_result
+         WHERE activity_block_id IN (SELECT block_id FROM block_tool_activity);
+
+     DROP TABLE block_search_result;
+     ALTER TABLE block_search_result_v14 RENAME TO block_search_result;
+
+     CREATE INDEX IF NOT EXISTS idx_block_search_result_activity
+         ON block_search_result(activity_block_id);
+
+     CREATE TABLE IF NOT EXISTS block_search_complete_v14 (
+         block_id            INTEGER PRIMARY KEY REFERENCES blocks(id) ON DELETE CASCADE,
+         activity_block_id   INTEGER NOT NULL REFERENCES block_tool_activity(block_id)
+     );
+
+     INSERT INTO block_search_complete_v14 (block_id, activity_block_id)
+         SELECT block_id, activity_block_id
+         FROM block_search_complete
+         WHERE activity_block_id IN (SELECT block_id FROM block_tool_activity);
+
+     DROP TABLE block_search_complete;
+     ALTER TABLE block_search_complete_v14 RENAME TO block_search_complete;
+
+     DROP TABLE IF EXISTS block_search_activity;
+
+     CREATE TABLE IF NOT EXISTS block_date_marker (
+         block_id INTEGER PRIMARY KEY REFERENCES blocks(id) ON DELETE CASCADE,
+         date     TEXT NOT NULL
+     );
+
+     COMMIT;
+
+     PRAGMA foreign_keys = ON;",
 ];
 
 pub fn run(conn: &Connection) -> rusqlite::Result<()> {
@@ -620,5 +689,151 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM metadata WHERE conversation_id = 1", [], |row| row.get(0))
             .unwrap();
         assert_eq!(rows, 1, "existing metadata rows survive the upgrade");
+    }
+
+    /// The parent tables each FK of `table` points at, via PRAGMA
+    /// foreign_key_list — the read-back that pins a rebuild actually
+    /// changed the constraint, not just the code that writes rows.
+    /// Sorted: the pragma's row order tracks declaration order, which is
+    /// not what these tests assert.
+    fn fk_parent_tables(conn: &Connection, table: &str) -> Vec<String> {
+        let mut parents: Vec<String> = conn
+            .prepare(&format!("PRAGMA foreign_key_list({table})"))
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(2))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        parents.sort();
+        parents
+    }
+
+    fn table_exists(conn: &Connection, table: &str) -> bool {
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+            [table],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    /// Drive the full search lifecycle at the SQL level: a tool_call, its
+    /// tool_activity, one search_result, one search_complete. The insert
+    /// that failed on every stale live database.
+    fn insert_search_lifecycle(conn: &Connection) {
+        conn.execute_batch(
+            "INSERT INTO blocks (block_type) VALUES ('tool_call');
+             INSERT INTO blocks (block_type) VALUES ('tool_activity');
+             INSERT INTO block_tool_activity (block_id, tool_call_block_id, activity_type, query)
+                 VALUES (2, 1, 'search', 'q');
+             INSERT INTO blocks (block_type) VALUES ('search_result');
+             INSERT INTO block_search_result (block_id, activity_block_id, title, url, snippet)
+                 VALUES (3, 2, 't', 'u', NULL);
+             INSERT INTO blocks (block_type) VALUES ('search_complete');
+             INSERT INTO block_search_complete (block_id, activity_block_id) VALUES (4, 2);",
+        )
+        .expect("the search lifecycle inserts end-to-end under foreign_keys = ON");
+    }
+
+    /// v14 on the STALE live-database shape: the two search tables carry the
+    /// abandoned-iteration FK (→ block_search_activity) and the legacy parent
+    /// table itself exists. After v14 the FKs target block_tool_activity, the
+    /// legacy parent is gone, inserts succeed end-to-end, and re-running the
+    /// migration runner is idempotent.
+    #[test]
+    fn v14_rebuilds_stale_search_fks_and_drops_the_legacy_parent() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+
+        for (i, sql) in MIGRATIONS[..13].iter().enumerate() {
+            conn.execute_batch(sql).unwrap();
+            conn.pragma_update(None, "user_version", (i + 1) as u32).unwrap();
+        }
+        // Recreate the abandoned iteration's shape over the v13 database:
+        // the legacy parent plus both children FK'd at it.
+        conn.execute_batch(
+            "DROP TABLE block_search_result;
+             DROP TABLE block_search_complete;
+             CREATE TABLE block_search_activity (
+                 block_id INTEGER PRIMARY KEY REFERENCES blocks(id) ON DELETE CASCADE,
+                 query    TEXT
+             );
+             CREATE TABLE block_search_result (
+                 block_id            INTEGER PRIMARY KEY REFERENCES blocks(id) ON DELETE CASCADE,
+                 activity_block_id   INTEGER NOT NULL REFERENCES block_search_activity(block_id),
+                 title               TEXT NOT NULL,
+                 url                 TEXT NOT NULL,
+                 snippet             TEXT
+             );
+             CREATE TABLE block_search_complete (
+                 block_id            INTEGER PRIMARY KEY REFERENCES blocks(id) ON DELETE CASCADE,
+                 activity_block_id   INTEGER NOT NULL REFERENCES block_search_activity(block_id)
+             );",
+        )
+        .unwrap();
+        assert_eq!(fk_parent_tables(&conn, "block_search_result"), vec!["block_search_activity", "blocks"]);
+
+        run(&conn).unwrap();
+        run(&conn).unwrap(); // idempotent
+
+        assert_eq!(
+            fk_parent_tables(&conn, "block_search_result"),
+            vec!["block_tool_activity", "blocks"],
+            "the result FK now targets the real parent"
+        );
+        assert_eq!(
+            fk_parent_tables(&conn, "block_search_complete"),
+            vec!["block_tool_activity", "blocks"],
+            "the complete FK now targets the real parent"
+        );
+        assert!(!table_exists(&conn, "block_search_activity"), "the legacy parent is dropped");
+
+        let fk_on: i64 = conn.pragma_query_value(None, "foreign_keys", |row| row.get(0)).unwrap();
+        assert_eq!(fk_on, 1, "the migration restores foreign_keys = ON");
+
+        insert_search_lifecycle(&conn);
+    }
+
+    /// A fresh database gets the same end state: correct FKs, no legacy
+    /// parent, the date_marker content table, and working inserts.
+    #[test]
+    fn v14_fresh_database_has_correct_search_fks_and_the_date_marker_table() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        run(&conn).unwrap();
+
+        assert_eq!(fk_parent_tables(&conn, "block_search_result"), vec!["block_tool_activity", "blocks"]);
+        assert_eq!(fk_parent_tables(&conn, "block_search_complete"), vec!["block_tool_activity", "blocks"]);
+        assert!(!table_exists(&conn, "block_search_activity"));
+        assert_eq!(table_columns(&conn, "block_date_marker"), vec!["block_id", "date"]);
+
+        insert_search_lifecycle(&conn);
+    }
+
+    /// A HEALTHY v13 database with real search rows keeps them through the
+    /// rebuild — the filtered copy is a no-op when every FK target exists.
+    #[test]
+    fn v14_rebuild_preserves_healthy_search_rows() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+
+        for (i, sql) in MIGRATIONS[..13].iter().enumerate() {
+            conn.execute_batch(sql).unwrap();
+            conn.pragma_update(None, "user_version", (i + 1) as u32).unwrap();
+        }
+        insert_search_lifecycle(&conn);
+
+        run(&conn).unwrap();
+
+        let (title, url): (String, String) = conn
+            .query_row("SELECT title, url FROM block_search_result WHERE block_id = 3", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .unwrap();
+        assert_eq!((title.as_str(), url.as_str()), ("t", "u"));
+        let completes: i64 = conn
+            .query_row("SELECT COUNT(*) FROM block_search_complete", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(completes, 1);
     }
 }
