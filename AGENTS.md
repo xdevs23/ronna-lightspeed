@@ -6,7 +6,7 @@
 
 ## Identity
 
-**Ronna Lightspeed** — a multi-agent coding orchestration desktop app. Tauri + Rust backend, Vue 3 + Tailwind 4 frontend. Linux-first, platform-abstracted where it matters.
+**Ronna Lightspeed** — a multi-agent coding orchestration app, client-server (`docs/client-server.md` governs): a headless `ronna` server (Rust, axum, `crates/ronna-server`) owns all state and behavior; clients attach over HTTP + typed WebSocket (`crates/ronna-contracts` is the wire boundary). Vue 3 + Tailwind 4 frontend. Desktop shells: Tauri (interim, being retired) → Electron (planned; thin shell only — no application logic in shell code, ever). Linux-first, platform-abstracted where it matters.
 
 Key concepts:
 - **Actor model**: Every concern is an entity that owns its state and behavior
@@ -15,7 +15,7 @@ Key concepts:
 - **Ronna Sandbox**: Bubblewrap isolation per session, escalation model
 - **Session = Worktree**: Every session is a git worktree, never work on main
 - **Roles over individuals**: Users define roles with authority levels, system spawns agents
-- **One binary**: Desktop app + CLI subcommands, single instance, multi-window
+- **One canonical binary**: the `ronna` server/CLI; desktop apps are packaging around it (supersedes the Tauri-era "one binary" identity)
 
 ## Engineering Standards
 
@@ -41,7 +41,7 @@ If the docs are silent, ambiguous, or appear wrong, STOP and ask the user — do
 
 ### Provider Module Isolation
 
-Common code (lib.rs, store/mod.rs, llm/mod.rs) **MUST NOT** contain any provider-specific logic, imports, or types. The ProviderModule trait is the boundary — all provider-specific behavior lives inside the provider module files:
+Common code (crate roots, `store/mod.rs`, `llm/mod.rs`) **MUST NOT** contain any provider-specific logic, imports, or types. The ProviderModule trait is the boundary — all provider-specific behavior lives inside the provider module files (under `crates/ronna-server/src/`):
 
 - `llm/anthropic.rs` — Anthropic-specific
 - `llm/openai.rs` — OpenAI/OpenRouter-specific
@@ -50,7 +50,7 @@ Common code (lib.rs, store/mod.rs, llm/mod.rs) **MUST NOT** contain any provider
 - `llm/provider_module.rs` — the shared trait definition
 - `llm/registry.rs` — generic type-keyed lookup
 
-If a Tauri command needs provider-specific behavior, it **MUST** route through the `ProviderModule` trait. Never import a concrete provider module from lib.rs or reference provider-specific types in shared code. The registry dispatches — lib.rs orchestrates generically.
+If an RPC method or Tauri command adapter needs provider-specific behavior, it **MUST** route through the `ProviderModule` trait. Never import a concrete provider module from shared/orchestration code or reference provider-specific types there (and never in `ronna-contracts` outside the documented seams). The registry dispatches — orchestration stays generic.
 
 ### Harness Manual
 
@@ -59,6 +59,8 @@ If a Tauri command needs provider-specific behavior, it **MUST** route through t
 ## Documentation
 
 - **`DECISIONS.md`** — All product and architecture decisions
+- **`docs/client-server.md`** — The client-server architecture: server, wire protocol, auth, shells, migration stages (stage status inside)
+- **`docs/block-agency.md`** — Block agency: BlockKind, Agency/Projection traits, ratchet, latch, cursor invariants
 - **`PHASE2.md`** — Agent runtime, Lattice, action schema (incomplete)
 - **`PHASE4.md`** — Worktree manager, bubblewrap sandbox (incomplete)
 - **`PHASE5.md`** — Project context, roles, skills system (incomplete)
