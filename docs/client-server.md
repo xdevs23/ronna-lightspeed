@@ -112,12 +112,18 @@ download.
 
 ## 5. Auth and discovery
 
-Escalating by locality (the pattern every surveyed system converged on):
+Escalating by locality (the pattern every surveyed system converged on) —
+**and v1 sits at the bottom rung: no auth at all** (settled question 6). The
+server binds loopback only; opening `http://localhost:<port>` is being in.
+The network boundary (loopback bind + the OS firewall) is the v1 control.
+Real auth arrives in v2 with LAN/remote, through the seam below — the token
+machinery exists behind the AuthPolicy seam but the v1 default policy accepts
+every loopback connection unchallenged.
 
 - **Localhost (v1)**: lockfile at `~/.ronna/server/<port>.lock`, mode 0600 in
   a 0700 dir, containing port, a per-run random token, and the server's PID.
-  Browser and CLI clients discover and authenticate through it. Filesystem
-  permissions are the auth.
+  CLI clients and tooling discover the server through it. The token field is
+  written for v2; in v1 nothing checks it.
 - **Stale locks**: ungraceful death (SIGKILL, OOM, power loss) leaves the
   lockfile behind. Two rules keep the directory truthful:
   - *Writers sweep.* On startup, before writing its own lock, a server sweeps
@@ -132,13 +138,13 @@ Escalating by locality (the pattern every surveyed system converged on):
   - *Readers verify.* A client discovering through the directory must treat a
     lockfile as a lead, not a fact: connect and probe, and ignore the file if
     the probe does not identify a ready Ronna server.
-- **Desktop shell**: no lockfile round-trip — the shell mints the token and
-  delivers a bootstrap envelope (mode, port, host, token) to the spawned
+- **Desktop shell**: no lockfile round-trip — the shell delivers a bootstrap
+  envelope (mode, port, host, token when auth is active) to the spawned
   server **over stdin**. Never argv (visible in /proc), never a file.
-- **LAN / remote (prepared, not built)**: bearer-token auth on the same
+- **LAN / remote (v2, prepared, not built)**: bearer-token auth on the same
   protocol, binding beyond loopback made explicit opt-in. The seam is: auth
-  is a policy object resolved per-connection at the WS upgrade, so adding
-  bearer later touches the policy, not the protocol (settled question 4).
+  is a policy object resolved per-connection at the WS upgrade, so v2 swaps
+  the policy, not the protocol (settled questions 4 and 6).
 
 ## 6. Desktop shell
 
@@ -174,11 +180,33 @@ shell's few affordances (e.g. "open path in file manager") explicitly expose.
    bus replaces IPC Channels; commands become RPC; lockfile + token; SPA
    serving. The suite moves with the code.
 2. **Frontend transport swap.** The connection module replaces
-   `invoke()`/Channel. From this commit the app runs in a plain browser — the
-   webkit2gtk escape is usable daily from here, and the Tauri shell still
-   works during the transition.
+   `invoke()`/Channel wholesale, and **the Tauri shell is dropped here**
+   (settled question 7): from this commit the browser is the only client
+   until the Electron shell lands — no dual transport, no interim Tauri
+   maintenance. `src-tauri` stops being built; its physical removal rides
+   stage 3. Full stage-2 scope:
+   - The WS connection module: envelope client with correlation IDs,
+     reconnect with capped backoff, snapshot-then-subscribe via `seq`,
+     `Progress`-frame correlation for streaming RPCs, per-call timeouts.
+   - **Result types promoted into `ronna-contracts`** (the carried gap):
+     every RPC response payload is a contract struct, ts-rs generated —
+     hand-mirrored types in `src/lib/types.ts` and the duplicate `BusEvent`
+     definition are deleted. Params-only typing was never the intent.
+   - **Server-side directory browser** (settled question 8): an RPC where
+     the server lists directories and the UI draws the picker. The server is
+     the authority on its own filesystem; a client-OS dialog is a leaked
+     concern and is wrong the moment the server is remote. The two native
+     `plugin-dialog` call sites migrate to it.
+   - **Browser degradations**: window controls render only inside a shell;
+     clipboard and open-URL use web APIs (`navigator.clipboard`,
+     `window.open`).
+   - **Connection-lifecycle UX** (settled question 9): no splash — the UI
+     renders immediately; a slim "reconnecting…" banner while detached with
+     the composer disabled (snapshot+subscribe catches up on reattach);
+     per-RPC timeouts surface inline, retryable errors. Silence is never
+     acceptable.
 3. **Electron shell.** Spawn/bootstrap/readiness/restart, tray, shortcut,
-   updates. Retire the Tauri shell and the `src-tauri` Tauri glue.
+   updates. Physically remove the Tauri shell and the `src-tauri` glue.
 4. **Later, on product pressure:** LAN/bearer, remote environments (known
    environments with multiple access endpoints, client-side), mobile/TUI
    clients, systemd unit. None of these move the server boundary.
@@ -200,7 +228,8 @@ different shell decision.
     `result` slot).
   - The reworked `flake.nix` packaging is devShell-cargo-proven; a full
     `nix build` verification is still owed.
-- **Stage 2 — next.** Frontend transport swap.
+- **Stage 2 — next.** Frontend transport swap, Tauri dropped, scope above
+  (rulings of 2026-07-16, settled questions 6–9).
 - **Stage 3 — not started.** Electron shell.
 
 ## 9. Rejected alternatives
@@ -208,8 +237,9 @@ different shell decision.
 - **Tauri thin client as the destination.** The split fixes the architecture
   but leaves rendering on webkit2gtk — the stated reason for leaving. The
   renderer pain (viewport bugs, silent event breakage, CSS lag) is a
-  webview-engine property, unaffected by where the Rust runs. Tauri remains
-  only as the interim shell during stages 1–2.
+  webview-engine property, unaffected by where the Rust runs. Tauri was the
+  interim shell through stage 1 and is dropped at stage 2 (settled
+  question 7).
 - **Qt WebEngine (cxx-qt).** The only other production-grade Chromium
   embedding; rejected because it imports an entire second UI toolkit plus
   LGPLv3 compliance work to reach the point where Electron already stands.
@@ -249,3 +279,17 @@ different shell decision.
 5. The desktop app starting the server is the launch story. Headless
    supervision via systemd is recorded as a TODO — intentionally not built
    yet.
+
+Second batch, 2026-07-16 (from the stage-2 dry-run gaps):
+
+6. **v1 has no auth.** Loopback bind + OS firewall is the boundary; open the
+   URL and you're in. The AuthPolicy seam and token machinery stay for v2
+   (LAN/bearer); the v1 default policy challenges nothing.
+7. **Tauri is dropped at stage 2**, not stage 3. Browser is the only client
+   until Electron lands. No dual transport was ever built.
+8. **Directory picking is a server RPC** (server lists, UI renders). The
+   server is the authority on its own filesystem; the client-OS dialog was
+   rejected outright as a leaked concern — no "naive first, migrate later".
+9. **Connection-lifecycle UX**: full treatment, no splash — immediate UI,
+   reconnecting banner + composer disabled while detached, per-RPC timeouts
+   as inline retryable errors.
