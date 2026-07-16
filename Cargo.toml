@@ -1,0 +1,12 @@
+[workspace]
+resolver = "2"
+members = [
+    "src-tauri",
+    "crates/ronna-server",
+    "crates/ronna-contracts",
+]
+
+# The Tauri desktop shell (src-tauri) still carries its own dependency set;
+# the core crate (ronna-server) is Tauri-free. Shared dependency versions are
+# pinned per-crate for now — a workspace.dependencies table can consolidate
+# them in a later pass without moving the crate boundary.

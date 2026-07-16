@@ -115,9 +115,23 @@ download.
 Escalating by locality (the pattern every surveyed system converged on):
 
 - **Localhost (v1)**: lockfile at `~/.ronna/server/<port>.lock`, mode 0600 in
-  a 0700 dir, containing port + a per-run random token. Browser and CLI
-  clients discover and authenticate through it. Filesystem permissions are
-  the auth.
+  a 0700 dir, containing port, a per-run random token, and the server's PID.
+  Browser and CLI clients discover and authenticate through it. Filesystem
+  permissions are the auth.
+- **Stale locks**: ungraceful death (SIGKILL, OOM, power loss) leaves the
+  lockfile behind. Two rules keep the directory truthful:
+  - *Writers sweep.* On startup, before writing its own lock, a server sweeps
+    the directory: a lock is stale — and is deleted — when it is unparseable,
+    when its PID is dead, or when its PID is alive (PID reuse) but the
+    recorded port either refuses the connection or answers the environment
+    probe as something other than a Ronna server. An ambiguous probe (timeout
+    under load) keeps the lock — deletion requires positive evidence.
+    Sweeping connection-refused locks is race-free because the server binds
+    its listener **before** writing the lock: a lockfile on disk implies its
+    port was already accepting connections.
+  - *Readers verify.* A client discovering through the directory must treat a
+    lockfile as a lead, not a fact: connect and probe, and ignore the file if
+    the probe does not identify a ready Ronna server.
 - **Desktop shell**: no lockfile round-trip — the shell mints the token and
   delivers a bootstrap envelope (mode, port, host, token) to the spawned
   server **over stdin**. Never argv (visible in /proc), never a file.

@@ -13,51 +13,26 @@ crate-type = ["lib", "cdylib", "staticlib"]
 name = "ronna-lightspeed"
 path = "src/main.rs"
 
+# The shell is a thin Tauri transport around `ronna-server` (docs/client-server.md
+# §3: the shell holds zero application behavior). Its dependency set is therefore
+# only Tauri, the plugins it registers, and the logging/JSON it uses directly —
+# the entire domain dependency set (tokio, git2, reqwest, rusqlite, axum, LSP,
+# PDF/markdown, …) lives in `ronna-server`, not here. Keep this list matching
+# what `src/{main,lib}.rs` actually references, so the manifest describes the
+# boundary honestly.
 [dependencies]
+ronna-server = { path = "../crates/ronna-server" }
 tauri = { version = "2", features = ["devtools"] }
 tauri-plugin-single-instance = "2"
 tauri-plugin-clipboard-manager = "2"
 tauri-plugin-dialog = "2"
 tauri-plugin-shell = "2"
-serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["full"] }
-tokio-util = { version = "0.7", features = ["rt", "io-util", "compat"] }
-tokio-stream = { version = "0.1", features = ["io-util"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["json", "env-filter"] }
-uuid = { version = "1", features = ["v4", "serde"] }
-chrono = { version = "0.4", features = ["serde"] }
-jsonschema = "0.28"
-toml = "0.8"
-reqwest = { version = "0.12", features = ["json", "stream"] }
-futures = "0.3"
-eventsource-stream = "0.2"
-thiserror = "2"
-git2 = "0.20"
-sha2 = "0.10"
-hex = "0.4"
-wayland-client = "0.31.12"
-rusqlite = { version = "0.33", features = ["bundled", "hooks"] }
-which = "7"
-async-trait = "0.1"
-axum = "0.8"
-dashmap = "6"
-strum = { version = "0.28.0", features = ["derive"] }
-once_cell = "1"
-html-to-markdown-rs = "=2.28.2"
-pulldown-cmark = { version = "0.12", default-features = false }
-unpdf = "0.4"
-async-lsp = { version = "0.2", default-features = false, features = ["tokio", "omni-trait"] }
-tower = "0.5"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
-
-[dev-dependencies]
-tempfile = "3"
-tokio = { version = "1", features = ["full", "test-util"] }
-tauri = { version = "2", features = ["test"] }
 
 [features]
 default = ["custom-protocol"]

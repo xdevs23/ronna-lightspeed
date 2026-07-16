@@ -159,31 +159,47 @@
         };
       in
       {
+        # The Rust backend is a Cargo workspace now (docs/client-server.md §3):
+        # the Tauri shell `src-tauri` builds against the Tauri-free core crates
+        # under `crates/`. The build source is therefore the repo root (it must
+        # carry the workspace `Cargo.toml`/`Cargo.lock` and every member), and
+        # the build is scoped to the shell member via `buildAndTestSubdir`.
+        # NOTE: this derivation is proven by `cargo build`/`cargo test` in the
+        # devShell; it was not re-verified with `nix build` in this change.
         packages.default = pkgs.rustPlatform.buildRustPackage {
           pname = "ronna-lightspeed";
           version = "0.1.0";
           src = pkgs.lib.fileset.toSource {
-            root = ./src-tauri;
+            root = ./.;
             fileset = pkgs.lib.fileset.unions [
+              ./Cargo.toml
+              ./Cargo.lock
+              ./crates/ronna-server/Cargo.toml
+              ./crates/ronna-server/src
+              ./crates/ronna-server/tests
+              ./crates/ronna-contracts/Cargo.toml
+              ./crates/ronna-contracts/src
               ./src-tauri/Cargo.toml
-              ./src-tauri/Cargo.lock
               ./src-tauri/build.rs
               ./src-tauri/tauri.conf.json
               ./src-tauri/capabilities
               ./src-tauri/src
-              ./src-tauri/tests
               ./src-tauri/icons
               ./src-tauri/gen
             ];
           };
 
-          cargoLock.lockFile = ./src-tauri/Cargo.lock;
+          cargoLock.lockFile = ./Cargo.lock;
+          buildAndTestSubdir = "src-tauri";
 
+          # preBuild runs from the unpacked source root (repo root) before the
+          # `buildAndTestSubdir` cd; `frontendDist` is `../dist` relative to
+          # src-tauri, i.e. repo-root/dist.
           preBuild = ''
-            cp -r ${frontend} ../dist
-            mkdir -p ../harness/runtime
-            cp -r ${harnessSource}/. ../harness/runtime/
-            cp -r ${denoCache} ../harness/runtime/vendor
+            cp -r ${frontend} dist
+            mkdir -p harness/runtime
+            cp -r ${harnessSource}/. harness/runtime/
+            cp -r ${denoCache} harness/runtime/vendor
           '';
 
           postInstall = ''
