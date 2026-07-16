@@ -186,6 +186,23 @@ shell's few affordances (e.g. "open path in file manager") explicitly expose.
 Stages 1–2 are the bulk and are shell-agnostic; they would survive even a
 different shell decision.
 
+### Stage status
+
+- **Stage 1 — LANDED** (`1471e4d`, 2026-07-16). Workspace crates, Tauri-free
+  core, PushHub (ordered, gap-free attach, panic-isolated sinks), contracts
+  crate + ts-rs generation, `ronna serve` (probe, WS auth seam, lockfile with
+  PID + startup stale-lock sweep, SPA serving), thin `src-tauri` adapters.
+  Suite 359 + 14 + 5, zero warnings. Carried gaps, deliberate:
+  - `WsSink` outbound queue is unbounded — acceptable for localhost v1;
+    backpressure arrives with LAN/bearer.
+  - Per-method RPC *result* typing rides stage 2 with the transport swap
+    (results currently serialize from the core structs into the envelope's
+    `result` slot).
+  - The reworked `flake.nix` packaging is devShell-cargo-proven; a full
+    `nix build` verification is still owed.
+- **Stage 2 — next.** Frontend transport swap.
+- **Stage 3 — not started.** Electron shell.
+
 ## 9. Rejected alternatives
 
 - **Tauri thin client as the destination.** The split fixes the architecture
